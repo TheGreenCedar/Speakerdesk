@@ -22,10 +22,10 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 5bdaad7173694759ce7bc787ccddb8d21d6074ec
+          ref: ${{ github.sha }}
           persist-credentials: false
           path: qa
-          sparse-checkout: .github/windows-qa
+          sparse-checkout: .github/installed-qa
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.13'
@@ -83,7 +83,7 @@ jobs:
               Version = '0.8.0'
               Proof = "$env:RUNNER_TEMP\sd-proof"
           }
-          & ".\qa\.github\windows-qa\Invoke-HostedQA.ps1" @qa
+          & ".\qa\.github\installed-qa\Invoke-HostedQA.ps1" @qa
       - name: Preserve metadata and observations only
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
