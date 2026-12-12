@@ -327,7 +327,11 @@ function visibleSpeakers() {
     seen.add(identity);return true;
   });
 }
-function speakerLabel(id) {
+function voiceLetter(separation) {
+  return ['A','B','C'][separation?.channel];
+}
+function speakerLabel(id,separation) {
+  if((id==='unassigned' || id==='unknown') && voiceLetter(separation))return 'Voice '+voiceLetter(separation);
   if(id==='unassigned')return 'Speaker unassigned';
   const person=speakerPerson(id);
   if(person)id=Object.keys(doc.speakers).find(track=>speakerPerson(track)===person);
@@ -340,9 +344,9 @@ function speakerColor(id) {
   let hash=0;for(const char of id)hash=(hash*31+char.codePointAt(0))>>>0;
   return hash%8;
 }
-function updateSpeakerAvatar(avatar,id) {
+function updateSpeakerAvatar(avatar,id,separation) {
   const color=String(speakerColor(id)),label=speakerLabel(id),number=label.match(/^Speaker (\d+)$/);
-  const text=color==='-1'?(id==='multiple_speakers'?'…':'?'):number?`S${number[1]}`:label==='Unknown speaker'?'?':label.trim().split(/\s+/u).slice(0,2).map(part=>Array.from(part)[0]).join('').toLocaleUpperCase();
+  const text=color==='-1'?(voiceLetter(separation) || (id==='multiple_speakers'?'…':'?')):number?`S${number[1]}`:label==='Unknown speaker'?'?':label.trim().split(/\s+/u).slice(0,2).map(part=>Array.from(part)[0]).join('').toLocaleUpperCase();
   if(avatar.textContent!==text)avatar.textContent=text;
   if(avatar.dataset.color!==color)avatar.dataset.color=color;
 }
@@ -427,13 +431,13 @@ function renderSearchResults(visible, query) {
   $('search-count').textContent = query ? `${visible} ${visible === 1 ? 'match' : 'matches'}` : '';
   document.querySelector('.transcript-search').classList.toggle('has-query', !!query);
 }
-function speakerOptions(selectEl, current) {
+function speakerOptions(selectEl, current, separation) {
   selectEl.replaceChildren();
   selectEl.title='Change the speaker for this passage only';
   for (const id of visibleSpeakers()) {
     if(!isSpeakerTrack(id) && id!=='unassigned' && id!==current)continue;
     const selected=speakerIdentity(id)===speakerIdentity(current);
-    const option = node('option', speakerLabel(id)); option.value = selected?current:id; option.selected = selected; selectEl.append(option);
+    const option = node('option', speakerLabel(id, separation)); option.value = selected?current:id; option.selected = selected; selectEl.append(option);
   }
 }
 function renderSpeakerList() {
@@ -514,7 +518,7 @@ function readingTurnLabel(turn) {
 }
 function passageSearchText(segment) {
   const names=validReadingTurns(segment)?.map(readingTurnLabel).join(' ') || '';
-  return segment.text+' '+speakerLabel(segment.speaker)+' '+names;
+  return segment.text+' '+speakerLabel(segment.speaker,segment.separation)+' '+names;
 }
 function refreshReadingTurnView(card,segment) {
   // A projection that repeats the passage label would only hide the editor.
@@ -649,7 +653,7 @@ function refreshAcknowledgedPassageRepair(card,segment,saved) {
 }
 function savedCard(segment) {
   const card = node('article', undefined, 'segment'); card.dataset.segmentId = segment.id;card.dataset.speaker=segment.speaker;
-  const avatar=node('span',undefined,'speaker-avatar');avatar.setAttribute('aria-hidden','true');updateSpeakerAvatar(avatar,segment.speaker);
+  const avatar=node('span',undefined,'speaker-avatar');avatar.setAttribute('aria-hidden','true');updateSpeakerAvatar(avatar,segment.speaker,segment.separation);
   const body=node('div',undefined,'segment-body');
   const top = node('div', undefined, 'segment-top');
   const seek = node('button', undefined, 'seek'); seek.append(icon('play'),node('span',time(segment.start))); seek.setAttribute('aria-label', `Play passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);seek.title=`Play passage ${passageTime(segment.start)}–${passageTime(segment.end)}`;
@@ -657,14 +661,14 @@ function savedCard(segment) {
     if(segment.separation)playSeparatedPassage(card,segment);
     else playOriginalPassage(segment);
   });
-  const speaker = node('select'); speakerOptions(speaker, segment.speaker); speaker.setAttribute('aria-label', 'Segment speaker');
+  const speaker = node('select'); speakerOptions(speaker, segment.speaker,segment.separation); speaker.setAttribute('aria-label', 'Segment speaker');
   speaker.disabled=!!isLive();
   seek.disabled=!!isLive();
   speaker.addEventListener('change', () => { segment.speaker = speaker.value; segment.review = true; changed(); renderSegments(); });
   body.append(seek,avatar);top.append(speaker);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
-    seek.setAttribute('aria-label',`Play separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
+    seek.setAttribute('aria-label',`Play separated passage for ${speakerLabel(segment.speaker,segment.separation)} from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
   }
   const actions=node('div',undefined,'segment-actions');
   const repairToggle=node('button',undefined,'segment-action repair-toggle');repairToggle.type='button';
@@ -741,8 +745,8 @@ function renderSegments() {
     const speakerSignature=JSON.stringify([segment.speaker,doc.speakers,selected.speaker_assignments]);
     if(card.dataset.speakerSignature!==speakerSignature) {
       card.dataset.speakerSignature=speakerSignature;card.dataset.speaker=segment.speaker;
-      speakerOptions(card.querySelector('.segment-top select'),segment.speaker);
-      updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker);
+      speakerOptions(card.querySelector('.segment-top select'),segment.speaker,segment.separation);
+      updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker,segment.separation);
       refreshSpeakerRecognition(card,segment);
     }
     setPassageClass(card,'active',segment.id===inspected);

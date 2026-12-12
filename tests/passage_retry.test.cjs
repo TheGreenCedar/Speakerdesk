@@ -406,7 +406,7 @@ function publishedFixture(count) {
   f.run(`const original={...doc.segments[0],start:20,end:22};
     const accepted=Array.from({length:count},(_,channel)=>({...original,id:'e'+channel,text:'Published '+channel,speaker:channel?'unassigned':'s0',review:true,refinement_state:'separated',
       separation:{episode_id:'e'.repeat(32),channel,origin_sample:320000,length_samples:32000}}));
-    doc.segments=structuredClone(accepted);accepted[0].protected_fields=[];doc.segments[1].protected_fields=[];
+    doc.speakers.unassigned='Unassigned';doc.segments=structuredClone(accepted);accepted[0].protected_fields=[];doc.segments[1].protected_fields=[];
     selected.document=structuredClone(doc);window.paths=[];api=async(path,options)=>{
       paths.push(path);if(path.endsWith('/history'))return structuredClone({original,accepted});
       if(!path.endsWith('/restore') || options.method!=='POST')throw Error('Unexpected mutation');
@@ -422,6 +422,7 @@ for(const count of [2,3])test(`${count} published voices are editable immediatel
     const input=row.querySelector('textarea'),audio=row.querySelector('.separated-player');
     assert.equal(input.value,'Published '+channel);assert.ok(!input.readOnly);
     assert.equal(row.querySelector('select').getAttribute('aria-label'),'Segment speaker');
+    if(channel)assert.equal(Array.from(row.querySelector('select').children).find(option=>option.selected)?.textContent,channel===1?'Voice B':'Voice C');
     assert.ok(audio.hidden && !audio.controls);assert.ok(audio.src.endsWith('/'+channel+'/audio'));
     audio.dispatchEvent({type:'loadedmetadata'});row.querySelector('.seek').click();assert.equal(audio.currentTime,0);
     if(channel)assert.doesNotMatch(openPassageDetails(f,channel).textContent,/Undo separation/);

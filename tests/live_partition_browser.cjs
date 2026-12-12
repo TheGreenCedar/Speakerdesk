@@ -245,8 +245,9 @@ async function main(){
       delete job.passage_separation;job.inference_owned=false;
       const lines=['Can we meet tomorrow?','I can do nine.','That works for me.'];
       for(const count of [2,3]) {
-        const accepted=lines.slice(0,count).map((text,channel)=>({id:'episode-'+channel,start:0,end:10,text,language:'en',speaker:channel===2?'unassigned':'speaker_'+channel,
+        const accepted=lines.slice(0,count).map((text,channel)=>({id:'episode-'+channel,start:0,end:10,text,language:'en',speaker:count===3?'unassigned':'speaker_'+channel,
           refinement_state:'separated',machine_revision:0,separation:{episode_id:'episode',channel,origin_sample:0,length_samples:160000}}));
+        job.document.speakers.unassigned="Unassigned";
         separationHistory={original,accepted};
         await publish(accepted);
         if(count===2) {
@@ -261,7 +262,9 @@ async function main(){
         for(const width of [1280,760]) {
           await send('Emulation.setDeviceMetricsOverride',{width,height:860,deviceScaleFactor:1,mobile:false});
           const state=await evaluate(`(()=>{const host=$('segments');return {texts:Array.from(host.querySelectorAll('.segment-body > textarea'),t=>t.readOnly?null:t.value),
+            labels:Array.from(host.querySelectorAll('.segment-top'),t=>t.querySelector('select')?.selectedOptions[0]?.textContent || t.querySelector('.name-speaker')?.textContent),
             actions:host.innerText,buttons:Array.from(host.querySelectorAll('.seek'),b=>b.getAttribute('aria-label')),overflow:document.body.scrollWidth>innerWidth};})()`);
+          if(count===3)assert.deepEqual(state.labels,['Voice A','Voice B','Voice C']);
           assert.deepEqual(state.texts,lines.slice(0,count));assert.equal(state.overflow,false);
           assert.doesNotMatch(state.actions,/Check separated|Compare voice|Use both voices|Use all three voices|Keep original|Review/);
           assert.equal(state.buttons.length,count);assert(state.buttons.every(label=>label.startsWith('Play separated passage')));

@@ -89,7 +89,7 @@ function liveCard(segment) {
   card.dataset.start=segment.start;card.dataset.end=segment.end;
   card.dataset.speaker=segment.speaker;
   const jid=selected.id,key=`${jid}:${segment.id}`;card.dataset.meetingId=jid;
-  const avatar=node('span',undefined,'speaker-avatar');updateSpeakerAvatar(avatar,segment.speaker);avatar.setAttribute('aria-hidden','true');
+  const avatar=node('span',undefined,'speaker-avatar');updateSpeakerAvatar(avatar,segment.speaker,segment.separation);avatar.setAttribute('aria-hidden','true');
   const body=node('div',undefined,'segment-body'),top=node('div',undefined,'segment-top');
   const identity=speakerNameControl(segment.speaker);
   const timing=node('button',undefined,'seek rolling-time');timing.type='button';timing.disabled=!!isLive();
@@ -105,7 +105,7 @@ function liveCard(segment) {
   body.append(timing,avatar);top.append(identity);if(['edited'].includes(state) || reviewed)top.append(badge);body.append(top);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
-    timing.setAttribute('aria-label',`Play separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
+    timing.setAttribute('aria-label',`Play separated passage for ${speakerLabel(segment.speaker,segment.separation)} from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
   }
   const draft=passageDrafts.get(segment.id),text=node('textarea');
   text.rows=1;text.value=draft?.text ?? segment.text;
@@ -208,7 +208,7 @@ function liveCard(segment) {
     if(hasPassageDrafts() || hasPendingPassageSaves()){notice('Save or discard passage corrections before changing timing or speaker.',true);return;}
     const current=doc.segments.find(row=>row.id===segment.id);if(!current)return;
     showInspector(current,card,true,()=>!isLive() && !hasPassageDrafts() && !hasPendingPassageSaves(),changes=>savePassageDetails(current,changes));
-    const label=node('label','Speaker for this passage only','segment-detail-field'),speaker=node('select');speakerOptions(speaker,current.speaker);speaker.setAttribute('aria-label','Passage speaker');
+    const label=node('label','Speaker for this passage only','segment-detail-field'),speaker=node('select');speakerOptions(speaker,current.speaker,current.separation);speaker.setAttribute('aria-label','Passage speaker');
     speaker.addEventListener('change',()=>{speaker.disabled=true;savePassageDetails(current,{speaker:speaker.value}).catch(error=>notice(error.message,true)).finally(()=>{speaker.disabled=false;});});label.append(speaker);$('segment-details').append(label);
   });detailActions.append(editDetails);
   appendPassageHistory(details,segment);
@@ -288,9 +288,9 @@ function renderLiveSegments() {
     if(card.dataset.speaker!==segment.speaker)card.dataset.speaker=segment.speaker;
     let name=card.querySelector('.name-speaker');
     if(name && name.dataset.speaker!==segment.speaker){const next=speakerNameControl(segment.speaker);name.replaceWith(next);name=next;}
-    const label=speakerLabel(segment.speaker);
-    if(name && name.textContent!==label){name.textContent=label;name.setAttribute('aria-label',!isSpeakerTrack(segment.speaker)?label:`Name or remember voice for ${label}`);}
-    updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker);
+    const label=speakerLabel(segment.speaker,segment.separation);
+    if(name && name.textContent!==label){name.textContent=label;if(!isSpeakerTrack(segment.speaker))name.title=label;name.setAttribute('aria-label',!isSpeakerTrack(segment.speaker)?label:`Name or remember voice for ${label}`);}
+    updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker,segment.separation);
     card.classList.toggle('has-draft',!!draft);
     card.classList.toggle('has-new-words',!!draft && draft.revision!==segment.machine_revision);
     card.classList.toggle('has-recoverable-draft',recoverablePassageDrafts.has(segment.id));
