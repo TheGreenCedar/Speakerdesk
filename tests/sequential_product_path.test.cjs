@@ -43,6 +43,27 @@ if(process.argv[2]==='--render') {
     const copies=retained.querySelectorAll('textarea').map(t=>t.value);
     assert(copies.includes('Recoverable human correction'),'the retained card must expose the exact correction');
   });
+  test('A ready meeting keeps passage edits isolated until the last speaker change',()=>{
+    const f=frontend(root);f.seed(2);
+    f.run("selected.kind='meeting';selected.inference_owned=true;renderSegments()");
+    const host=f.document.getElementById('segments');
+    const card=host.querySelector('[data-segment-id="r0"]');
+    assert(card.classList.contains('rolling-segment'));
+    const text=card.querySelector('textarea');
+    text.focus();text.value='My correction';text.dispatchEvent({type:'input'});
+    f.run("doc.segments[1].id='new-turn';renderSegments()");
+    assert.equal(host.querySelector('[data-segment-id="r0"]').querySelector('textarea').value,'My correction');
+    assert.equal(f.run('dirty'),false);
+    f.run("selected.inference_owned=false;doc.segments[0]={...doc.segments[0],id:'replacement'};renderSegments()");
+    const displaced=host.querySelector('[data-segment-id="r0"]');
+    assert.equal(displaced.querySelector('textarea').value,'My correction');
+    assert.equal(displaced.querySelector('.save-passage').disabled,true);
+    const discard=displaced.querySelector('.use-latest');
+    assert.equal(discard.textContent,'Discard draft');
+    discard.click();
+    assert.equal(f.run('hasPassageDrafts() || hasRecoverablePassageDrafts()'),false);
+    assert.equal(host.children.length,2);
+  });
   for(const status of ['recording','paused','ready'])test(`refined and pending words remain one chronological transcript while ${status}`,()=>{
     const f=frontend(root);f.seed(4,status);
     f.run("doc.segments.forEach((s,i)=>s.refinement_state=i%2?'refined':'provisional');window.before=JSON.stringify(doc);renderSegments()");

@@ -14,7 +14,8 @@ use super::{CaptureError, PROCESSED};
 pub(super) const EXPORT: &str = "apple_processed_mono16k_v1";
 pub(super) const PROGRESS: &str = "audio_queue_fence_v1";
 const CAPABILITY: &str = "apple_input_node_output_route_v1";
-const WINDOWS_EXPORT: &str = "raw_dual_mono_stereo16k_v1";
+const RAW_EXPORT: &str = "raw_dual_mono_stereo16k_v1";
+const LINUX_CAPABILITY: &str = "linux_pulse_v1";
 const WINDOWS_CAPABILITY: &str = "windows_wasapi_shared_v1";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -78,7 +79,7 @@ impl Helper {
                         value.export_contract.as_str(),
                         value.capability_version.as_str()
                     ),
-                    (EXPORT, CAPABILITY) | (WINDOWS_EXPORT, WINDOWS_CAPABILITY)
+                    (EXPORT, CAPABILITY) | (RAW_EXPORT, WINDOWS_CAPABILITY | LINUX_CAPABILITY)
                 );
                 if value.helper_sha256 != sha256
                     || !supported
@@ -100,10 +101,10 @@ impl Helper {
         self.qualification.is_some()
     }
 
-    pub fn windows_capture(&self) -> bool {
+    pub fn raw_reference(&self) -> bool {
         self.qualification
             .as_ref()
-            .is_some_and(|value| value.export_contract == WINDOWS_EXPORT)
+            .is_some_and(|value| value.export_contract == RAW_EXPORT)
     }
 
     pub fn processed_microphone(&self) -> bool {
@@ -115,7 +116,7 @@ impl Helper {
     pub fn start_contract(&self, dual_source: bool) -> Option<&str> {
         self.qualification
             .as_ref()
-            .filter(|value| dual_source || value.export_contract == WINDOWS_EXPORT)
+            .filter(|value| dual_source || value.export_contract == RAW_EXPORT)
             .map(|value| value.export_contract.as_str())
     }
 

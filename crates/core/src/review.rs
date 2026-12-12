@@ -46,10 +46,13 @@ fn known_reason(code: &str) -> Option<&'static str> {
 
 /// `review.review_reason`.
 pub fn review_reason(segment: &Segment) -> &'static str {
+    // Voice A/B/C already communicates that a name is unknown. A split
+    // does not require the listener to certify the machine transcript.
     if segment.separation.is_some()
-        && segment.review_resolution.as_deref() != Some("words_reviewed")
+        && segment.transcription_review.is_none()
+        && !segment.text.trim().is_empty()
     {
-        return "Separated voice estimate; check words and speaker";
+        return "";
     }
     let speaker = segment.speaker.as_str();
     let mixed = speaker.starts_with("overlap");

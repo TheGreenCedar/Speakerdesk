@@ -40,6 +40,13 @@ separately from the application.
 | `redimnet2-b6--` | Palabra.ai, `PalabraAI/redimnet2@2a8d15f65b1dfb5d73fede2f11ee42bcccca3035`, release checkpoint `b6-vb2+vox2_v0-lm.pt`; MIT. | Maintained graph converted to ONNX, with a half-precision backbone and Float32 waveform/frontend/output boundaries. The Mac Core ML artifact is a different conversion. |
 | `mossformer2-16k--` | Alibaba / Shengkui Zhao, `alibabasglab/MossFormer2_SS_16K@407cb030cd66340918ebb6c8cc63b18f8592cdbe`; Apache 2.0. ClearerVoice source at `6b3774dc79c46ae8bed2a4fa5f706f0ac8c75c61`; Apache 2.0. | Raw full-window inference split into 50 ONNX stages; dynamic padding, bounded centered-normalization reductions and decomposed attention. The upstream sliding-window/RMS wrapper is omitted. |
 
+All platforms also download Alibaba's Apache 2.0 [MossFormer2 WSJ0Mix
+three-speaker checkpoint](https://huggingface.co/alibabasglab/mossformer2-wsj0mix-3spk/tree/692a242d7e83aa8fc63c6a4b18153335a465cc1c)
+directly from Hugging Face. Speakerdesk converts the weights locally to
+safetensors. The Rust implementation uses 8 kHz input and returns three
+channels on the recording clock. Reference implementation from
+[Alibaba MossFormer2](https://github.com/alibabasglab/MossFormer2/tree/5727f739947605f884da8d7a1448c64f32d37b9d/MossFormer2_standalone).
+
 Graph implementation references retain their separate terms: MLX Audio and MLX
 Speech are MIT; Hugging Face Transformers 5.7.0 is Apache 2.0. The ClearerVoice
 source acknowledges SpeechBrain and its MossFormer2 block acknowledges

@@ -19,7 +19,11 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("--native-host") {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
-        if let Err(error) = speakerdesk_host::native::run(
+        #[cfg(not(target_os = "linux"))]
+        use speakerdesk_host::native::run;
+        #[cfg(target_os = "linux")]
+        use speakerdesk_host::native::run_fixture as run;
+        if let Err(error) = run(
             args[0].clone().into(),
             args[1].clone().into(),
             std::env::current_exe().unwrap(),
@@ -149,7 +153,9 @@ fn main() {
                     std::process::id().to_string(),
                 )
                 .unwrap();
-                if models.iter().any(|model| model == "mossformer2-16k")
+                if models
+                    .iter()
+                    .any(|model| matches!(model.as_str(), "mossformer2-16k" | "mossformer2-3spk"))
                     && root.join("fixture-separation-error").exists()
                 {
                     Err(ChildError::Failed {
@@ -171,6 +177,7 @@ fn main() {
                                 "whisper-language" => speakerdesk_core::languages::LID_CHECKPOINT.into(),
                                 "redimnet2-b6" if root.join("fixture-voice").exists() => "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU".into(),
                                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
+                                "mossformer2-3spk" => speakerdesk_core::separation::THREE_MODEL.into(),
                                 _ => format!("replay:{model}"),
                             },
                             ok: true,

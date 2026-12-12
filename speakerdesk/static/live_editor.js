@@ -25,7 +25,7 @@ function hasPendingPassageSaves(include=()=>true) {
 function renderPassageSaveState(card) {
   const busy=isPassageSaving(card.dataset.segmentId,card.dataset.meetingId);
   card.classList.toggle('passage-saving',busy);
-  card.querySelector('.save-passage').disabled=busy || !passageDrafts.has(card.dataset.segmentId);
+  card.querySelector('.save-passage').disabled=busy || card.dataset.transcriptSection==='corrections' || !passageDrafts.has(card.dataset.segmentId);
   for(const selector of ['.keep-correction','.use-latest','.recover-correction'])card.querySelector(selector).disabled=busy;
   renderSaveState();
 }
@@ -52,6 +52,7 @@ function renderRefinementStatus() {
   $('refinement-status').textContent=noAudio?'No audio was recorded.':unverified?'Recorded audio could not be verified.':({waiting:'Accuracy pass queued · recent words may still change',refining:'Rechecking sealed passages…',paused:'Accuracy pass paused · audio kept for later',complete:'Accuracy pass complete',complete_with_exceptions:'Accuracy pass finished with passage exceptions · your transcript is saved',unresolved:'Accuracy pass incomplete · your transcript is saved'})[status] || '';
   if(status==='unresolved' && selected?.refinement_error)$('refinement-status').textContent+=` · ${selected.refinement_error}`;
   if(saved && !noAudio && !unverified && status==='refining')$('refinement-status').textContent='Rechecking saved passages…';
+  if(finishingMeeting(selected) && !selected.passage_retry)$('refinement-status').textContent=selected.passage_separation?'Separating voices…':'Checking speakers…';
   const timingAccuracy=hostPlatform==='windows'?'Word times are uncalibrated estimates.':'Non-English word times are uncalibrated estimates.';
   $('refinement-status').title=saved?`Re-decode complete saved passages using their captured Auto or explicit language setting. Saved corrections and speaker identities are retained; incomplete results keep their previous words. Passages blocked by language appear in the transcript with repair controls. Long passages require one supported language and unambiguous context timing. ${timingAccuracy}`:'Speakerdesk rechecks sealed passages while recording continues. Incomplete results retain previous words. Passages blocked by language appear in the transcript with repair controls after recording stops. Pause accuracy independently of recording. Your saved corrections are never overwritten.';
   $('refinement-toggle').hidden=noAudio || unverified || status==='complete';
@@ -88,7 +89,7 @@ function liveCard(segment) {
   card.dataset.start=segment.start;card.dataset.end=segment.end;
   card.dataset.speaker=segment.speaker;
   const jid=selected.id,key=`${jid}:${segment.id}`;card.dataset.meetingId=jid;
-  const avatar=node('span',undefined,'speaker-avatar');updateSpeakerAvatar(avatar,segment.speaker);avatar.setAttribute('aria-hidden','true');
+  const avatar=node('span',undefined,'speaker-avatar');updateSpeakerAvatar(avatar,segment.speaker,segment.separation);avatar.setAttribute('aria-hidden','true');
   const body=node('div',undefined,'segment-body'),top=node('div',undefined,'segment-top');
   const identity=speakerNameControl(segment.speaker);
   const timing=node('button',undefined,'seek rolling-time');timing.type='button';timing.disabled=!!isLive();
@@ -104,7 +105,7 @@ function liveCard(segment) {
   body.append(timing,avatar);top.append(identity);if(['edited'].includes(state) || reviewed)top.append(badge);body.append(top);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
-    timing.setAttribute('aria-label',`Play separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
+    timing.setAttribute('aria-label',`Play separated passage for ${speakerLabel(segment.speaker,segment.separation)} from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
   }
   const draft=passageDrafts.get(segment.id),text=node('textarea');
   text.rows=1;text.value=draft?.text ?? segment.text;
@@ -155,7 +156,11 @@ function liveCard(segment) {
   latest.addEventListener('click',()=>{
     if(selected?.id!==jid || passageSaveOperations.has(key))return;
     const current=doc.segments.find(s=>s.id===segment.id);
-    if(!current){message.textContent='Passage was rearranged. Your draft is retained here for copying.';return;}
+    if(!current){
+      if(card.dataset.transcriptSection!=='corrections')return;
+      passageDrafts.delete(segment.id);recoverablePassageDrafts.delete(segment.id);
+      latest.blur();renderSegments();renderSaveState();return;
+    }
     const pending=passageDrafts.get(segment.id);
     if(pending)recoverablePassageDrafts.set(segment.id,structuredClone(pending));
     passageDrafts.delete(segment.id);latest.blur();text.blur();card.dataset.signature='';renderLiveSegments();
@@ -184,7 +189,14 @@ function liveCard(segment) {
   const inspect=node('button',undefined,'segment-action passage-details-toggle');inspect.type='button';
   inspect.append(icon('sliders-horizontal'),node('span','Details'));inspect.title='Passage details';
   inspect.setAttribute('aria-label',`Details for passage at ${passageTime(segment.start)}`);inspect.setAttribute('aria-expanded','false');
-  inspect.addEventListener('click',()=>{details.hidden=!details.hidden;details.open=!details.hidden;inspect.setAttribute('aria-expanded',String(details.open));});
+  inspect.addEventListener('click',()=>{
+    details.hidden=!details.hidden;details.open=!details.hidden;inspect.setAttribute('aria-expanded',String(details.open));
+    if(details.open) {
+      const current=doc.segments.find(row=>row.id===segment.id);
+      details.querySelector('.separation-details')?.remove();
+      if(current)appendSeparationDetails(details,current);
+    }
+  });
   details.addEventListener('toggle',()=>{if(!details.open)details.hidden=true;inspect.setAttribute('aria-expanded',String(details.open));});
   const detailActions=node('div',undefined,'segment-actions');detailActions.append(inspect);top.append(detailActions);
   const remove=node('button',undefined,'segment-action remove-segment');remove.append(icon('trash-2'));remove.type='button';
@@ -196,7 +208,7 @@ function liveCard(segment) {
     if(hasPassageDrafts() || hasPendingPassageSaves()){notice('Save or discard passage corrections before changing timing or speaker.',true);return;}
     const current=doc.segments.find(row=>row.id===segment.id);if(!current)return;
     showInspector(current,card,true,()=>!isLive() && !hasPassageDrafts() && !hasPendingPassageSaves(),changes=>savePassageDetails(current,changes));
-    const label=node('label','Speaker for this passage only','segment-detail-field'),speaker=node('select');speakerOptions(speaker,current.speaker);speaker.setAttribute('aria-label','Passage speaker');
+    const label=node('label','Speaker for this passage only','segment-detail-field'),speaker=node('select');speakerOptions(speaker,current.speaker,current.separation);speaker.setAttribute('aria-label','Passage speaker');
     speaker.addEventListener('change',()=>{speaker.disabled=true;savePassageDetails(current,{speaker:speaker.value}).catch(error=>notice(error.message,true)).finally(()=>{speaker.disabled=false;});});label.append(speaker);$('segment-details').append(label);
   });detailActions.append(editDetails);
   appendPassageHistory(details,segment);
@@ -263,7 +275,7 @@ function renderLiveSegments() {
     card.dataset.start=segment.start;card.dataset.end=segment.end;
     if(card!==cursor)host.insertBefore(card,cursor);cursor=card.nextSibling;
     const draft=passageDrafts.get(segment.id);
-    const uiSignature=JSON.stringify([signature,draft?.text,draft?.revision,recoverablePassageDrafts.has(segment.id),isPassageSaving(segment.id)]);
+    const uiSignature=JSON.stringify([signature,section,draft?.text,draft?.revision,recoverablePassageDrafts.has(segment.id),isPassageSaving(segment.id)]);
     refreshReadingTurnView(card,segment);
     refreshPassageSeparation(card,segment);
     refreshSpeakerRecognition(card,segment);
@@ -276,14 +288,19 @@ function renderLiveSegments() {
     if(card.dataset.speaker!==segment.speaker)card.dataset.speaker=segment.speaker;
     let name=card.querySelector('.name-speaker');
     if(name && name.dataset.speaker!==segment.speaker){const next=speakerNameControl(segment.speaker);name.replaceWith(next);name=next;}
-    const label=speakerLabel(segment.speaker);
-    if(name && name.textContent!==label){name.textContent=label;name.setAttribute('aria-label',!isSpeakerTrack(segment.speaker)?label:`Name or remember voice for ${label}`);}
-    updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker);
+    const label=speakerLabel(segment.speaker,segment.separation);
+    if(name && name.textContent!==label){name.textContent=label;if(!isSpeakerTrack(segment.speaker))name.title=label;name.setAttribute('aria-label',!isSpeakerTrack(segment.speaker)?label:`Name or remember voice for ${label}`);}
+    updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker,segment.separation);
     card.classList.toggle('has-draft',!!draft);
     card.classList.toggle('has-new-words',!!draft && draft.revision!==segment.machine_revision);
     card.classList.toggle('has-recoverable-draft',recoverablePassageDrafts.has(segment.id));
     renderPassageSaveState(card);
-    if(draft && draft.revision!==segment.machine_revision) {
+    const displaced=section==='corrections';
+    card.querySelector('.use-latest').textContent=displaced?'Discard draft':'Use latest words';
+    card.querySelector('.save-passage').hidden=displaced;
+    if(displaced) {
+      card.querySelector('.passage-save-status').textContent='This passage changed. Copy your draft before discarding it.';
+    } else if(draft && draft.revision!==segment.machine_revision) {
       card.querySelector('.passage-save-status').textContent='New words arrived. Compare both versions, then keep your correction or use the latest words.';
       card.querySelector('.local-correction-copy').value=draft.text;
       card.querySelector('.latest-machine-words').textContent=segment.text || 'No machine words returned; audio retained.';

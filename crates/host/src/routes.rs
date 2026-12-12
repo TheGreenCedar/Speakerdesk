@@ -134,6 +134,14 @@ pub trait ApplicationModels: Send + Sync {
     fn separation_available(&self) -> bool {
         false
     }
+    fn separate_three_passage(
+        &self,
+        _pcm: &[f32],
+        _language: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices<3>, String> {
+        Err("Finish setting up the three-voice model.".into())
+    }
     fn separate_passage_with_evidence(
         &self,
         pcm: &[f32],
@@ -143,35 +151,18 @@ pub trait ApplicationModels: Send + Sync {
         self.separate_passage(pcm, language, cancellation)
             .map(|(audio, voices)| (audio, voices, std::array::from_fn(|_| Vec::new())))
     }
-    /// Capture yields to live audio between separation and each bounded decode.
-    fn separate_audio(
-        &self,
-        pcm: &[f32],
-        cancellation: &CancellationToken,
-    ) -> Result<speakerdesk_core::ipc::SeparatedAudio, speakerdesk_core::error::ChildError> {
-        let models = self
-            .live_models(cancellation)
-            .ok_or(speakerdesk_core::error::ChildError::Unimplemented)?;
-        let audio = speakerdesk_core::models::Models::separate(&models, pcm)?;
-        speakerdesk_core::separation::prepare_audio(audio, pcm.len())
-    }
-    fn decode_separated_voice(
-        &self,
-        pcm: &[f32],
-        language: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<speakerdesk_core::separation::CandidateVoice, speakerdesk_core::error::ChildError>
-    {
-        let models = self
-            .live_models(cancellation)
-            .ok_or(speakerdesk_core::error::ChildError::Unimplemented)?;
-        speakerdesk_core::separation::decode_voice(&models, pcm, language)
-    }
     fn voice_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
         None
     }
+    fn meeting_track_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
+        self.voice_policy()
+    }
     fn separated_voice_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
         None
+    }
+    /// Temporary matches against this recording only. Never authorizes enrollment.
+    fn automatic_track_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
+        self.separated_voice_policy()
     }
     fn embed_voice(
         &self,
@@ -329,7 +320,8 @@ impl AppState {
         self.worker.drain();
     }
 
-    pub(crate) fn queue_separation(&self, id: JobId, generation: u64) {
+    #[cfg(test)]
+    fn queue_separation(&self, id: JobId, generation: u64) {
         let shared = self.shared.clone();
         let admission = self.admission.clone();
         self.worker.queue_handle().enqueue(move || {
@@ -416,6 +408,7 @@ impl AppState {
                     && [
                         speakerdesk_core::timing_policy::NANO,
                         speakerdesk_core::timing_policy::WINDOWS,
+                        speakerdesk_core::timing_policy::LINUX,
                     ]
                     .iter()
                     .any(|provider| report.model == provider.checkpoint)
@@ -472,7 +465,9 @@ impl AppState {
                             job.status = "uploaded".into();
                             job.message = "Transcription interrupted. Saved audio is kept.".into();
                         }
-                        if matches!(operation.activity, Activity::Recording { .. }) {
+                        if matches!(operation.activity, Activity::Recording { .. })
+                            && job.status != "ready"
+                        {
                             job.status = "failed".into();
                             job.message =
                                 "Recording interrupted. Captured audio and edits are retained."
@@ -599,10 +594,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/jobs/{jid}/retry", post(retry::retry_passage))
         .route("/api/jobs/{jid}/speakers/retry", post(speakers::retry))
         .route("/api/jobs/{jid}/separation", post(separation::begin))
-        .route(
-            "/api/jobs/{jid}/separation/{episode}/accept",
-            post(separation::accept),
-        )
         .route(
             "/api/jobs/{jid}/separation/{episode}/discard",
             post(separation::discard),
@@ -1155,10 +1146,6 @@ impl OperationGuard {
             parent: Some(self.clone()),
         })
     }
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// Capture's serial owner keeps its recording activity and operation generation.
     /// This does not admit another refinement worker or relax saved/manual routes.
     pub(crate) fn check_live_voice_step(
@@ -2251,6 +2238,26 @@ mod tests {
         assert_eq!(body["readiness"]["configured"], false);
         let _ = shutdown.send(());
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    #[test]
+    fn word_timing_readiness_accepts_each_initialized_native_checkpoint() {
+        use speakerdesk_core::{ipc::SetupModelReport, timing_policy};
+        let state = AppState::new();
+        for (checkpoint, ok, expected) in [
+            (timing_policy::NANO.checkpoint, true, true),
+            (timing_policy::WINDOWS.checkpoint, true, true),
+            (timing_policy::LINUX.checkpoint, true, true),
+            (timing_policy::LINUX.checkpoint, false, false),
+            ("unknown-checkpoint", true, false),
+        ] {
+            state.set_model_reports(vec![SetupModelReport {
+                model: checkpoint.into(),
+                ok,
+                timing_ms: 0,
+            }]);
+            assert_eq!(state.alignment_ready(), expected, "{checkpoint}");
+        }
     }
 
     #[tokio::test]

@@ -430,7 +430,7 @@ async fn required_separation_repair_preserves_saved_work_and_legacy_setup_histor
     let host = Host::start(&storage, models).await;
     let missing = settled(&host).await;
     let models_list = missing["models"].as_array().unwrap();
-    assert_eq!(models_list.len(), 6);
+    assert_eq!(models_list.len(), 7);
     assert!(!models_list.iter().any(|m| m["id"] == "coarse-alignment"));
     assert_eq!(missing["alignment"]["id"], "cohere-nano");
     assert_eq!(missing["alignment"]["total_bytes"], 0);
@@ -475,6 +475,12 @@ async fn required_separation_repair_preserves_saved_work_and_legacy_setup_histor
 
     // Replay successful initialization after an explicit repair, without a weight download.
     std::fs::remove_file(models.join("fixture-separation-error")).unwrap();
+    std::fs::create_dir(models.join("mossformer2-3spk")).unwrap();
+    std::fs::write(
+        models.join("mossformer2-3spk/three.safetensors"),
+        b"three voice protocol replay",
+    )
+    .unwrap();
     std::fs::create_dir(models.join("mossformer2-16k")).unwrap();
     std::fs::write(
         models.join("mossformer2-16k/model.safetensors"),

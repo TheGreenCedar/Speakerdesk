@@ -263,6 +263,13 @@ impl SqliteJobStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO preferences(key,value) VALUES('voice_recognition',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [enabled.to_string()])?;
         if !enabled {
+            // Private pre-publication comparisons have no persisted check. A
+            // later re-enable must not revive a comparison started before Off.
+            tx.execute(
+                "INSERT INTO preferences(key,value) VALUES('voice_recognition_generation','1')
+                 ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+                [],
+            )?;
             // Only jobs with an outstanding check need to be deserialized.
             let ids: Vec<String> = tx.prepare("SELECT id FROM jobs WHERE EXISTS (SELECT 1 FROM json_each(json_extract(meeting, '$.voice_checks')) WHERE json_extract(value, '$.status')='checking' AND COALESCE(json_extract(value, '$.manual'),0)!=1)")?
                 .query_map([], |row| row.get(0))?.collect::<Result<_,_>>()?;

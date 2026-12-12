@@ -132,7 +132,7 @@
             <label for="recognize-voices">Recognize saved voices</label>
             <small id="settings-voice-note"></small>
           </div>
-          <input type="checkbox" role="switch" id="recognize-voices" aria-describedby="settings-voice-note" disabled>
+          <input type="checkbox" role="switch" id="recognize-voices" aria-describedby="settings-voice-note" checked disabled>
           <p id="voice-error" role="alert"></p>
         </div>
         <button id="note-vocabulary" class="setting-row" aria-haspopup="dialog">
@@ -211,10 +211,11 @@
   </div>
   <p id="dictation-hint">Hold these keys to speak. Release to type at the cursor.</p>
   <p id="shortcut-error" role="alert"></p>
+  <button id="retry-shortcut" class="quiet" hidden>Retry shortcut</button>
   <div id="dictation-switch" class="setting-row" hidden>
     <i data-lucide="app-window"></i>
-    <div><label for="dictation-enable">Use in other apps</label><small id="shortcut-duration">Until you quit Speakerdesk</small></div>
-    <input id="dictation-enable" type="checkbox" role="switch" aria-describedby="shortcut-duration" disabled>
+    <div><label for="dictation-enable">Use in other apps</label><small id="shortcut-duration">While Speakerdesk is open</small></div>
+    <input id="dictation-enable" type="checkbox" role="switch" aria-describedby="shortcut-duration" checked disabled>
   </div>
   <p id="dictation-desktop" hidden>Dictation outside notes requires the desktop app.</p>
   <div id="mic-access" class="setting-row" hidden>

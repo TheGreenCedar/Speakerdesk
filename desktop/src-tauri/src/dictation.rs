@@ -9,6 +9,11 @@ mod windows;
 #[cfg(windows)]
 use windows::Target;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::Target;
+
 mod shortcut;
 pub use shortcut::menu_item;
 
@@ -138,6 +143,7 @@ fn handle_key(app: &AppHandle, state: HotKeyState) {
     }) {
         return;
     }
+    #[cfg(not(target_os = "linux"))]
     if !crate::permissions::can_type() {
         let _ = window.show();
         let _ = window.set_focus();

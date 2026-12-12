@@ -265,15 +265,11 @@ test('whole passage editing explains the change from speaker paragraphs',()=>{
   assert.equal(c.querySelector('.reading-turn-view').hidden,true);
 });
 
-test('live voice estimates preserve original speaker turns and wait for stopped acceptance',()=>{
+test('legacy estimates leave live speaker turns intact without a comparison',()=>{
   const f=fixture(parts,'recording');
   f.run(`doc.segments[0].separation_candidate={id:'candidate',original:structuredClone(doc.segments[0]),voices:[{text:'Voice A estimate',language:'en'},{text:'Voice B estimate',language:'en'}]};renderSegments();`);
   const c=card(f),comparison=c.querySelector('.separation-comparison');
   assert.equal(c.querySelectorAll('.reading-turn').length,3);
-  assert.equal(!!comparison.open,false);
-  const buttons=comparison.querySelectorAll('button');
-  assert(buttons.some(b=>b.textContent==='Play Voice A'));
-  assert(buttons.some(b=>b.textContent==='Play Voice B'));
-  assert.equal(buttons.find(b=>b.textContent==='Use both voices').disabled,true);
-  assert.equal(buttons.find(b=>b.textContent==='Keep original').disabled,true);
+  assert.equal(comparison,null);
+  assert.doesNotMatch(c.textContent,/Voice A estimate|Voice B estimate|Use both voices|Keep original|Discard old/);
 });

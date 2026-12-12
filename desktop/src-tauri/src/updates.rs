@@ -605,6 +605,9 @@ fn clipped(value: &str, chars: usize) -> String {
     value.chars().take(chars).collect()
 }
 fn verification_configured(app: &AppHandle) -> bool {
+    if cfg!(target_os = "linux") {
+        return false; // No signed Linux update channel.
+    }
     let Some(config) = app.config().plugins.0.get("updater") else {
         return false;
     };

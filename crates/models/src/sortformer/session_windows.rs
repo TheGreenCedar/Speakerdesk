@@ -552,7 +552,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod native_tests {
     use super::*;
-    use crate::windows_runtime::Backend;
+    use crate::onnx_runtime::Backend;
     use std::{fs, path::PathBuf};
 
     // These are qualified native-driver captures, not an independent acoustic oracle.

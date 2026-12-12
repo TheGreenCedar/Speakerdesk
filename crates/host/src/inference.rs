@@ -97,6 +97,10 @@ impl InferenceSupervisor {
         ack(self.call(Some(Request::PrepareSeparation), cancellation.clone())?)
     }
 
+    pub fn prepare_three(&self, cancellation: &CancellationToken) -> Result<(), ChildError> {
+        ack(self.call(Some(Request::PrepareThreeVoices), cancellation.clone())?)
+    }
+
     pub fn prepare_alignment(&self, cancellation: &CancellationToken) -> Result<(), ChildError> {
         ack(self.call(Some(Request::PrepareAlignment), cancellation.clone())?)
     }
@@ -281,6 +285,19 @@ impl Models for ChildModels {
         }
     }
 
+    fn separate_three(
+        &self,
+        pcm: &[f32],
+    ) -> Result<speakerdesk_core::ipc::SeparatedAudio<3>, ChildError> {
+        match self.exchange(Request::SeparateThree { pcm: pcm.to_vec() })? {
+            Response::SeparatedThree(audio) => {
+                audio.validate(pcm.len())?;
+                Ok(audio)
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn separate_open(&self, pcm: &[f32]) -> Result<Handle, ChildError> {
         match self.exchange(Request::SeparateOpen { pcm: pcm.to_vec() })? {
             Response::Handle(h) => Ok(h),
@@ -348,7 +365,19 @@ impl Process {
         generation: u64,
         model_root: &Path,
     ) -> Result<Self, ChildError> {
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            // Three-voice separation uses Candle's CPU pool on these platforms.
+            // Reserve half the logical processors for other work.
+            let limit = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().div_ceil(2).min(8))
+                .to_string();
+            command
+                .env("RAYON_NUM_THREADS", &limit)
+                .env("CANDLE_NUM_THREADS", &limit);
+        }
+        let mut child = command
             .arg("--inference")
             .arg(model_root)
             .stdin(Stdio::piped())

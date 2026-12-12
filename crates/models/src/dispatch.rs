@@ -7,10 +7,10 @@ use crate::{cohere, ctc, memory, redimnet, sortformer, whisper_lid};
 
 #[cfg(target_os = "macos")]
 use redimnet::coreml::Network as VoiceNetwork;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use redimnet::network_windows::Network as VoiceNetwork;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 macro_rules! load_network {
     ($runtime:expr, $network:ty, $model:expr) => {{
         let directory = $runtime.model_root.join($model);
@@ -18,42 +18,47 @@ macro_rules! load_network {
         {
             <$network>::load(&directory)
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             <$network>::load(&directory, &$runtime.backend)
         }
     }};
 }
 
+#[cfg(target_os = "linux")]
+const ALIGNMENT_CHECKPOINT: &str = speakerdesk_core::timing_policy::LINUX.checkpoint;
 #[cfg(windows)]
 const ALIGNMENT_CHECKPOINT: &str = speakerdesk_core::timing_policy::WINDOWS.checkpoint;
 #[cfg(target_os = "macos")]
 const RUNTIME_DEVICE: &str = "metal";
+#[cfg(target_os = "linux")]
+const RUNTIME_DEVICE: &str = "cpu";
 #[cfg(windows)]
 const RUNTIME_DEVICE: &str = "directml";
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub struct Runtime {
     model_root: std::path::PathBuf,
     silero: Option<crate::silero::network::Network>,
     nemotron: Option<sortformer::network::Network>,
     cohere: Option<cohere::network::Network>,
     whisper: Option<whisper_lid::network::Network>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     ctc: Option<ctc::network::Network>,
     voice: Option<VoiceNetwork>,
     separation: Option<crate::mossformer2::network::Network>,
+    three: Option<crate::mossformer2::network::ThreeNetwork>,
     separation_session: Option<(u64, crate::mossformer2::network::Session)>,
     transcription_session: Option<(u64, cohere::network::Session)>,
     vad_sessions: std::collections::HashMap<u64, crate::silero::session::Session>,
     diar_sessions: std::collections::HashMap<u64, sortformer::session::Session>,
     next_session: u64,
     // Drop native sessions and owned tensors before releasing private DLL search state.
-    #[cfg(windows)]
-    backend: crate::windows_runtime::Backend,
+    #[cfg(any(windows, target_os = "linux"))]
+    backend: crate::onnx_runtime::Backend,
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 impl Runtime {
     // One admitted checkpoint serves one-shot and cooperative decoding. On
     // Mac it also owns both timing heads and the separate alignment tokenizer.
@@ -74,7 +79,7 @@ impl Runtime {
         {
             VoiceNetwork::load(&directory, redimnet::coreml::ComputePolicy::CpuAndGpu)
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             VoiceNetwork::load(&directory, &self.backend)
         }
@@ -87,26 +92,52 @@ impl Runtime {
             // Weights stay resident; released intermediate buffers need not stay cached.
             mlx_rs::memory::set_cache_limit(0).map_err(crate::weights::error)?;
         }
-        #[cfg(windows)]
-        let backend = crate::windows_runtime::Backend::new()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let backend = crate::onnx_runtime::Backend::new()?;
         Ok(Self {
             model_root,
             silero: None,
             nemotron: None,
             cohere: None,
             whisper: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             ctc: None,
             voice: None,
             separation: None,
+            three: None,
             separation_session: None,
             transcription_session: None,
             vad_sessions: Default::default(),
             diar_sessions: Default::default(),
             next_session: 1,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             backend,
         })
+    }
+
+    fn three(&mut self) -> Result<&mut crate::mossformer2::network::ThreeNetwork, ChildError> {
+        if self.three.is_none() {
+            self.three = Some(crate::mossformer2::network::ThreeNetwork::load_three(
+                &self.model_root.join("mossformer2-3spk"),
+            )?);
+        }
+        Ok(self.three.as_mut().expect("loaded above"))
+    }
+
+    fn device(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        if self
+            .cohere
+            .as_ref()
+            .is_some_and(cohere::network::Network::uses_vulkan)
+            || self
+                .nemotron
+                .as_ref()
+                .is_some_and(sortformer::network::Network::uses_vulkan)
+        {
+            return "vulkan+cpu";
+        }
+        RUNTIME_DEVICE
     }
 
     pub fn execute(
@@ -148,7 +179,7 @@ impl Runtime {
                         }
                         whisper_lid::WEIGHT_PIN.to_string()
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     "coarse-alignment" => {
                         if self.ctc.is_none() {
                             self.ctc = Some(load_network!(self, ctc::network::Network, model)?);
@@ -164,6 +195,10 @@ impl Runtime {
                             .expect("loaded above")
                             .identity()
                             .revision
+                    }
+                    "mossformer2-3spk" => {
+                        self.three()?;
+                        speakerdesk_core::separation::THREE_MODEL.into()
                     }
                     "mossformer2-16k" => {
                         if self.separation.is_none() {
@@ -189,7 +224,7 @@ impl Runtime {
             return Ok(Response::Setup(reports));
         }
         match request {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Request::PrepareAlignment => {
                 ctc::prepare_windows::convert_cancellable(
                     &self.model_root.join(".staging/coarse-alignment"),
@@ -197,37 +232,47 @@ impl Runtime {
                 )?;
                 Ok(Response::Ack)
             }
-            #[cfg(windows)]
-            Request::PrepareSeparation => Err(ChildError::failed(
-                "Windows separation requires downloaded prebuilt artifacts",
-                false,
-            )),
-            #[cfg(target_os = "macos")]
-            Request::PrepareSeparation => {
-                let directory = self.model_root.join(".staging/mossformer2-16k");
+            Request::PrepareSeparation | Request::PrepareThreeVoices => {
+                #[cfg(any(windows, target_os = "linux"))]
+                use crate::onnx_runtime::error as model_error;
+                #[cfg(target_os = "macos")]
+                use crate::weights::error as model_error;
+                let triple = matches!(request, Request::PrepareThreeVoices);
+                let (id, file) = if triple {
+                    ("mossformer2-3spk", "three.safetensors")
+                } else {
+                    ("mossformer2-16k", "model.safetensors")
+                };
+                let directory = self.model_root.join(".staging").join(id);
                 // The parent owns this private staging directory; never follow an old partial link.
-                let output = directory.join("model.safetensors.part");
+                let output = directory.join(format!("{file}.part"));
                 match std::fs::symlink_metadata(&output) {
                     Ok(meta) if !meta.is_file() || meta.is_symlink() => {
-                        return Err(crate::weights::error(
-                            "Model staging output is not a regular file",
-                        ));
+                        return Err(model_error("Model staging output is not a regular file"));
                     }
-                    Ok(_) => std::fs::remove_file(&output).map_err(crate::weights::error)?,
+                    Ok(_) => std::fs::remove_file(&output).map_err(model_error)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(crate::weights::error(error)),
+                    Err(error) => return Err(model_error(error)),
                 }
-                crate::mossformer2::prepare::convert_cancellable(&directory, &output, cancel)?;
+                if triple {
+                    crate::mossformer2::prepare::convert_three_cancellable(
+                        &directory, &output, cancel,
+                    )?;
+                } else {
+                    #[cfg(target_os = "macos")]
+                    crate::mossformer2::prepare::convert_cancellable(&directory, &output, cancel)?;
+                    #[cfg(not(target_os = "macos"))]
+                    return Err(ChildError::Unimplemented);
+                }
                 if cancel.load(Ordering::Acquire) {
                     return Err(ChildError::Cancelled);
                 }
-                std::fs::rename(output, directory.join("model.safetensors"))
-                    .map_err(crate::weights::error)?;
+                std::fs::rename(output, directory.join(file)).map_err(model_error)?;
                 Ok(Response::Ack)
             }
             Request::Hello { .. } => Ok(Response::Ready {
                 build_id: env!("CARGO_PKG_VERSION").into(),
-                device: RUNTIME_DEVICE.into(),
+                device: self.device().into(),
                 models: [
                     self.silero
                         .as_ref()
@@ -239,11 +284,14 @@ impl Runtime {
                     self.whisper
                         .as_ref()
                         .map(|_| whisper_lid::WEIGHT_PIN.into()),
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     self.ctc.as_ref().map(|_| ALIGNMENT_CHECKPOINT.into()),
                     self.voice
                         .as_ref()
                         .map(|network| network.identity().revision),
+                    self.three
+                        .as_ref()
+                        .map(|_| speakerdesk_core::separation::THREE_MODEL.into()),
                     self.separation
                         .as_ref()
                         .map(|_| speakerdesk_core::separation::MODEL.into()),
@@ -367,7 +415,7 @@ impl Runtime {
                     .probe(&pcm, cancel)
                     .map(Response::Probe)
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Request::CtcScores { pcm, token_ids } => {
                 if self.ctc.is_none() {
                     self.ctc = Some(load_network!(
@@ -515,6 +563,22 @@ impl Runtime {
                 }
                 Ok(Response::Ack)
             }
+            Request::SeparateThree { pcm } => {
+                if self.separation_session.is_some()
+                    || pcm.is_empty()
+                    || pcm.len() > speakerdesk_core::separation::MAX_SAMPLES
+                    || !pcm.iter().all(|v| v.is_finite())
+                {
+                    return Err(ChildError::failed("Invalid three-voice request", false));
+                }
+                let channels = self.three()?.separate_three(&pcm, cancel)?;
+                Ok(Response::SeparatedThree(
+                    speakerdesk_core::ipc::SeparatedAudio {
+                        model: speakerdesk_core::separation::THREE_MODEL.into(),
+                        channels,
+                    },
+                ))
+            }
             Request::Separate { pcm } => {
                 if self.separation_session.is_some() {
                     return Err(ChildError::failed("separation session already open", false));
@@ -583,6 +647,8 @@ pub fn dispatch(request: Request, cancel: &AtomicBool) -> Result<Response, Child
         | Request::AlignText { .. }
         | Request::PrepareAlignment
         | Request::PrepareSeparation
+        | Request::PrepareThreeVoices
+        | Request::SeparateThree { .. }
         | Request::Separate { .. }
         | Request::SeparateOpen { .. }
         | Request::SeparateStep { .. }

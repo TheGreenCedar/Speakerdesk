@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+# The Fedora development bundle carries signed WebKit RPM contents privately.
+# Overlay its helper directory only inside this process tree. The ordinary
+# WebKit web-process sandbox and desktop permission portals remain enabled.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+if [[ -d $here/webkit ]]; then
+    export LD_LIBRARY_PATH="$here/webkit/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export WEBKIT_INJECTED_BUNDLE_PATH="$here/webkit/lib64/webkit2gtk-4.1/injected-bundle"
+    exec /usr/bin/bwrap --bind / / --dev-bind /dev /dev \
+        --overlay-src /usr/libexec --overlay-src "$here/webkit/libexec" --ro-overlay /usr/libexec \
+        "$here/speakerdesk"
+fi
+exec "$here/speakerdesk"

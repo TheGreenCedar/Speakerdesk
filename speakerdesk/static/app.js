@@ -2,8 +2,8 @@
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="speakerdesk-token"]').content;
 const hostPlatform = document.body.dataset.platform || 'macos';
-const localDevice = hostPlatform === 'windows' ? 'PC' : 'Mac';
-const systemAudioLabel = hostPlatform === 'windows' ? 'System audio' : 'Mac audio';
+const localDevice = hostPlatform === 'macos' ? 'Mac' : 'PC';
+const systemAudioLabel = hostPlatform === 'macos' ? 'Mac audio' : 'System audio';
 let config, jobs = [], selected = null, doc = null, dirty = false, polling = false, saving = false, editGeneration = 0, selectionGeneration = 0;
 let meeting = null, followingLive = true, passageEnd = null, passageStart = null, retrying = false, separationRequestMessage = '', startingJob = null;
 let changingLiveLanguage = false, changingDefaultLanguage = false, defaultLanguageGeneration = 0;
@@ -23,6 +23,7 @@ let playbackSegments = new Map(), playbackCards = new Map(), playingCards = new 
 const narrowLayout = () => matchMedia('(max-width: 900px)').matches;
 const liveStatuses = ['starting','recording','paused','finishing'];
 const isLive = () => selected && liveStatuses.includes(selected.status);
+const finishingMeeting = job => job?.kind==='meeting' && job.status==='ready' && !!job.inference_owned;
 const isProgressiveImport = () => selected?.kind === 'import' && selected.import_resumable === true;
 // One binding map supplies keyboard dispatch and every UI shortcut hint.
 const actionShortcuts = Object.freeze({settings:',','new-meeting':'n','import-recording':'o',find:'f',save:'s'});
@@ -326,7 +327,11 @@ function visibleSpeakers() {
     seen.add(identity);return true;
   });
 }
-function speakerLabel(id) {
+function voiceLetter(separation) {
+  return ['A','B','C'][separation?.channel];
+}
+function speakerLabel(id,separation) {
+  if((id==='unassigned' || id==='unknown') && voiceLetter(separation))return 'Voice '+voiceLetter(separation);
   if(id==='unassigned')return 'Speaker unassigned';
   const person=speakerPerson(id);
   if(person)id=Object.keys(doc.speakers).find(track=>speakerPerson(track)===person);
@@ -339,9 +344,9 @@ function speakerColor(id) {
   let hash=0;for(const char of id)hash=(hash*31+char.codePointAt(0))>>>0;
   return hash%8;
 }
-function updateSpeakerAvatar(avatar,id) {
+function updateSpeakerAvatar(avatar,id,separation) {
   const color=String(speakerColor(id)),label=speakerLabel(id),number=label.match(/^Speaker (\d+)$/);
-  const text=color==='-1'?(id==='multiple_speakers'?'…':'?'):number?`S${number[1]}`:label==='Unknown speaker'?'?':label.trim().split(/\s+/u).slice(0,2).map(part=>Array.from(part)[0]).join('').toLocaleUpperCase();
+  const text=color==='-1'?(voiceLetter(separation) || (id==='multiple_speakers'?'…':'?')):number?`S${number[1]}`:label==='Unknown speaker'?'?':label.trim().split(/\s+/u).slice(0,2).map(part=>Array.from(part)[0]).join('').toLocaleUpperCase();
   if(avatar.textContent!==text)avatar.textContent=text;
   if(avatar.dataset.color!==color)avatar.dataset.color=color;
 }
@@ -418,7 +423,7 @@ async function removePassage(segment) {
   }catch(error){notice(error.message,true);}
 }
 function markReviewable(segment) {
-  return !!segment.text.trim() && !hasOverlappingSpeakers(segment) && segment.speaker !== 'unassigned';
+  return !segment.separation && !!segment.text.trim() && !hasOverlappingSpeakers(segment) && segment.speaker !== 'unassigned';
 }
 function renderSearchResults(visible, query) {
   $('no-results').hidden = visible > 0 || !query;
@@ -426,13 +431,13 @@ function renderSearchResults(visible, query) {
   $('search-count').textContent = query ? `${visible} ${visible === 1 ? 'match' : 'matches'}` : '';
   document.querySelector('.transcript-search').classList.toggle('has-query', !!query);
 }
-function speakerOptions(selectEl, current) {
+function speakerOptions(selectEl, current, separation) {
   selectEl.replaceChildren();
   selectEl.title='Change the speaker for this passage only';
   for (const id of visibleSpeakers()) {
     if(!isSpeakerTrack(id) && id!=='unassigned' && id!==current)continue;
     const selected=speakerIdentity(id)===speakerIdentity(current);
-    const option = node('option', speakerLabel(id)); option.value = selected?current:id; option.selected = selected; selectEl.append(option);
+    const option = node('option', speakerLabel(id, separation)); option.value = selected?current:id; option.selected = selected; selectEl.append(option);
   }
 }
 function renderSpeakerList() {
@@ -513,7 +518,7 @@ function readingTurnLabel(turn) {
 }
 function passageSearchText(segment) {
   const names=validReadingTurns(segment)?.map(readingTurnLabel).join(' ') || '';
-  return segment.text+' '+speakerLabel(segment.speaker)+' '+names;
+  return segment.text+' '+speakerLabel(segment.speaker,segment.separation)+' '+names;
 }
 function refreshReadingTurnView(card,segment) {
   // A projection that repeats the passage label would only hide the editor.
@@ -648,7 +653,7 @@ function refreshAcknowledgedPassageRepair(card,segment,saved) {
 }
 function savedCard(segment) {
   const card = node('article', undefined, 'segment'); card.dataset.segmentId = segment.id;card.dataset.speaker=segment.speaker;
-  const avatar=node('span',undefined,'speaker-avatar');avatar.setAttribute('aria-hidden','true');updateSpeakerAvatar(avatar,segment.speaker);
+  const avatar=node('span',undefined,'speaker-avatar');avatar.setAttribute('aria-hidden','true');updateSpeakerAvatar(avatar,segment.speaker,segment.separation);
   const body=node('div',undefined,'segment-body');
   const top = node('div', undefined, 'segment-top');
   const seek = node('button', undefined, 'seek'); seek.append(icon('play'),node('span',time(segment.start))); seek.setAttribute('aria-label', `Play passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);seek.title=`Play passage ${passageTime(segment.start)}–${passageTime(segment.end)}`;
@@ -656,14 +661,14 @@ function savedCard(segment) {
     if(segment.separation)playSeparatedPassage(card,segment);
     else playOriginalPassage(segment);
   });
-  const speaker = node('select'); speakerOptions(speaker, segment.speaker); speaker.setAttribute('aria-label', 'Segment speaker');
+  const speaker = node('select'); speakerOptions(speaker, segment.speaker,segment.separation); speaker.setAttribute('aria-label', 'Segment speaker');
   speaker.disabled=!!isLive();
   seek.disabled=!!isLive();
   speaker.addEventListener('change', () => { segment.speaker = speaker.value; segment.review = true; changed(); renderSegments(); });
   body.append(seek,avatar);top.append(speaker);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
-    seek.setAttribute('aria-label',`Play separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
+    seek.setAttribute('aria-label',`Play separated passage for ${speakerLabel(segment.speaker,segment.separation)} from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
   }
   const actions=node('div',undefined,'segment-actions');
   const repairToggle=node('button',undefined,'segment-action repair-toggle');repairToggle.type='button';
@@ -703,7 +708,8 @@ function savedCard(segment) {
 function renderSegments() {
   renderSpeakerList();
   // Delete and Undo use both editors. They never switch a saved passage to live editing.
-  if(isLive() || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() ||
+  // Separation can replace a passage ID. Keep edits by passage until it settles.
+  if(isLive() || finishingMeeting(selected) || selected.passage_separation || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() ||
       hasPendingPassageSaves(op=>op.changes?.deleted===undefined) ||
       doc.segments.some(segment=>segment.refinement_state==='provisional') ||
       ['waiting','refining'].includes(selected.refinement_status)){renderLiveSegments();return;}
@@ -739,8 +745,8 @@ function renderSegments() {
     const speakerSignature=JSON.stringify([segment.speaker,doc.speakers,selected.speaker_assignments]);
     if(card.dataset.speakerSignature!==speakerSignature) {
       card.dataset.speakerSignature=speakerSignature;card.dataset.speaker=segment.speaker;
-      speakerOptions(card.querySelector('.segment-top select'),segment.speaker);
-      updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker);
+      speakerOptions(card.querySelector('.segment-top select'),segment.speaker,segment.separation);
+      updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker,segment.separation);
       refreshSpeakerRecognition(card,segment);
     }
     setPassageClass(card,'active',segment.id===inspected);
@@ -878,7 +884,18 @@ function appendPassageHistory(host,segment) {
       const original=history.segments.find(row=>row.id===segment.id);
       const sameRange=compared && !compared.deleted && original?.start===compared.start && original?.end===compared.end;
       host.append(node('p',previous || 'No previous legible words.','prior-words'));
-      if(previous && sameRange) {
+      if(history.turns && previous) {
+        const group=Object.keys(history.turns).map(id=>doc.segments.find(row=>row.id===id));
+        if(group.every(row=>row && !row.deleted && !row.separation_candidate && !row.retry_candidate && !row.protected_fields?.length)) {
+          const restore=node('button','Restore original passage','text-button');restore.type='button';
+          restore.addEventListener('click',async()=>{
+            if(selected?.id!==jid || restore.disabled)return;
+            restore.disabled=true;
+            try {await separationRequest(`/refinement/revisions/${encodeURIComponent(segment.refinement_window)}/restore`);}
+            catch(error){notice(error.message,true);restore.disabled=false;}
+          });host.append(restore);
+        } else host.append(node('p','This group has changed. You can copy the original words above.','passage-review'));
+      }else if(previous && sameRange) {
         const restore=node('button','Restore prior words','text-button');restore.type='button';
         restore.addEventListener('click',async()=>{
           const current=doc.segments.find(row=>row.id===segment.id);if(!current || selected?.id!==jid)return;
@@ -894,34 +911,121 @@ function appendPassageHistory(host,segment) {
 }
 
 const reviewReasons={insufficient_acoustic_context:'Too little acoustic context to decode; audio retained',short_acoustic_context:'Unconfirmed words from a short audio fragment; review the recording',possible_non_speech:'Audio may contain no speech; model words need review',uncertain:'Language uncertain; audio retained',change_pending:'Language change uncertain; audio retained',unsupported:'Detected language unsupported; audio retained',insufficient_speech:'Too little usable speech; audio retained',overlapping_speech:'Overlapping speakers; voices are not separated',refinement_incomplete:'Larger-context result was incomplete; previous words and audio retained',empty_result:'No transcript text returned; audio retained',transcription_failed:'Transcription failed for this passage; audio retained',token_limit:'Transcript may be incomplete; audio retained',unassigned_audio:'Audio outside detected speech; may be silence or missed speech'};
-function voiceEstimateLabel(channel) { return channel===0?'Voice A':'Voice B'; }
 function separationSample(seconds) {
   const value=seconds*16000,lower=Math.floor(value);
   return value-lower===.5?lower+lower%2:Math.round(value);
 }
-function separationUnavailable(segment) {
-  if(selected.status!=='ready' || segment.separation)return 'Separate an original passage after the recording is ready.';
-  if(!Number.isFinite(segment.start) || !Number.isFinite(segment.end) || segment.start<0 || segment.end<=segment.start || segment.end-segment.start>24.5)return 'Choose a passage of at most 24.5 seconds.';
+function separationOptions(segment) {
+  if(selected.status!=='ready' || segment.deleted || segment.separation)return {reason:'Separate an original passage after the recording is ready.'};
+  if(!Number.isFinite(segment.start) || !Number.isFinite(segment.end) || segment.start<0 || segment.end<=segment.start || segment.end-segment.start>24.5)return {reason:'Choose a passage of at most 24.5 seconds.'};
   const start=separationSample(segment.start),end=separationSample(segment.end),activity=segment.speaker_activity;
-  if(activity?.audio_revision!==segment.audio_revision || !Number.isSafeInteger(activity?.observed_end_sample) || activity.observed_end_sample<end || !Array.isArray(activity.regions))return 'This passage has no current two-voice overlap observation.';
-  const tracks=new Set();let overlap=false;
+  if(end-start<16)return {reason:'Choose a longer passage.'};
+  if(Array.isArray(selected.language_history) && selected.language_history.some(epoch=>epoch.start_sample>start && epoch.start_sample<end))return {reason:'Choose a passage inside one language setting.'};
+  if(activity==null)return {detected:0};
+  if(activity.audio_revision!==segment.audio_revision || !Number.isSafeInteger(activity.observed_end_sample) || activity.observed_end_sample<end || !Array.isArray(activity.regions))return {reason:'The speaker observations for this passage are out of date.'};
+  const tracks=new Set();let peak=0;
   for(const region of activity.regions) {
-    if(!Number.isSafeInteger(region?.start_sample) || !Number.isSafeInteger(region?.end_sample) || region.start_sample<0 || region.end_sample<=region.start_sample || !Array.isArray(region.speakers) || region.speakers.some(s=>typeof s!=='string'))return 'This passage has invalid audio observations.';
-    if(region.end_sample<=start || region.start_sample>=end)continue;
+    if(region?.end_sample<=start || region?.start_sample>=end)continue;
+    if(!Number.isSafeInteger(region?.start_sample) || !Number.isSafeInteger(region?.end_sample) || region.start_sample<0 || region.end_sample<=region.start_sample || !Array.isArray(region.speakers) || region.speakers.some(s=>typeof s!=='string'))return {reason:'This passage has invalid audio observations.'};
     const voices=new Set(region.speakers);
-    if(voices.size>2)return 'Three or more voices overlap here. Only two can be separated. The original audio and words are saved.';
-    overlap ||= voices.size===2;
+    peak=Math.max(peak,voices.size);
     for(const voice of voices)tracks.add(voice);
   }
-  if(tracks.size!==2 || !overlap)return 'Separation needs an observed overlap between exactly two voices.';
-  if(Array.isArray(selected.language_history) && selected.language_history.some(epoch=>epoch.start_sample>start && epoch.start_sample<end))return 'Choose a passage inside one language setting.';
-  return '';
+  if(tracks.size>3)return {reason:'Speakerdesk detected more than three speakers. Choose a shorter passage.'};
+  // Speaker labels from different turns do not establish simultaneous speech.
+  return {detected:peak>=2 && peak===tracks.size ? peak : 0};
+}
+function canSeparatePassage(segment) {
+  // Match the host's source guards. A focused card may still hold the local
+  // text after a save, before its protected fields arrive in the next render.
+  if(!segment || passageDrafts.has(segment.id) || recoverablePassageDrafts.has(segment.id) || isPassageSaving(segment.id))return false;
+  const saved=selected.document?.segments.find(row=>row.id===segment.id);
+  if(!saved || ['text','speaker','start','end'].some(key=>segment[key]!==saved[key]))return false;
+  return [segment,saved].every(row=>!row.deleted && !row.separation && !row.separation_candidate && !row.retry_candidate &&
+    !row.protected_fields?.length && row.review_resolution==null && row.refinement_state!=='edited' &&
+    !Object.hasOwn(row,'refinement_issue') && !Object.hasOwn(row,'canonical_unresolved') && row.finalized!==false &&
+    /[\p{Alphabetic}\p{Number}]/u.test(row.text) && !/\uFFFD|(?=\p{Cc})\P{White_Space}/u.test(row.text));
+}
+function separationButton(segment,manual,reason='') {
+  const action=node('button',manual?'Try separating three voices':'Retry voice separation',manual?'text-button manual-separation':'');
+  action.type='button';action.title=reason;
+  action.disabled=!!reason || !!selected.passage_retry || !!selected.passage_separation || setupState?.separation?.active===true;
+  action.addEventListener('click',async()=>{
+    try {
+      if(!(setupState?.separation?.ready??setupState?.separation?.installed)){openSettings('models');throw new Error('Finish setup under Transcription models in Settings to separate voices.');}
+      await separationRequest('/separation',()=>{
+        const current=doc.segments.find(row=>row.id===segment.id);
+        if(!canSeparatePassage(current))throw new Error('This passage changed. Your words are retained.');
+        return {revision:selected.revision,segment_id:segment.id,...(manual?{voices:3}:{})};
+      });
+    }catch(error){notice(error.message,true);}
+  });
+  return action;
+}
+function appendSeparationDetails(details,segment) {
+  if(selected.status!=='ready' || (selected.separation_error_segment_id===segment.id && selected.separation_error))return;
+  const group=node('div',undefined,'separation-details');details.append(group);
+  if(segment.separation) {
+    const voice=segment.separation,origin=voice.origin_sample/16000;
+    const original=node('button','Play original recording','text-button');
+    original.addEventListener('click',()=>playOriginalPassage({start:origin,end:origin+voice.length_samples/16000},voice.episode_id));
+    group.append(original);
+    if(voice.channel===0)appendSeparationUndo(group,voice.episode_id);
+  }else if(segment.separation_candidate) {
+    const id=segment.separation_candidate.id;
+    const discard=node('button','Discard old voice estimates','text-button');
+    discard.addEventListener('click',async()=>{
+      try {await separationRequest(`/separation/${id}/discard`);}
+      catch(error){notice(error.message,true);}
+    });
+    group.append(discard);
+  }else appendSeparationRetries(group,segment);
+}
+async function appendSeparationUndo(group,episode) {
+  const jid=selected.id,path=`/separation/${episode}`;
+  try {
+    const history=await api(`/api/jobs/${jid}${path}/history`);
+    if(selected?.id!==jid || !group.isConnected)return;
+    const unchanged=()=>history.accepted.every(prior=>{
+      const current=doc.segments.find(row=>row.id===prior.id);
+      return current && !current.deleted && !passageDrafts.has(prior.id) && !recoverablePassageDrafts.has(prior.id) && !isPassageSaving(prior.id) &&
+        ['text','speaker','start','end','machine_revision','protected_fields','language','language_detection','separation','audio_revision'].every(key=>
+          JSON.stringify(current[key]??(key==='protected_fields'?[]:null))===JSON.stringify(prior[key]??(key==='protected_fields'?[]:null)));
+    });
+    if(!unchanged()) {
+      group.append(node('p','A separated passage changed. You can copy the original words without losing your edits.','passage-review'),node('p',history.original.text,'prior-words'));
+      return;
+    }
+    const undo=node('button','Undo separation','text-button');
+    undo.title='Restore the original passage for all voices';
+    undo.addEventListener('click',async()=>{
+      if(selected?.id!==jid || !group.isConnected || undo.disabled)return;
+      if(!unchanged()){notice('A separated passage changed. Your edits are retained.',true);undo.remove();return;}
+      undo.disabled=true;
+      try {await separationRequest(path+'/restore');}
+      catch(error){notice(error.message,true);undo.disabled=false;}
+    });
+    group.append(undo);
+  }catch(error){if(selected?.id===jid && group.isConnected)group.append(node('p',error.message,'passage-review'));}
+}
+function appendSeparationRetries(group,segment) {
+  if(!canSeparatePassage(segment))return;
+  const {detected,reason}=separationOptions(segment);
+  const start=separationSample(segment.start),end=separationSample(segment.end);
+  const regions=segment.speaker_activity?.regions;
+  const overlap=Array.isArray(regions) && regions.some(region=>region?.end_sample>start && region.start_sample<end && Array.isArray(region.speakers) && new Set(region.speakers).size>1);
+  if(overlap) {
+    const blocked=reason || (!detected?'Speakerdesk didn’t detect all the speakers talking at the same time.':'');
+    if(blocked)group.append(node('p',blocked,'passage-review'));
+    group.append(separationButton(segment,false,blocked));
+  }
+  if(detected!==3)group.append(separationButton(segment,true,reason));
 }
 async function separationRequest(path,body) {
   const jid=selected.id,generation=selectionGeneration,cancelling=path==='/cancel';
   if(!cancelling)await preparePassageChange();
   if(selected?.id!==jid || generation!==selectionGeneration)throw new Error('The selected recording changed. Try again on its current passage.');
-  separationRequestMessage={separation:'Starting voice separation…',cancel:'Stopping voice separation…',accept:'Saving separated voices…',discard:'Keeping the original passage…',restore:'Restoring the original passage…'}[path.split('/').pop()] || 'Starting voice separation…';
+  separationRequestMessage={separation:'Starting voice separation…',cancel:'Stopping voice separation…',discard:'Discarding old voice estimates…',restore:'Restoring the original passage…'}[path.split('/').pop()] || 'Starting voice separation…';
   retrying=true;const requestGeneration=++selectionGeneration;setStatus();
   try {
     const next=await api(`/api/jobs/${jid}${path}`,{method:'POST',...(body?{body:JSON.stringify(body())}:{})});
@@ -943,32 +1047,29 @@ function playOriginalPassage(segment,episode=null) {
 }
 function playSeparatedPassage(card,segment) {
   const audio=card.querySelector('.separated-player');
-  audio.currentTime=Math.max(0,segment.start-segment.separation.origin_sample/16000);
-  audio.play().catch(error=>notice(error.message,true));
+  if(!audio)return;
+  if(audio.paused===false){audio.pause();return;}
+  const origin=segment.separation.origin_sample/16000,start=Math.max(0,segment.start-origin);
+  if(audio.currentTime<start || audio.currentTime>=segment.end-origin || audio.ended)audio.currentTime=start;
+  audio.volume=$('player').volume;audio.playbackRate=$('player').playbackRate;
+  audio.play().catch(error=>{if(error.name!=='AbortError')notice(error.message,true);});
 }
-function separationAudio(path,start,end,label) {
-  const audio=node('audio');audio.controls=true;audio.preload='none';audio.src=path;
-  audio.setAttribute('aria-label',label);
-  audio.addEventListener('loadedmetadata',()=>{audio.currentTime=start;});
-  audio.addEventListener('timeupdate',()=>{if(audio.currentTime>=end)audio.pause();});
+function separatedPlayer(segment) {
+  const voice=segment.separation,origin=voice.origin_sample/16000;
+  const audio=node('audio',undefined,'separated-player');
+  audio.preload='none';audio.hidden=true;
+  audio.src=`/api/jobs/${selected.id}/separation/${voice.episode_id}/${voice.channel}/audio`;
+  audio.addEventListener('loadedmetadata',()=>{audio.currentTime=Math.max(0,segment.start-origin);});
+  audio.addEventListener('timeupdate',()=>{if(audio.currentTime>=segment.end-origin)audio.pause();});
   audio.addEventListener('play',()=>{for(const other of document.querySelectorAll('audio'))if(other!==audio)other.pause();});
-  audio.addEventListener('error',()=>notice(`${label} unavailable. The original passage is retained.`,true));
-  return audio;
-}
-function separationPlayback(path,start,end,label) {
-  const group=node('div',undefined,'separation-playback'),audio=separationAudio(path,start,end,label);
-  audio.controls=false;audio.hidden=true;
-  group.append(separationPlayButton(audio,start,end,label),audio);return group;
-}
-function separationPlayButton(audio,start,end,label) {
-  const play=node('button',`Play ${label}`,'quiet');
-  play.addEventListener('click',()=>{
-    if(!audio.paused){audio.pause();return;}
-    if(audio.currentTime<start || audio.currentTime>=end || audio.ended)audio.currentTime=start;
-    audio.play().catch(error=>notice(error.message,true));
+  for(const event of ['play','pause','ended'])audio.addEventListener(event,()=>{
+    const seek=audio.closest('.segment')?.querySelector('.seek');
+    if(!seek)return;
+    seek.setAttribute('aria-label',`${audio.paused?'Play':'Pause'} separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
+    seek.firstChild.replaceWith(icon(audio.paused?'play':'pause'));renderIcons();
   });
-  for(const event of ['play','pause','ended'])audio.addEventListener(event,()=>{play.textContent=`${audio.paused?'Play':'Pause'} ${label}`;});
-  return play;
+  audio.addEventListener('error',()=>notice('Separated audio unavailable. Play the original recording in Details.',true));
+  return audio;
 }
 function appendPassageSeparation(body,segment) {
   const panel=node('div',undefined,'passage-separation');body.append(panel);
@@ -979,85 +1080,23 @@ function refreshPassageSeparation(card,segment) {
   if(panel && !panel.contains(document.activeElement))renderPassageSeparation(panel,segment);
 }
 function renderPassageSeparation(panel,segment) {
-  const signature=JSON.stringify([segment,selected.status,selected.passage_separation,selected.passage_retry,selected.separation_error,setupState?.separation]);
+  const signature=JSON.stringify([segment,selected.status,selected.passage_separation,selected.passage_retry,selected.separation_error,selected.separation_error_segment_id,setupState?.separation]);
   if(panel.dataset.signature===signature)return;
   panel.dataset.signature=signature;panel.replaceChildren();
-  if(isLive() && !segment.separation_candidate) {
-    if(segment.separation)panel.append(node('p',`${voiceEstimateLabel(segment.separation.channel)} · Check separated voices`,'separation-hint'));
-    return;
-  }
+  if(isLive())return;
   if(segment.separation) {
-    const voice=segment.separation,origin=voice.origin_sample/16000;
-    const audio=separationAudio(`/api/jobs/${selected.id}/separation/${voice.episode_id}/${voice.channel}/audio`,Math.max(0,segment.start-origin),segment.end-origin,`${voiceEstimateLabel(voice.channel)} separated audio`);
-    audio.className='separated-player';audio.controls=false;audio.hidden=true;panel.append(audio);
-    panel.append(separationPlayButton(audio,Math.max(0,segment.start-origin),segment.end-origin,voiceEstimateLabel(voice.channel)));
-    if(segment.review_resolution!=='words_reviewed')panel.append(node('p','Check separated voices','separation-hint'));
-    const historyPanel=node('details',undefined,'separation-history');historyPanel.append(node('summary','Compare with original'));
-    const original=node('button','Play original recording','text-button');
-    original.addEventListener('click',()=>playOriginalPassage({start:origin,end:origin+voice.length_samples/16000},voice.episode_id));historyPanel.append(original);panel.append(historyPanel);
-    if(voice.channel===0) {
-      const prior=node('button','Show original passage','text-button');
-      prior.addEventListener('click',async()=>{
-        prior.disabled=true;
-        try {
-          const jid=selected.id,generation=selectionGeneration;
-          const history=await api(`/api/jobs/${jid}/separation/${voice.episode_id}/history`);
-          if(selected?.id!==jid || generation!==selectionGeneration || !panel.isConnected)return;
-          const saved=node('div',undefined,'separation-original'),text=node('textarea');text.readOnly=true;text.value=history.original.text;text.setAttribute('aria-label','Original passage for copying');
-          saved.append(node('strong','Original passage'),text);
-          const unchanged=history.accepted.every(prior=>{
-            const current=doc.segments.find(row=>row.id===prior.id);
-            return current && ['text','speaker','start','end','machine_revision','protected_fields','language','language_detection'].every(key=>JSON.stringify(current[key]??(key==='protected_fields'?[]:null))===JSON.stringify(prior[key]??(key==='protected_fields'?[]:null)));
-          });
-          if(unchanged) {
-            const restore=node('button','Use original transcript and audio');restore.addEventListener('click',async()=>{try{await separationRequest(`/separation/${voice.episode_id}/restore`);}catch(error){notice(error.message,true);}});saved.append(restore);
-          }else saved.append(node('p','A separated passage was edited. Copy the original words above to keep those edits.','passage-review'));
-          historyPanel.append(saved);prior.remove();fitPassageText(text);
-        }catch(error){prior.disabled=false;notice(error.message,true);}
-      });historyPanel.append(prior);
-    }
+    panel.append(separatedPlayer(segment));
     return;
-  }
-  const candidate=segment.separation_candidate;
-  if(candidate) {
-    const result=node('details',undefined,'separation-comparison');result.append(node('summary','Compare voice estimates'));panel.append(result);
-    result.append(node('strong','Separated voice estimates · check both'));
-    result.append(node('p','A saved separation result is available. The original passage is retained until you choose this result.','passage-review'));
-    const original=node('div',undefined,'separation-original'),text=node('textarea');text.readOnly=true;text.value=candidate.original.text;text.setAttribute('aria-label','Original passage words');
-    original.append(node('strong','Original passage'),text,separationPlayback(`/api/jobs/${selected.id}/passages/${encodeURIComponent(segment.id)}/audio`,candidate.original.start,candidate.original.end,'Original recording'));result.append(original);
-    candidate.voices.forEach((voice,channel)=>{
-      const row=node('div',undefined,'separation-estimate');row.append(node('strong',voiceEstimateLabel(channel)));
-      row.append(node('p',voice.text || 'No supported words returned. Keep the original and review this audio.','segment-text'));
-      row.append(node('small',config.languages[voice.language] || 'Language needs review'));
-      if(voice.review || voice.transcription_review)row.append(node('p',voice.transcription_review?.reason==='overlapping_speech'?'Speech may still overlap in this estimate.':reviewReasons[voice.transcription_review?.reason] || 'Words need review.','passage-review'));
-      row.append(separationPlayback(`/api/jobs/${selected.id}/separation/${candidate.id}/${channel}/audio`,0,candidate.original.end-candidate.original.start,voiceEstimateLabel(channel)));result.append(row);
-    });
-    const actions=node('div',undefined,'separation-actions'),keep=node('button','Keep original'),use=node('button','Use both voices','primary');
-    const current=['text','speaker','start','end','language'].every(key=>JSON.stringify(segment[key]??null)===JSON.stringify(candidate.original[key]??null));
-    use.disabled=isLive() || selected.status!=='ready' || !current || candidate.voices.some(voice=>!voice.text?.trim() || !Object.hasOwn(config.languages,voice.language) || voice.language==='auto');
-    if(!current)result.append(node('p','This passage changed. Keep the original and separate its current words and audio again.','passage-review'));
-    for(const [button,action] of [[keep,'discard'],[use,'accept']])button.addEventListener('click',async()=>{try{await separationRequest(`/separation/${candidate.id}/${action}`);}catch(error){notice(error.message,true);}});
-    if(isLive()){keep.disabled=true;result.append(node('p','Review these estimates after recording stops. The original speaker turns stay in your transcript.','passage-review'));}
-    actions.append(keep,use);result.append(actions);return;
   }
   if(selected.passage_separation?.segment_id===segment.id) {
     const status=node('p',selected.passage_separation.phase || 'Separating voices…','passage-review');status.setAttribute('role','status');
     const cancel=node('button','Cancel separation');cancel.addEventListener('click',async()=>{try{await separationRequest('/cancel');}catch(error){notice(error.message,true);}});panel.append(status,cancel);return;
   }
-  const start=separationSample(segment.start),end=separationSample(segment.end);
-  const regions=segment.speaker_activity?.regions;
-  if(!Array.isArray(regions) || !regions.some(region=>region?.end_sample>start && region.start_sample<end && Array.isArray(region.speakers) && new Set(region.speakers).size>1))return;
-  const reason=separationUnavailable(segment),action=node('button','Retry voice separation');
-  action.disabled=!!reason || !!selected.passage_retry || !!selected.passage_separation || setupState?.separation?.active===true;
-  action.title=reason;action.addEventListener('click',async()=>{
-    try {
-      if(!(setupState?.separation?.ready??setupState?.separation?.installed)){openSettings('models');throw new Error('Finish setup under Transcription models in Settings to separate voices.');}
-      await separationRequest('/separation',()=>({revision:selected.revision,segment_id:segment.id}));
-    }catch(error){notice(error.message,true);}
-  });
-  const recovery=node('details');recovery.append(node('summary','Voice separation'));
-  if(reason || selected.separation_error)recovery.append(node('p',reason || selected.separation_error,'passage-review'));
-  recovery.append(action);panel.append(recovery);
+  const failed=selected.separation_error_segment_id===segment.id && selected.separation_error;
+  if(failed) {
+    panel.append(node('p',failed,'passage-review'));
+    appendSeparationRetries(panel,segment);
+  }
 }
 function reviewSampleTime(sample) {
   const units=Math.round(sample*10000/16000),minutes=Math.floor(units/600000),rest=units%600000;
@@ -1070,7 +1109,7 @@ function appendUncoveredAudio(body,segment) {
   body.append(node('p',`Audio to review: ${ranges.join('; ')}. Current words and original audio retained.`,'review-audio-ranges'));
 }
 function passageReviewReason(segment) {
-  if(segment.separation)return segment.review_resolution==='words_reviewed'?'':'Check separated voices';
+  if(segment.separation)return '';
   if(segment.review_resolution==='words_reviewed' && segment.text.trim())return hasOverlappingSpeakers(segment) ? reviewReasons.overlapping_speech : segment.speaker==='unassigned' ? 'Speaker uncertain' : '';
   if(segment.transcription_review?.reason==='refinement_conflict')return 'Previous words retained because the new passage also covers another passage needing review.';
   if(['transcription_failed','empty_result','token_limit'].includes(segment.transcription_review?.reason))return reviewReasons[segment.transcription_review.reason];
@@ -1100,8 +1139,8 @@ function appendPassageEvidence(host,segment) {
 }
 function showTranscriptPassage(segment) {
   if(segment.deleted)return false;
-  if(segment.refinement_issue?.kind==='accuracy')return true;
-  return !!segment.text.trim() || languageBlockedPassage(segment) || !!segment.separation_candidate || selected?.passage_separation?.segment_id===segment.id || passageDrafts.has(segment.id) || !!recoverablePassageDrafts.get(segment.id)?.text.trim() || segment.protected_fields?.includes('text') || segment.refinement_state==='edited';
+  if(segment.refinement_issue?.kind==='accuracy' || (selected?.separation_error_segment_id===segment.id && selected.separation_error))return true;
+  return !!segment.text.trim() || languageBlockedPassage(segment) || selected?.passage_separation?.segment_id===segment.id || passageDrafts.has(segment.id) || !!recoverablePassageDrafts.get(segment.id)?.text.trim() || segment.protected_fields?.includes('text') || segment.refinement_state==='edited';
 }
 function languageBlockedPassage(segment) {
   if(isLive() || segment.protected_fields?.includes('text') || segment.refinement_state==='edited')return false;
@@ -1144,6 +1183,7 @@ function renderRetainedAudioReview() {
       const play=node('button','Play retained audio','text-button');
       play.addEventListener('click',()=>{passageEnd=segment.end;$('player').currentTime=segment.start;$('player').play().catch(e=>notice(e.message,true));});
       row.append(play);appendPassageRepair(row,segment,passageReviewReason(segment));appendPassageSeparation(row,segment);
+      if(segment.separation_candidate)appendSeparationDetails(row,segment);
     }
     list.append(row);
   }
@@ -1260,6 +1300,7 @@ function showInspector(segment,card,force=false,visibleSource=()=>true,commit=nu
     const reset=node('button','Reset','text-button');reset.type='button';reset.addEventListener('click',()=>{timingDrafts.delete(draftKey);input.value=segment[key].toFixed(2);input.removeAttribute('aria-invalid');hint.textContent=passageTime(segment[key]);renderSaveState();});
     field.append(input,hint,reset);details.append(field);
   }
+  appendSeparationDetails(details,segment);
   appendPassageHistory(details,segment);
   appendPassageEvidence(details,segment);
   if(segment.review && markReviewable(segment)) {
@@ -1448,6 +1489,7 @@ function wirePlayback() {
     if($('position').textContent!==stamp)$('position').textContent=stamp;
     scrub.setAttribute('aria-valuetext',stamp+' of '+time(Number(scrub.max)));
   };
+  player.addEventListener('play',()=>{for(const voice of document.querySelectorAll('.separated-player'))voice.pause();});
   for(const event of ['play','pause','emptied','ended'])player.addEventListener(event,state);
   for(const event of ['loadedmetadata','timeupdate','emptied'])player.addEventListener(event,position);
   player.addEventListener('seeked',()=>{
@@ -1699,7 +1741,7 @@ async function poll() {
       // Conditional replies always carry fresh metadata; retain only the server
       // document. Never merge old duration, language, busy or Pause receipts.
       if(next.unchanged===true && next.revision===selected.revision)next.document=selected.document;
-      if (next.revision !== selected.revision) { doc = next.document ? structuredClone(next.document) : null; selected = next; if(isLive() || hasPassageDrafts()){renderSegments();refreshIdentitySuggestions();updateNameControls();}else renderEditor(); }
+      if (next.revision !== selected.revision || finishingMeeting(next)!==finishingMeeting(selected)) { doc = next.document ? structuredClone(next.document) : null; selected = next; if(isLive() || hasPassageDrafts()){renderSegments();refreshIdentitySuggestions();updateNameControls();}else renderEditor(); }
       selected = next; setStatus();
       if (finished) notice('');
       if ((changedAudio || finished) && !isLive() && selected.duration) $('player').src = `/api/jobs/${selected.id}/audio`;
@@ -1766,6 +1808,7 @@ async function changeModelSetup(path) {
 }
 function modelSetupMessage(state,failed) {
   if(state.setup_available===false)return 'Model setup requires the desktop app.';
+  if(!state.supported && hostPlatform==='linux')return 'Local models require Linux x86-64.';
   if(!state.supported)return hostPlatform==='windows'?'Local transcription is not available in this Windows build. Model setup is disabled.':'This Mac can’t run the local models. Speakerdesk needs Apple Silicon and macOS 15 or later.';
   if(failed && state.operation?.target==='separation' && !state.separation?.ready)return 'Voice separation isn’t ready.';
   if(failed)return 'Model setup did not finish.';
@@ -2204,7 +2247,7 @@ async function refreshUpdates(force=false) {
   } finally { if(pending===updatePoll)updatePoll=null; }
 }
 function renderPlatformCopy() {
-  if(hostPlatform!=='windows')return;
+  if(hostPlatform!=='windows' && hostPlatform!=='linux')return;
   const copy={
     'recovery-location-note':'Copies are kept on this PC for review. They never replace saved transcript words automatically.',
     'start-description':'Audio and live transcript save on this PC.',
@@ -2214,6 +2257,11 @@ function renderPlatformCopy() {
     'privacy-copy':'Audio and transcripts stay on this PC',
     'system-meter-label':'System audio',
   };
+  if(hostPlatform==='linux'){
+    copy['capture-note']='System audio includes all apps playing on your default output. With microphone only, the output is used privately to reduce echo.';
+    copy['recording-access-windows']='Choose the default microphone and output in Sound settings. Speakerdesk uses PipeWire or PulseAudio.';
+    copy['shortcut-duration']='Approve the shortcut on your desktop. Use an accessible text field with no selection.';
+  }
   for(const [id,text] of Object.entries(copy))$(id).textContent=text;
   $('recording-access-macos').hidden=true;
   $('recording-access-windows').hidden=false;

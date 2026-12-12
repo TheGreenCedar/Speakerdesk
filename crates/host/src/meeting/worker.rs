@@ -330,9 +330,9 @@ fn publish(
     progress: &watch::Sender<Progress>,
     events: Vec<EngineEvent>,
     rolling: &crate::routes::refinement::Rolling,
-) -> Result<(bool, Option<usize>), LiveError> {
+) -> Result<(bool, bool), LiveError> {
     let mut finished = false;
-    let mut changed = None;
+    let mut changed = false;
     let mut events = VecDeque::from(events);
     let mut boundaries = BTreeMap::new();
     while let Some(event) = events.pop_front() {
@@ -461,13 +461,7 @@ fn publish(
                     {
                         rolling.changed(index);
                     }
-                    if let Some(index) = merged
-                        .segments
-                        .iter()
-                        .position(|row| row.id == candidate.id)
-                    {
-                        changed = Some(changed.map_or(index, |old: usize| old.min(index)));
-                    }
+                    changed |= merged.segments.iter().any(|row| row.id == candidate.id);
                     let prior = document
                         .segments
                         .iter()
@@ -539,7 +533,7 @@ fn publish(
                                     .position(|row| row.id == retained.id)
                             }) {
                                 rolling.changed(index);
-                                changed = Some(changed.map_or(index, |old: usize| old.min(index)));
+                                changed = true;
                             }
                             Ok(())
                         })?;
@@ -809,9 +803,8 @@ pub(super) async fn worker(
                         events,
                         &rolling,
                     )?;
-                    if let Some(index) = changed {
+                    if changed {
                         enrichment.identity.changed();
-                        enrichment.separation.changed(index);
                     }
                     if finished {
                         eof_published = true;
@@ -826,7 +819,7 @@ pub(super) async fn worker(
                 if idle {
                     // A running child request is not preemptible. Enrichment keeps
                     // idle admission while capture audio/control needs draining.
-                    let mut discovered: Option<usize> = None;
+                    let mut discovered = false;
                     enriched = enrichment.step(&operation, &id, &mut || {
                         // Live calls use Engine's base connection, so this pump cannot recurse.
                         while let Some(events) = engine.poll().map_err(auxiliary_error)? {
@@ -841,9 +834,7 @@ pub(super) async fn worker(
                                 &rolling,
                             )
                             .map_err(auxiliary_error)?;
-                            if let Some(index) = changed {
-                                discovered = Some(discovered.map_or(index, |old| old.min(index)));
-                            }
+                            discovered |= changed;
                             if finished {
                                 eof_published = true;
                                 break;
@@ -851,9 +842,8 @@ pub(super) async fn worker(
                         }
                         Ok(())
                     })?;
-                    if let Some(index) = discovered {
+                    if discovered {
                         enrichment.identity.changed();
-                        enrichment.separation.changed(index);
                     }
                     if let Some(job) = enrichment.relinked.take() {
                         let generation = job.extra["language_context_generation"]
@@ -912,13 +902,10 @@ pub(super) async fn worker(
     }
 }
 
-/// The capture worker is the only owner: at most one identity/separation phase
-/// is pending, with live polling between phases and cleanup on recovery/shutdown.
 struct Enrichment {
     app: AppState,
     identity: crate::people_routes::LiveVoiceChecks,
     relinked: Option<Job>,
-    separation: crate::routes::separation::LiveSeparation,
 }
 impl Enrichment {
     fn new(app: AppState) -> Self {
@@ -926,7 +913,6 @@ impl Enrichment {
             app,
             identity: crate::people_routes::LiveVoiceChecks::new(true),
             relinked: None,
-            separation: crate::routes::separation::LiveSeparation::new(),
         }
     }
     fn step<F: FnMut() -> Result<(), ChildError> + Send>(
@@ -942,32 +928,28 @@ impl Enrichment {
             .get(id, false)
             .map_err(|e| LiveError::Detail(e.to_string()))?;
         let Some(job) = job else { return Ok(false) };
-        if !self.separation.pending() {
-            let models = self.app.models();
-            match operation.check_live_voice_step(&mut self.identity, models.as_ref(), &job) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(error) => {
-                    if matches!(
-                        error,
-                        LiveError::Child(
-                            ChildError::ProcessLost { .. }
-                                | ChildError::Timeout
-                                | ChildError::Cancelled
-                        )
-                    ) {
-                        return Err(error);
-                    }
-                    tracing::warn!(message = %error, "live voice check stopped");
-                    self.identity.interrupt(&mut self.app.store());
+
+        let models = self.app.models();
+        match operation.check_live_voice_step(&mut self.identity, models.as_ref(), &job) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => {
+                if matches!(
+                    error,
+                    LiveError::Child(
+                        ChildError::ProcessLost { .. }
+                            | ChildError::Timeout
+                            | ChildError::Cancelled
+                    )
+                ) {
+                    return Err(error);
                 }
+                tracing::warn!(message = %error, "live voice check stopped");
+                self.identity.interrupt(&mut self.app.store());
             }
         }
         if self.identity.pending() {
             return Ok(false);
-        }
-        if self.separation.step(&self.app, operation, &job, pump)? {
-            return Ok(true);
         }
         if !cfg!(any(target_os = "macos", windows))
             || !matches!(job.status.as_str(), "recording" | "paused")
@@ -995,7 +977,6 @@ fn auxiliary_error(error: LiveError) -> ChildError {
 impl Drop for Enrichment {
     fn drop(&mut self) {
         self.identity.interrupt(&mut self.app.store());
-        self.separation.interrupt(&self.app);
     }
 }
 

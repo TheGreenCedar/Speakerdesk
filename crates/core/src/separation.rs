@@ -12,6 +12,15 @@ use crate::{
 };
 
 pub const MODEL: &str = "mossformer2-16k@407cb030cd66340918ebb6c8cc63b18f8592cdbe";
+pub const THREE_MODEL: &str =
+    "alibabasglab/mossformer2-wsj0mix-3spk@692a242d7e83aa8fc63c6a4b18153335a465cc1c";
+pub fn model_for(count: usize) -> Option<&'static str> {
+    match count {
+        2 => Some(MODEL),
+        3 => Some(THREE_MODEL),
+        _ => None,
+    }
+}
 pub const MAX_SAMPLES: usize = (crate::limits::PASSAGE_RETRY_MAX_SECONDS * 16000.) as usize;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,10 +35,11 @@ pub struct Voice {
 
 impl Voice {
     pub fn label(&self) -> &'static str {
-        if self.channel == 0 {
-            "Voice A"
-        } else {
-            "Voice B"
+        match self.channel {
+            0 => "Voice A",
+            1 => "Voice B",
+            2 => "Voice C",
+            _ => "Unknown voice",
         }
     }
     pub fn contains(&self, segment: &Segment) -> bool {
@@ -55,16 +65,16 @@ pub struct Candidate {
     pub id: String,
     pub source_key: String,
     pub original: Box<Segment>,
-    pub voices: [CandidateVoice; 2],
+    pub voices: Vec<CandidateVoice>,
     pub model: String,
     #[serde(default)]
-    pub speech_ranges: [Vec<(usize, usize)>; 2],
+    pub speech_ranges: Vec<Vec<(usize, usize)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct History {
     pub original: Box<Segment>,
-    pub accepted: [Segment; 2],
+    pub accepted: Vec<Segment>,
 }
 
 pub fn sample_bounds(segment: &Segment) -> Result<(u64, u64), ApiError> {
@@ -90,78 +100,71 @@ pub fn sample_bounds(segment: &Segment) -> Result<(u64, u64), ApiError> {
     Ok((start, end))
 }
 
-/// A union of track labels cannot establish simultaneous speech.
-pub fn eligible(job: &Job, segment: &Segment) -> Result<(), ApiError> {
+/// The count must be observed at the same instant. Only an explicit user
+/// request can override a missed overlap. Never use that override to name people.
+pub fn eligible(job: &Job, segment: &Segment) -> Result<&'static str, ApiError> {
+    select_model(job, segment, false)
+}
+
+pub fn select_model(
+    job: &Job,
+    segment: &Segment,
+    ask_three: bool,
+) -> Result<&'static str, ApiError> {
     if job.status != "ready" {
         return Err(ApiError::new(
             409,
             "Separate an original passage after the recording is ready.",
         ));
     }
-    eligible_source(job, segment)
-}
-
-/// Capture's serial owner may process a completed original passage under its
-/// existing operation. Manual saved-passage routes keep their ready-only guard.
-pub fn eligible_live(job: &Job, segment: &Segment) -> Result<(), ApiError> {
-    if !matches!(
-        job.status.as_str(),
-        "recording" | "paused" | "finishing" | "ready"
-    ) || segment.canonical_utterance_id.is_none()
-        || segment.rest.get("canonical_state").and_then(Value::as_str) != Some("sealed")
-        || segment
-            .protected_fields
-            .as_ref()
-            .is_some_and(|fields| !fields.is_empty())
-    {
-        return Err(ApiError::new(
-            409,
-            "Live separation needs a completed, unedited passage.",
-        ));
-    }
-    eligible_source(job, segment)
-}
-
-fn eligible_source(job: &Job, segment: &Segment) -> Result<(), ApiError> {
-    if segment.separation.is_some() {
+    if segment.separation.is_some() || segment.rest.get("deleted") == Some(&Value::Bool(true)) {
         return Err(ApiError::new(409, "Separate an original passage."));
     }
     let (start, end) = sample_bounds(segment)?;
-    let activity = segment
-        .speaker_activity
-        .as_ref()
-        .and_then(|v| serde_json::from_value::<crate::voice::SpeakerActivity>(v.clone()).ok())
-        .ok_or_else(|| ApiError::new(409, "This passage has no observed two-voice overlap."))?;
-    if Some(activity.audio_revision) != segment.audio_revision
-        || activity.observed_end_sample < end as i64
-    {
-        return Err(ApiError::new(
-            409,
-            "The passage's audio observations are stale.",
-        ));
-    }
     let mut tracks = BTreeSet::new();
-    let mut overlap = false;
-    for region in activity.regions {
-        if region.end_sample <= start as i64 || region.start_sample >= end as i64 {
-            continue;
-        }
-        if region.start_sample < 0 || region.end_sample <= region.start_sample {
+    let mut peak = 0;
+    if let Some(raw) = segment.speaker_activity.as_ref() {
+        let activity: crate::voice::SpeakerActivity = serde_json::from_value(raw.clone())
+            .map_err(|_| ApiError::new(409, "The passage’s audio observations are invalid."))?;
+        if Some(activity.audio_revision) != segment.audio_revision
+            || activity.observed_end_sample < end as i64
+        {
             return Err(ApiError::new(
                 409,
-                "The passage's audio observations are invalid.",
+                "The passage's audio observations are stale.",
             ));
         }
-        let region_tracks: BTreeSet<_> = region.speakers.iter().collect();
-        overlap |= region_tracks.len() == 2;
-        tracks.extend(region.speakers);
+        for region in activity.regions {
+            if region.end_sample <= start as i64 || region.start_sample >= end as i64 {
+                continue;
+            }
+            let speakers: BTreeSet<_> = region.speakers.iter().collect();
+            if region.start_sample < 0
+                || region.end_sample <= region.start_sample
+                || speakers.len() != region.speakers.len()
+            {
+                return Err(ApiError::new(
+                    409,
+                    "The passage's audio observations are invalid.",
+                ));
+            }
+            peak = peak.max(speakers.len());
+            tracks.extend(region.speakers);
+        }
     }
-    if tracks.len() != 2 || !overlap {
+    let model = if ask_three && tracks.len() <= 3 {
+        THREE_MODEL
+    } else if !ask_three
+        && peak == tracks.len()
+        && let Some(model) = model_for(peak)
+    {
+        model
+    } else {
         return Err(ApiError::new(
             409,
-            "Separation needs an observed overlap between exactly two voices.",
+            "Choose a passage where two or three voices overlap.",
         ));
-    }
+    };
     if job
         .extra
         .get("language_history")
@@ -179,7 +182,7 @@ fn eligible_source(job: &Job, segment: &Segment) -> Result<(), ApiError> {
             "Choose a passage inside one language setting.",
         ));
     }
-    Ok(())
+    Ok(model)
 }
 
 /// Only source and language epochs covering this passage affect its result.
@@ -214,24 +217,7 @@ pub fn accept(
     job: &mut Job,
     passage_id: &str,
     candidate_id: &str,
-) -> Result<[Segment; 2], ApiError> {
-    accept_current(job, passage_id, candidate_id, false)
-}
-
-pub fn accept_live(
-    job: &mut Job,
-    passage_id: &str,
-    candidate_id: &str,
-) -> Result<[Segment; 2], ApiError> {
-    accept_current(job, passage_id, candidate_id, true)
-}
-
-fn accept_current(
-    job: &mut Job,
-    passage_id: &str,
-    candidate_id: &str,
-    live: bool,
-) -> Result<[Segment; 2], ApiError> {
+) -> Result<Vec<Segment>, ApiError> {
     let candidate = job
         .document
         .as_ref()
@@ -240,17 +226,9 @@ fn accept_current(
         .filter(|c| c.id == candidate_id)
         .cloned()
         .ok_or_else(|| ApiError::new(409, "This separation candidate is no longer available."))?;
-    let current = if live {
-        job.document
-            .as_ref()
-            .and_then(|d| d.segments.iter().find(|s| s.id == passage_id))
-            .is_some_and(|s| {
-                eligible_live(job, s).is_ok() && source_key(job, s) == candidate.source_key
-            })
-    } else {
-        fresh(job, &candidate)
-    };
-    if !current {
+    if model_for(candidate.voices.len()) != Some(candidate.model.as_str())
+        || !fresh(job, &candidate)
+    {
         return Err(ApiError::new(
             409,
             "The passage changed. Separate its current words and audio again.",
@@ -261,44 +239,49 @@ fn accept_current(
     }) {
         return Err(ApiError::new(
             409,
-            "Both voice estimates need supported, nonempty words before replacing the original.",
+            "Each voice needs a transcript before replacing the original.",
         ));
     }
     let (origin, end) = sample_bounds(&candidate.original)?;
-    let pair: [Segment; 2] = std::array::from_fn(|channel| {
-        let mut row = (*candidate.original).clone();
-        row.id = format!("{}-{}", candidate.id, channel);
-        row.start = origin as f64 / 16000.;
-        row.end = end as f64 / 16000.;
-        row.text = candidate.voices[channel].text.clone();
-        row.speaker = "unassigned".into();
-        row.language = Some(candidate.voices[channel].language.clone());
-        row.language_detection = None;
-        row.transcription_review = candidate.voices[channel].transcription_review.clone();
-        row.review = Some(true);
-        row.review_resolution = Some("separated_estimate".into());
-        row.protected_fields = None;
-        row.machine_revision = Some(0);
-        row.refinement_state = Some("separated".into());
-        row.canonical_utterance_id = None;
-        row.speaker_activity = None;
-        row.capture_source = None;
-        row.acoustic_evidence = None;
-        row.retry_candidate = None;
-        row.separation_candidate = None;
-        crate::edit::clear_alignment_bundle(&mut row);
-        row.rest.clear();
-        row.rest.insert("voice_eligible".into(), json!(false));
-        row.separation = Some(Voice {
-            episode_id: candidate.id.clone(),
-            original_id: passage_id.into(),
-            channel: channel as u8,
-            origin_sample: origin,
-            length_samples: end - origin,
-            model: candidate.model.clone(),
-        });
-        row
-    });
+    let rows: Vec<Segment> = candidate
+        .voices
+        .iter()
+        .enumerate()
+        .map(|(channel, voice)| {
+            let mut row = (*candidate.original).clone();
+            row.id = format!("{}-{}", candidate.id, channel);
+            row.start = origin as f64 / 16000.;
+            row.end = end as f64 / 16000.;
+            row.text = voice.text.clone();
+            row.speaker = "unassigned".into();
+            row.language = Some(voice.language.clone());
+            row.language_detection = None;
+            row.transcription_review = voice.transcription_review.clone();
+            row.review = Some(voice.review);
+            row.review_resolution = None;
+            row.protected_fields = None;
+            row.machine_revision = Some(0);
+            row.refinement_state = Some("separated".into());
+            row.canonical_utterance_id = None;
+            row.speaker_activity = None;
+            row.capture_source = None;
+            row.acoustic_evidence = None;
+            row.retry_candidate = None;
+            row.separation_candidate = None;
+            crate::edit::clear_alignment_bundle(&mut row);
+            row.rest.clear();
+            row.rest.insert("voice_eligible".into(), json!(false));
+            row.separation = Some(Voice {
+                episode_id: candidate.id.clone(),
+                original_id: passage_id.into(),
+                channel: channel as u8,
+                origin_sample: origin,
+                length_samples: end - origin,
+                model: candidate.model.clone(),
+            });
+            row
+        })
+        .collect();
     let document = job.document.as_mut().expect("candidate document");
     document
         .speakers
@@ -309,16 +292,16 @@ fn accept_current(
         .iter()
         .position(|s| s.id == passage_id)
         .expect("candidate passage");
-    document.segments.splice(index..=index, pair.clone());
+    document.segments.splice(index..=index, rows.clone());
     let history = History {
         original: candidate.original,
-        accepted: pair.clone(),
+        accepted: rows.clone(),
     };
     job.extra
         .entry("separation_history")
         .or_insert_with(|| json!({}))[&candidate.id] =
         serde_json::to_value(history).expect("history serializes");
-    Ok(pair)
+    Ok(rows)
 }
 
 pub fn restore(job: &mut Job, episode_id: &str) -> Result<(), ApiError> {
@@ -343,8 +326,9 @@ pub fn restore(job: &mut Job, episode_id: &str) -> Result<(), ApiError> {
         })
         .map(|(i, _)| i)
         .collect();
-    if positions.len() != 2
-        || positions[1] != positions[0] + 1
+    if !(2..=3).contains(&positions.len())
+        || positions.len() != history.accepted.len()
+        || positions.windows(2).any(|w| w[1] != w[0] + 1)
         || history
             .accepted
             .iter()
@@ -358,9 +342,10 @@ pub fn restore(job: &mut Job, episode_id: &str) -> Result<(), ApiError> {
             "A separated passage was edited. Copy from the original instead of replacing those edits.",
         ));
     }
-    document
-        .segments
-        .splice(positions[0]..=positions[1], [*history.original]);
+    document.segments.splice(
+        positions[0]..=positions[positions.len() - 1],
+        [*history.original],
+    );
     Ok(())
 }
 
@@ -388,10 +373,10 @@ pub fn run<M: crate::models::Models + ?Sized>(
     Ok((audio, voices))
 }
 
-pub type SeparatedVoices = (
-    crate::ipc::SeparatedAudio,
-    [CandidateVoice; 2],
-    [Vec<(usize, usize)>; 2],
+pub type SeparatedVoices<const N: usize = 2> = (
+    crate::ipc::SeparatedAudio<N>,
+    [CandidateVoice; N],
+    [Vec<(usize, usize)>; N],
 );
 
 pub fn run_with_evidence<M: crate::models::Models + ?Sized>(
@@ -399,17 +384,35 @@ pub fn run_with_evidence<M: crate::models::Models + ?Sized>(
     pcm: &[f32],
     language: &str,
 ) -> Result<SeparatedVoices, crate::error::ChildError> {
-    let audio = prepare_audio(models.separate(pcm)?, pcm.len())?;
-    let (a, a_regions) = decode_voice_with_evidence(models, &audio.channels[0], language)?;
-    let (b, b_regions) = decode_voice_with_evidence(models, &audio.channels[1], language)?;
-    Ok((audio, [a, b], [a_regions, b_regions]))
+    transcribe_tracks(models, models.separate(pcm)?, pcm.len(), language)
 }
 
-/// The same quantization is used by saved work and the capture continuation.
-pub fn prepare_audio(
-    mut audio: crate::ipc::SeparatedAudio,
+pub fn transcribe_tracks<M: crate::models::Models + ?Sized, const N: usize>(
+    models: &M,
+    audio: crate::ipc::SeparatedAudio<N>,
     samples: usize,
-) -> Result<crate::ipc::SeparatedAudio, crate::error::ChildError> {
+    language: &str,
+) -> Result<SeparatedVoices<N>, crate::error::ChildError> {
+    let audio = prepare_audio(audio, samples)?;
+    let mut voices = Vec::with_capacity(N);
+    let mut ranges = std::array::from_fn(|_| Vec::new());
+    for (channel, range) in audio.channels.iter().zip(&mut ranges) {
+        let (voice, regions) = decode_voice_with_evidence(models, channel, language)?;
+        voices.push(voice);
+        *range = regions;
+    }
+    Ok((
+        audio,
+        voices.try_into().expect("one transcript per channel"),
+        ranges,
+    ))
+}
+
+/// Quantize once so playback and decoding use the same samples.
+pub fn prepare_audio<const N: usize>(
+    mut audio: crate::ipc::SeparatedAudio<N>,
+    samples: usize,
+) -> Result<crate::ipc::SeparatedAudio<N>, crate::error::ChildError> {
     audio.validate(samples)?;
     let peak = audio
         .channels
@@ -491,7 +494,7 @@ mod tests {
         serde_json::from_value(json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"mix","status":"ready","language":"en","duration":2.,"created":0.,"updated":0.,"document":{"speakers":{},"segments":[{"id":"p","start":0.,"end":2.,"speaker":"overlap","text":"mixed words","audio_revision":0,"speaker_activity":{"audio_revision":0,"observed_end_sample":32000,"regions":[{"start_sample":0,"end_sample":32000,"speakers":["speaker_0","speaker_1"]}]}}]}})).unwrap()
     }
     #[test]
-    fn completed_capture_overlap_does_not_require_stop() {
+    fn completed_capture_overlap_waits_for_stop() {
         let mut job = job();
         job.status = "recording".into();
         let row = &mut job.document.as_mut().unwrap().segments[0];
@@ -501,10 +504,11 @@ mod tests {
             eligible(&job, &job.document.as_ref().unwrap().segments[0]).is_err(),
             "manual routes remain saved-only"
         );
-        assert!(eligible_live(&job, &job.document.as_ref().unwrap().segments[0]).is_ok());
+        job.status = "ready".into();
+        assert!(eligible(&job, &job.document.as_ref().unwrap().segments[0]).is_ok());
     }
     #[test]
-    fn requires_actual_concurrency_and_exactly_two_tracks() {
+    fn automatic_requires_all_selected_tracks_to_overlap() {
         let mut job = job();
         assert!(eligible(&job, &job.document.as_ref().unwrap().segments[0]).is_ok());
         for regions in [
@@ -528,12 +532,14 @@ mod tests {
             source_key: source_key(&job, &original),
             original: Box::new(original.clone()),
             model: MODEL.into(),
-            voices: std::array::from_fn(|i| CandidateVoice {
-                text: format!("voice {i}"),
-                language: "en".into(),
-                review: false,
-                transcription_review: None,
-            }),
+            voices: (0..2)
+                .map(|i| CandidateVoice {
+                    text: format!("voice {i}"),
+                    language: "en".into(),
+                    review: false,
+                    transcription_review: None,
+                })
+                .collect(),
         };
         job.document.as_mut().unwrap().segments[0].separation_candidate =
             Some(Box::new(candidate.clone()));

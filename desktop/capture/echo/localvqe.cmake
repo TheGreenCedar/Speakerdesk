@@ -27,3 +27,19 @@ else()
   set_source_files_properties("${LOCALVQE_SOURCE}/daf_frontend.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 target_link_libraries(speakerdesk_echo PRIVATE speakerdesk_localvqe)
+if(WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
+  # Use only the SGEMM dispatch point in pinned GGML. No upstream SIMD kernels.
+  set(cpu_dir "${LOCALVQE_SOURCE}/vendor/ggml/src/ggml-cpu")
+  set(ordered_sgemm "${CMAKE_CURRENT_LIST_DIR}/ordered_sgemm.c")
+  target_sources(ggml-cpu PRIVATE "${ordered_sgemm}")
+  set_source_files_properties("${cpu_dir}/ggml-cpu.c" TARGET_DIRECTORY ggml-cpu
+    PROPERTIES COMPILE_DEFINITIONS GGML_USE_LLAMAFILE=1)
+  if(MSVC)
+    # Only the non-inlined intrinsic kernel may execute AVX2 instructions.
+    set_source_files_properties("${ordered_sgemm}" TARGET_DIRECTORY ggml-cpu
+      PROPERTIES COMPILE_OPTIONS "/fp:strict")
+  else()
+    set_source_files_properties("${ordered_sgemm}" TARGET_DIRECTORY ggml-cpu
+      PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+endif()

@@ -140,6 +140,10 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/jobs/{jid}/refinement/revisions/{window}",
             get(crate::routes::refinement::history),
         )
+        .route(
+            "/api/jobs/{jid}/refinement/revisions/{window}/restore",
+            post(crate::routes::refinement::restore_turns),
+        )
 }
 fn error(error: ApiError) -> Response {
     (

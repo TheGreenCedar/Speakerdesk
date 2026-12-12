@@ -13,7 +13,7 @@ test('a bad time stays reachable until reset, then the passage can be removed',a
   assert.equal(f.run('calls'),0);
   assert.equal(f.run("$('inspector').hidden"),false);
   assert.match(f.run("$('notice').textContent"),/timing/i);
-  await assert.rejects(f.run("separationRequest('/separation/accept',()=>({}))"),/timing/i);
+  await assert.rejects(f.run("separationRequest('/separation/episode/restore',()=>({}))"),/timing/i);
   details.querySelectorAll('button').filter(button=>button.textContent==='Reset')[1].click();
   await f.run('removePassage(doc.segments[0])');
   assert.equal(f.run('calls'),1);

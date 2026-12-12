@@ -152,16 +152,20 @@ pub struct MetricsOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SeparatedAudio {
+#[serde(bound(
+    serialize = "[Vec<f32>; N]: Serialize",
+    deserialize = "[Vec<f32>; N]: Deserialize<'de>"
+))]
+pub struct SeparatedAudio<const N: usize = 2> {
     pub model: String,
-    pub channels: [Vec<f32>; 2],
+    pub channels: [Vec<f32>; N],
 }
 
-impl SeparatedAudio {
+impl<const N: usize> SeparatedAudio<N> {
     pub fn validate(&self, length: usize) -> Result<(), ChildError> {
         if length == 0
             || length > crate::separation::MAX_SAMPLES
-            || self.model != crate::separation::MODEL
+            || crate::separation::model_for(N) != Some(self.model.as_str())
             || self
                 .channels
                 .iter()
@@ -256,6 +260,10 @@ pub enum Request {
         pcm: Vec<f32>,
         text: String,
     },
+    PrepareThreeVoices,
+    SeparateThree {
+        pcm: Vec<f32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -279,6 +287,7 @@ pub enum Response {
     SeparationProgress(Option<SeparatedAudio>),
     TranscriptionProgress(Option<AsrText>),
     TimedText(Vec<TimedUnit>),
+    SeparatedThree(SeparatedAudio<3>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -303,7 +312,11 @@ pub fn request_timeout(request: &Request) -> Duration {
         Request::CtcScores { .. } | Request::AlignText { .. } => 30,
         Request::EmbedVoice { .. } => 10,
         Request::VadFeed { .. } | Request::DiarFeed { .. } => 10,
-        Request::SetupCheck { .. } | Request::PrepareAlignment | Request::PrepareSeparation => 120,
+        Request::SetupCheck { .. }
+        | Request::PrepareAlignment
+        | Request::PrepareSeparation
+        | Request::PrepareThreeVoices
+        | Request::SeparateThree { .. } => 120,
         Request::Hello { .. }
         | Request::VadOpen { .. }
         | Request::VadClose { .. }

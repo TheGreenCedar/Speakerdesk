@@ -36,6 +36,7 @@ use crate::{
 struct Assets;
 
 pub(crate) struct NativeModels {
+    catalog: Vec<crate::setup::ModelArtifact>,
     supervisor: Arc<InferenceSupervisor>,
     root: PathBuf,
     alignment: RwLock<Option<Arc<speakerdesk_core::alignment::Vocabulary>>>,
@@ -45,6 +46,18 @@ pub(crate) struct NativeModels {
     notices: PathBuf,
     setup: crate::setup::SetupService,
     task: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_voice_model() -> speakerdesk_core::voice::VoiceModel {
+    speakerdesk_core::voice::VoiceModel::new(
+        "PalabraAI/redimnet2",
+        speakerdesk_core::voice::LINUX_VOICE_REVISION,
+        "89c532e48539bebddc168e773cdcbf014b1941043c50d0a4ff7ccd1139efa5f1",
+        192,
+        16000,
+    )
+    .expect("pinned Linux CPU voice model")
 }
 
 impl ApplicationModels for NativeModels {
@@ -98,7 +111,21 @@ impl ApplicationModels for NativeModels {
             .read()
             .expect("separation capability")
             .is_none()
-            && crate::setup::separation_artifact().present(&self.model_root)
+            && self
+                .catalog
+                .iter()
+                .any(|model| model.id == "mossformer2-16k" && model.present(&self.model_root))
+    }
+    fn separate_three_passage(
+        &self,
+        pcm: &[f32],
+        language: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices<3>, String> {
+        let models = self.supervisor.models(cancellation.clone());
+        let audio = models.separate_three(pcm).map_err(|e| e.to_string())?;
+        speakerdesk_core::separation::transcribe_tracks(&models, audio, pcm.len(), language)
+            .map_err(|e| e.to_string())
     }
     fn separate_passage_with_evidence(
         &self,
@@ -127,6 +154,52 @@ impl ApplicationModels for NativeModels {
                 .is_some_and(|active| active.model == policy.calibration.model))
         .then_some(policy)
     }
+    #[cfg(target_os = "linux")]
+    fn meeting_track_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
+        let model = self.voice_policy()?.model;
+        if model != linux_voice_model() {
+            return None;
+        }
+        // Two independent references per voice, tested on 12 other synthetic
+        // utterances. This policy can never authorize saved voice recognition.
+        speakerdesk_core::voice::Calibration::new(
+            model,
+            "linux-flite-four-voices-solo-holdout-v1",
+            0.80,
+            0.15,
+            12,
+            36,
+            0.,
+            1. / 12.,
+            2,
+        )
+        .ok()
+    }
+    #[cfg(target_os = "linux")]
+    fn automatic_track_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
+        use speakerdesk_core::voice::{Calibration, separation::Policy};
+        let model = self.meeting_track_policy()?.model;
+        if !self.separation_available() {
+            return None;
+        }
+        // Six held-out synthetic mixtures. Counts describe individual channels,
+        // never stored people. Both channels must pass before assigning the pair.
+        Some(Policy {
+            separator_model: speakerdesk_core::separation::MODEL.into(),
+            calibration: Calibration::new(
+                model,
+                "linux-flite-four-voices-mossformer2-holdout-v1",
+                0.80,
+                0.15,
+                12,
+                36,
+                0.,
+                0.25,
+                2,
+            )
+            .ok()?,
+        })
+    }
     fn embed_voice(
         &self,
         pcm: &[f32],
@@ -147,6 +220,8 @@ impl ApplicationModels for NativeModels {
         let mut hash = Sha256::new();
         hash.update(env!("CARGO_PKG_VERSION"));
         hash.update(crate::setup::import_artifact_identity());
+        #[cfg(target_os = "linux")]
+        hash.update(native_alignment_descriptor().candidate_runtime);
         Some(format!("bounded-import-v1:{:x}", hash.finalize()))
     }
     fn infer_progress(
@@ -195,7 +270,7 @@ impl NativeModels {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let native = self.clone();
-        native.setup.begin(&crate::setup::artifacts(), download);
+        native.setup.begin(&native.catalog, download);
         if !download {
             app.set_issues(vec!["Initializing native speech models…".into()]);
         }
@@ -296,7 +371,7 @@ impl NativeModels {
         cancel: &CancellationToken,
         all: bool,
     ) -> Result<(), String> {
-        let artifacts = crate::setup::artifacts();
+        let artifacts = self.catalog.clone();
         *self
             .separation_error
             .write()
@@ -309,6 +384,18 @@ impl NativeModels {
         let mut ordinary_errors = true;
         let mut alignment = None;
         let mut voice = None;
+        let expected_voice = native_voice_policy();
+        // The Linux protocol fixture replays Nano and the Core ML voice identity.
+        #[cfg(all(target_os = "linux", feature = "fixtures"))]
+        let expected_voice = if artifacts.iter().any(|model| model.id == "cohere-nano") {
+            coreml_voice_policy()
+        } else {
+            expected_voice
+        };
+        #[cfg(target_os = "linux")]
+        {
+            *self.voice.write().expect("voice capability") = None;
+        }
         for artifact in &artifacts {
             if cancel.is_cancelled() {
                 return Err("Model setup cancelled".into());
@@ -317,8 +404,9 @@ impl NativeModels {
                 "silero-speech" => format!("{}@{}", artifact.repo, &artifact.revision[..7]),
                 "coarse-alignment" => native_alignment_descriptor().checkpoint.into(),
                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
-                "redimnet2-b6" => native_voice_policy()
-                    .map(|policy| policy.model.revision)
+                "redimnet2-b6" => expected_voice
+                    .as_ref()
+                    .map(|policy| policy.model.revision.clone())
                     .unwrap_or_default(),
                 _ => format!("{}@{}", artifact.repo, artifact.revision),
             };
@@ -344,7 +432,7 @@ impl NativeModels {
                     )?));
                 }
                 if artifact.id == "redimnet2-b6" {
-                    voice = Some(native_voice_policy().ok_or_else(|| {
+                    voice = Some(expected_voice.clone().ok_or_else(|| {
                         "Model initialization returned an unexpected identity".to_owned()
                     })?);
                 }
@@ -407,7 +495,7 @@ impl NativeModels {
         let mut completed = 0;
         #[cfg(windows)]
         let mut released_models = false;
-        for model in crate::setup::artifacts() {
+        for model in self.catalog.iter().cloned() {
             if !installer
                 .installed(&model, cancel)
                 .await
@@ -422,7 +510,8 @@ impl NativeModels {
                     .await
                     .map_err(|e| e.to_string())?
                 {
-                    let separation = model.id == "mossformer2-16k";
+                    let triple = model.id == "mossformer2-3spk";
+                    let separation = triple || model.id == "mossformer2-16k";
                     self.setup.phase(if separation {
                         "Preparing separation weights"
                     } else {
@@ -431,7 +520,9 @@ impl NativeModels {
                     let supervisor = self.supervisor.clone();
                     let cancellation = cancel.clone();
                     tokio::task::spawn_blocking(move || {
-                        if separation {
+                        if triple {
+                            supervisor.prepare_three(&cancellation)
+                        } else if separation {
                             supervisor.prepare_separation(&cancellation)
                         } else {
                             supervisor.prepare_alignment(&cancellation)
@@ -481,7 +572,11 @@ fn native_alignment_descriptor() -> &'static speakerdesk_core::timing_policy::De
     {
         &speakerdesk_core::timing_policy::WINDOWS
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        &speakerdesk_core::timing_policy::LINUX
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         &speakerdesk_core::timing_policy::NANO
     }
@@ -572,33 +667,58 @@ pub(crate) fn native_voice_policy() -> Option<speakerdesk_core::voice::Calibrati
         let metadata = serde_json::from_str(WINDOWS_VOICE_POLICY).ok()?;
         windows_voice_calibration(&metadata, false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        use speakerdesk_core::voice::{Calibration, VoiceModel};
-        // Frozen synthetic policy verified on native Core ML; legacy profile spaces stay distinct.
-        let model = VoiceModel::new(
-            "aufklarer/ReDimNet2-B6-CoreML",
-            "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU",
-            "cf8cc300e240efaed56cb931bd7715ded41b66bf55af7e9a19d0b17e7fe986c9",
-            192,
-            16000,
+        // Preserve the frozen desktop thresholds. The Linux public pilot
+        // matched eleven known pairs and rejected all four unknown pairs.
+        speakerdesk_core::voice::Calibration::new(
+            linux_voice_model(),
+            "librispeech-clean-ordinary-linux-v1",
+            0.7264125328398843,
+            0.10003429964182987,
+            12,
+            4,
+            0.,
+            1. / 12.,
+            2,
         )
-        .expect("pinned voice identity");
-        Some(
-            Calibration::new(
-                model,
-                "macos-compact-tts-development-v1:calibration",
-                0.7264125328398843,
-                0.10003429964182987,
-                8,
-                4,
-                0.,
-                0.,
-                2,
-            )
-            .expect("measured voice policy"),
-        )
+        .ok()
     }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        coreml_voice_policy()
+    }
+}
+
+#[cfg(any(
+    not(any(windows, target_os = "linux")),
+    all(target_os = "linux", feature = "fixtures")
+))]
+fn coreml_voice_policy() -> Option<speakerdesk_core::voice::Calibration> {
+    use speakerdesk_core::voice::{Calibration, VoiceModel};
+    // Frozen synthetic policy verified on native Core ML; legacy profile spaces stay distinct.
+    let model = VoiceModel::new(
+        "aufklarer/ReDimNet2-B6-CoreML",
+        "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU",
+        "cf8cc300e240efaed56cb931bd7715ded41b66bf55af7e9a19d0b17e7fe986c9",
+        192,
+        16000,
+    )
+    .expect("pinned voice identity");
+    Some(
+        Calibration::new(
+            model,
+            "macos-compact-tts-development-v1:calibration",
+            0.7264125328398843,
+            0.10003429964182987,
+            8,
+            4,
+            0.,
+            0.,
+            2,
+        )
+        .expect("measured voice policy"),
+    )
 }
 
 pub(crate) fn native_separated_voice_policy() -> Option<speakerdesk_core::voice::separation::Policy>
@@ -612,7 +732,28 @@ pub(crate) fn native_separated_voice_policy() -> Option<speakerdesk_core::voice:
             calibration,
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use speakerdesk_core::voice::{Calibration, separation::Policy};
+        // After explicit acceptance only. Development counts cover the
+        // prepared query crops, with four disjoint speakers held out.
+        Some(Policy {
+            separator_model: "mossformer2-16k@407cb030cd66340918ebb6c8cc63b18f8592cdbe".into(),
+            calibration: Calibration::new(
+                linux_voice_model(),
+                "librispeech-clean-generated-query-linux-v1:development-6-speakers",
+                0.7264125328398843,
+                0.10003429964182987,
+                6,
+                36,
+                0.,
+                0.,
+                2,
+            )
+            .ok()?,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         use speakerdesk_core::voice::{Calibration, VoiceModel, separation::Policy};
         // Frozen clean public generated-query pilot; these observed rates do not
@@ -736,6 +877,10 @@ mod voice_policy_tests {
         if cfg!(windows) {
             assert_eq!(active, ordinary);
             assert_eq!(active_separated.calibration, separated);
+        } else if cfg!(target_os = "linux") {
+            assert_ne!(active.model, ordinary.model);
+            assert_ne!(active.model, mac_model());
+            assert_eq!(active.model, active_separated.calibration.model);
         } else {
             assert_eq!(active.model, mac_model());
             assert_eq!(active_separated.calibration.model, mac_model());
@@ -744,9 +889,41 @@ mod voice_policy_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_voice_policies_keep_distinct_evidence_and_reject_other_profile_spaces() {
+        let policy = native_voice_policy().unwrap();
+        let separated = native_separated_voice_policy().unwrap();
+        assert_eq!(policy.model, linux_voice_model());
+        assert_eq!(separated.calibration.model, policy.model);
+        assert_eq!(
+            separated.separator_model,
+            speakerdesk_core::separation::MODEL
+        );
+        assert_ne!(separated.calibration.dataset_id, policy.dataset_id);
+        assert_eq!((policy.genuine_trials, policy.impostor_trials), (12, 4));
+        assert_eq!(policy.false_reject_rate, 1. / 12.);
+        for calibration in [&policy, &separated.calibration] {
+            assert_eq!(calibration.threshold, 0.7264125328398843);
+            assert_eq!(calibration.margin, 0.10003429964182987);
+            assert_eq!(calibration.minimum_clips, 2);
+            rejects_other_profiles(
+                calibration,
+                windows_voice_calibration(&metadata(), false).unwrap().model,
+            );
+        }
+    }
+
     #[test]
     fn windows_policy_keeps_incompatible_saved_profiles_unchanged_and_ineligible() {
         let policy = windows_voice_calibration(&metadata(), false).unwrap();
+        rejects_other_profiles(&policy, mac_model());
+    }
+
+    fn rejects_other_profiles(
+        policy: &speakerdesk_core::voice::Calibration,
+        other_model: VoiceModel,
+    ) {
         let mut vector = vec![0.; policy.model.dimension];
         vector[0] = 1.;
         let vectors = vec![vector.clone(), vector.clone()];
@@ -758,7 +935,7 @@ mod voice_policy_tests {
             serde_json::from_str(include_str!("../../../speakerdesk/voice_calibration.json"))
                 .unwrap();
         let mut profiles: Vec<_> = [
-            mac_model(),
+            other_model,
             serde_json::from_value(legacy["model"].clone()).unwrap(),
         ]
         .into_iter()
@@ -775,7 +952,7 @@ mod voice_policy_tests {
         .collect();
         let before = serde_json::to_value(&profiles).unwrap();
         assert!(
-            propose_match(&policy.model, &policy, &vectors, &profiles)
+            propose_match(&policy.model, policy, &vectors, &profiles)
                 .unwrap()
                 .is_none()
         );
@@ -791,7 +968,7 @@ mod voice_policy_tests {
             consent: draft.consent,
         });
         assert_eq!(
-            propose_match(&policy.model, &policy, &vectors, &profiles)
+            propose_match(&policy.model, policy, &vectors, &profiles)
                 .unwrap()
                 .unwrap()
                 .person_id,
@@ -953,14 +1130,40 @@ pub fn run(
     model_root: PathBuf,
     executable: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_catalog(storage, model_root, executable, crate::setup::artifacts())
+}
+
+// The fixture implements the Nano protocol and recorded Core ML identities
+// on Linux CI. Only the fixture executable selects this catalog.
+#[cfg(all(feature = "fixtures", target_os = "linux"))]
+pub fn run_fixture(
+    storage: PathBuf,
+    model_root: PathBuf,
+    executable: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_catalog(
+        storage,
+        model_root,
+        executable,
+        crate::setup::nano_artifacts(),
+    )
+}
+
+fn run_with_catalog(
+    storage: PathBuf,
+    model_root: PathBuf,
+    executable: PathBuf,
+    catalog: Vec<crate::setup::ModelArtifact>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(serve(storage, model_root, executable))
+    runtime.block_on(serve(storage, catalog, model_root, executable))
 }
 
 async fn serve(
     storage: PathBuf,
+    catalog: Vec<crate::setup::ModelArtifact>,
     model_root: PathBuf,
     executable: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -973,7 +1176,7 @@ async fn serve(
     let notices = executable
         .parent()
         .ok_or("native executable has no parent directory")?
-        .join(if cfg!(windows) {
+        .join(if cfg!(any(windows, target_os = "linux")) {
             "THIRD_PARTY_NOTICES.txt"
         } else {
             "../Resources/THIRD_PARTY_NOTICES.txt"
@@ -981,6 +1184,7 @@ async fn serve(
     let supervisor =
         InferenceSupervisor::new(executable, env!("CARGO_PKG_VERSION"), model_root.clone())?;
     let native = Arc::new(NativeModels {
+        catalog,
         supervisor: supervisor.clone(),
         root: app.data_dir().to_path_buf(),
         model_root,
@@ -1244,6 +1448,7 @@ async fn setup(State(app): State<AppState>) -> Response {
         let voice = app.models().voice_policy().is_some();
         let automatic = core_ready && app.automatic_language_ready();
         let timing = core_ready && app.alignment_ready();
+        let catalog = app.native.get().map(|native|native.catalog.clone()).unwrap_or_else(crate::setup::artifacts);
         let ready = core_ready && automatic && timing && voice && app.models().separation_available();
         let progress = app.native.get().map(|native| native.setup.progress()).unwrap_or_default();
         let history: Vec<Value> = app.store().preference("model_setup_history").ok().flatten()
@@ -1260,18 +1465,17 @@ async fn setup(State(app): State<AppState>) -> Response {
             })
         };
         let busy = matches!(progress.status,"downloading" | "loading");
-        let supported = cfg!(any(all(target_os="macos",target_arch="aarch64"),all(windows,target_arch="x86_64")));
+        let supported = cfg!(any(all(target_os="macos",target_arch="aarch64"),all(any(windows,target_os="linux"),target_arch="x86_64")));
         let can_download = supported && app.native.get().is_some() && !app.admission.busy() && !app.admission.closed() && !app.admission.reserved();
-        let catalog = crate::setup::artifacts();
         let models: Vec<_> = catalog.iter().enumerate().map(|(index, model)| json!({"id":model.id,"name":model.name,"installed":reports.get(index).is_some_and(|r| r.ok),"bytes":model.download_bytes(),"checkpoint":reports.get(index).map(|r| &r.model)})).collect();
         let remaining = catalog.iter().zip(&models).filter(|(_,row)| row["installed"] != true).map(|(model,_)| model);
         let alignment = catalog.iter().find(|m| m.id == "coarse-alignment");
         let timing_bytes = alignment.map_or(0, crate::setup::ModelArtifact::stored_bytes);
         let timing_languages = native_alignment_descriptor().accuracy_languages;
         let timing_accuracy = if timing_languages.is_empty() { "Word times are uncalibrated estimates." } else { "Non-English word times are uncalibrated estimates." };
-        let separation = crate::setup::separation_artifact();
-        let separation_setup = progress.models.iter().any(|id|id==&separation.id);
-        let separation_installed = app.native.get().is_some_and(|native|separation.present(&native.model_root));
+        let separation = catalog.iter().filter(|model|matches!(model.id.as_str(),"mossformer2-16k"|"mossformer2-3spk"));
+        let separation_setup = separation.clone().any(|model|progress.models.contains(&model.id));
+        let separation_installed = app.native.get().is_some_and(|native|separation.clone().all(|m|m.present(&native.model_root)));
         let status = if busy || progress.status == "missing" {progress.status} else if progress.error.is_some() {"failed"} else if ready {"ready"} else {"idle"};
         Json(json!({
             "supported":supported,"setup_available":app.native.get().is_some(),"ready":ready,"core_ready":core_ready,"automatic_language":automatic,"operation":operation,"setup_history":history,
@@ -1280,7 +1484,7 @@ async fn setup(State(app): State<AppState>) -> Response {
             "remaining_bytes":remaining.clone().map(|m|m.download_bytes()).sum::<u64>(),
             "remaining_storage":remaining.map(|m|m.stored_bytes()).sum::<u64>(),
             "models":models,"total_bytes":catalog.iter().map(|m| m.download_bytes()).sum::<u64>(),
-            "separation":{"installed":separation_installed,"ready":app.models().separation_available(),"bytes":separation.download_bytes(),"can_download":can_download,"active":separation_setup && busy},
+            "separation":{"installed":separation_installed,"ready":app.models().separation_available() && core_ready,"bytes":separation.map(crate::setup::ModelArtifact::download_bytes).sum::<u64>(),"can_download":can_download,"active":separation_setup && busy},
             "downloaded_bytes":progress.downloaded_bytes,"required_free_bytes":catalog.iter().map(|m| m.stored_bytes()).sum::<u64>(),
             "can_download":can_download,"can_cancel":busy && app.native.get().is_some(),
             "alignment":{"embedded":alignment.is_none(),"id":alignment.map_or("cohere-nano", |m| m.id.as_str()),"status":if busy {progress.status}else if timing {"ready"}else {"idle"},"ready":timing,"can_download":false,
@@ -1500,6 +1704,7 @@ mod setup_tests {
             InferenceSupervisor::new(std::env::current_exe().unwrap(), "test", &invalid_root)
                 .unwrap();
         let native = Arc::new(NativeModels {
+            catalog: crate::setup::artifacts(),
             supervisor: supervisor.clone(),
             root: app.data_dir().into(),
             model_root: invalid_root,

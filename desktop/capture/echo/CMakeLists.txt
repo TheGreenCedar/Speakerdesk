@@ -25,11 +25,19 @@ foreach(index RANGE ${source_last})
   string(JSON relative GET "${source_json}" ${index})
   list(APPEND echo_sources "${WEBRTC_SOURCE}/${relative}")
 endforeach()
-if(WIN32)
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(FILTER echo_sources EXCLUDE REGEX "(default_task_queue_factory_gcd\\.cc|gcd_helpers\\.m|task_queue_gcd\\.cc)$")
+  if(WIN32)
+    set(queue_backend win)
+    set(avx_flags "/arch:AVX2")
+  else()
+    set(queue_backend stdlib)
+    list(APPEND echo_sources "${WEBRTC_SOURCE}/rtc_base/system/system_time.cc")
+    set(avx_flags "-mavx2;-mfma")
+  endif()
   foreach(relative
-      api/task_queue/default_task_queue_factory_win.cc
-      rtc_base/task_queue_win.cc rtc_base/event.cc rtc_base/platform_thread.cc
+      api/task_queue/default_task_queue_factory_${queue_backend}.cc
+      rtc_base/task_queue_${queue_backend}.cc rtc_base/event.cc rtc_base/platform_thread.cc
       rtc_base/synchronization/yield_policy.cc
       common_audio/resampler/sinc_resampler_sse.cc
       common_audio/third_party/ooura/fft_size_128/ooura_fft_sse2.cc)
@@ -44,7 +52,7 @@ if(WIN32)
       modules/audio_processing/aec3/matched_filter_avx2.cc
       modules/audio_processing/aec3/vector_math_avx2.cc)
     list(APPEND echo_sources "${WEBRTC_SOURCE}/${relative}")
-    set_source_files_properties("${WEBRTC_SOURCE}/${relative}" PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties("${WEBRTC_SOURCE}/${relative}" PROPERTIES COMPILE_OPTIONS "${avx_flags}")
   endforeach()
   if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     # Upstream uses Clang vector indexing; MSVC exposes the same lanes as union fields.
@@ -75,6 +83,9 @@ if(WIN32)
   target_compile_definitions(speakerdesk_echo PRIVATE WEBRTC_WIN NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
   target_compile_options(speakerdesk_echo PRIVATE /O2)
   target_link_libraries(speakerdesk_echo PRIVATE winmm)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(speakerdesk_echo PRIVATE WEBRTC_POSIX WEBRTC_LINUX)
+  target_link_options(speakerdesk_echo PRIVATE -Wl,--no-undefined)
 else()
   target_compile_definitions(speakerdesk_echo PRIVATE WEBRTC_POSIX WEBRTC_MAC)
   target_compile_options(speakerdesk_echo PRIVATE -O2 -fintegrated-cc1 -Wno-nullability-completeness)
