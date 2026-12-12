@@ -226,7 +226,7 @@ impl EchoMixer {
                 std::array::from_fn::<_, FRAME, _>(|_| self.input.pop_front().unwrap_or(0.));
             let microphone = original.map(|v| v.clamp(-1., 1.));
             let mut render = self.clock.reference(self.position, FRAME);
-            for (index, frame) in render.chunks_exact_mut(2).enumerate() {
+            for (index, frame) in render.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 for value in frame.iter_mut() {
                     *value = if self.position + index >= content_end {
                         0.
@@ -364,7 +364,7 @@ mod tests {
                 0
             );
             linear.extend(out);
-            far.extend(render.chunks_exact(2).map(|v| (v[0] + v[1]) * 0.5));
+            far.extend(render.as_chunks::<2>().0.iter().map(|[l, r]| (l + r) * 0.5));
         }
         let aligned = &linear[LINEAR_DELAY..];
         let mut output = Vec::new();
@@ -567,8 +567,11 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         assert_eq!(bytes.len() % 4, 0);
         let control: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect();
         assert_eq!(control.len(), RATE * 6);
         assert!(control.iter().all(|v| v.is_finite() && v.abs() <= 1.));

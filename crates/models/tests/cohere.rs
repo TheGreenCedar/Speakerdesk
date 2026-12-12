@@ -4,12 +4,12 @@ use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
 
 #[test]
 #[ignore = "requires SPEAKERDESK_TEST_COHERE pinned checkpoint and Metal"]
-fn explicit_language_transcribes_real_audio_with_request_local_caches() {
+fn nano_transcribes_real_audio_with_request_local_caches() {
     speakerdesk_models::metallib::prepare(None).unwrap();
     let directory =
         PathBuf::from(std::env::var_os("SPEAKERDESK_TEST_COHERE").expect("model directory"));
     let started = Instant::now();
-    let mut network = Network::load(&directory).unwrap();
+    let network = Network::load(&directory).unwrap();
     eprintln!("Cohere load {:?}", started.elapsed());
     let mut reader = hound::WavReader::open(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/two-voice.wav"),
@@ -38,12 +38,56 @@ fn explicit_language_transcribes_real_audio_with_request_local_caches() {
                 .transcribe(&pcm, "en", (0, 0), &AtomicBool::new(true))
                 .is_err()
         );
+        let cancel = AtomicBool::new(false);
+        let mut session = network.begin(&pcm, "en", (0, 0), &cancel).unwrap();
+        assert!(network.step(&mut session, &cancel).unwrap().is_none());
+        let automatic = network.transcribe(&pcm, "auto", (0, 0), &cancel).unwrap();
+        assert_eq!(automatic.text, result.text);
+        let resumed = loop {
+            if let Some(text) = network.step(&mut session, &cancel).unwrap() {
+                break text;
+            }
+        };
+        assert_eq!(resumed, result);
+        assert!(network.step(&mut session, &cancel).is_err());
         assert!(
             network
-                .transcribe(&pcm, "auto", (0, 0), &AtomicBool::new(false))
+                .transcribe(&pcm, "unsupported", (0, 0), &cancel)
                 .is_err()
         );
     }
+    // A spelling correction changes the UTF-16 offsets. They must reference
+    // exactly the supplied words, not a new copy of the recognizer output.
+    let edited = reference["text"]
+        .as_str()
+        .unwrap()
+        .replace("speaker name", "SpeakerName");
+    assert!(
+        network
+            .align(&[0.; 16000], &edited, &AtomicBool::new(false))
+            .is_err()
+    );
+    let spans = network
+        .align(&pcm, &edited, &AtomicBool::new(false))
+        .unwrap();
+    let units = speakerdesk_core::timing::raw_units(
+        &edited,
+        speakerdesk_core::timing_policy::TIMING_UNIT_POLICY_ID,
+    )
+    .unwrap();
+    assert_eq!(units.len(), spans.len());
+    let mut end = 0;
+    for (span, unit) in spans.iter().zip(units) {
+        assert_eq!(span.utf16, [unit.start_utf16, unit.end_utf16]);
+        let [a, b] = span.samples.unwrap();
+        assert!(end <= a && a < b && b <= pcm.len());
+        end = b;
+    }
+    assert!(
+        network
+            .align(&pcm, &edited, &AtomicBool::new(true))
+            .is_err()
+    );
     assert!(
         network
             .transcribe(&[f32::NAN], "en", (0, 0), &AtomicBool::new(false))

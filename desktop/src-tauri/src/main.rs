@@ -11,9 +11,13 @@ use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
 };
+#[cfg(any(target_os = "macos", windows))]
+mod dictation;
 mod exports;
 #[cfg(target_os = "macos")]
 mod menus;
+#[cfg(any(target_os = "macos", windows))]
+mod permissions;
 mod recovery;
 mod update_control;
 mod update_location;
@@ -456,6 +460,12 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             menus::install(app)?;
+            #[cfg(windows)]
+            {
+                let item = dictation::menu_item(app)?;
+                let edit = tauri::menu::Submenu::with_items(app, "Edit", true, &[&item])?;
+                app.set_menu(tauri::menu::Menu::with_items(app, &[&edit])?)?;
+            }
             let storage=std::env::var_os("SPEAKERDESK_HOME").map(std::path::PathBuf::from).unwrap_or(app.path().app_data_dir()?);
             let models=std::env::var_os("SPEAKERDESK_NATIVE_MODELS").map(PathBuf::from);
             std::fs::create_dir_all(&storage)?;
@@ -467,9 +477,24 @@ fn main() {
             let window=WebviewWindowBuilder::new(app,"main",WebviewUrl::App("index.html".into()))
                 .title("Speakerdesk").inner_size(1280.0,800.0).min_inner_size(1000.0,680.0)
                 .initialization_script(if cfg!(target_os = "macos") {
-                    "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true; window.speakerdeskNativeMenu = true;"
+                    "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true; window.speakerdeskNativeMenu = true; window.speakerdeskNativeDictation = true;"
+                } else if cfg!(windows) {
+                    "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true; window.speakerdeskNativeDictation = true;"
                 } else {
                     "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true;"
+                })
+                .on_document_title_changed(|window, title| {
+                    #[cfg(any(target_os = "macos", windows))]
+                    if title.starts_with("Speakerdesk · Permissions ") {
+                        if dictation::local_port(&window).is_some() {
+                            permissions::title_changed(&window, &title);
+                        }
+                        return;
+                    }
+                    #[cfg(any(target_os = "macos", windows))]
+                    dictation::title_changed(window, title);
+                    #[cfg(not(any(target_os = "macos", windows)))]
+                    let _ = (window, title);
                 })
                 .on_navigation(move |url| {
                     let current = navigation_port.load(Ordering::Relaxed);

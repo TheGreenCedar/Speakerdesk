@@ -29,7 +29,12 @@ fn public_generated_voice_inputs_through_the_real_child() {
     let report = models
         .setup_check(&[
             "silero-speech".into(),
-            "cohere-speech".into(),
+            if cfg!(windows) {
+                "cohere-speech"
+            } else {
+                "cohere-nano"
+            }
+            .into(),
             "redimnet2-b6".into(),
         ])
         .unwrap();

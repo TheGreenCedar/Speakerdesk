@@ -20,8 +20,10 @@ fn floats(path: &Path) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap();
     assert_eq!(bytes.len() % 4, 0);
     bytes
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect()
 }
 
@@ -45,17 +47,17 @@ fn full_window_forward_matches_pinned_upstream_on_public_audio_and_boundaries() 
         let input = floats(&reference.join(&case.input));
         assert_eq!(input.len(), case.samples);
         let actual = network.separate(&input, &AtomicBool::new(false)).unwrap();
-        for channel in 0..2 {
+        for (channel, samples) in actual.iter().enumerate() {
             let expected = floats(&reference.join(&case.output[channel]));
             assert_eq!(expected.len(), case.samples);
-            assert_eq!(actual[channel].len(), case.samples);
-            assert!(actual[channel].iter().all(|x| x.is_finite()));
-            let max_error = actual[channel]
+            assert_eq!(samples.len(), case.samples);
+            assert!(samples.iter().all(|x| x.is_finite()));
+            let max_error = samples
                 .iter()
                 .zip(&expected)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
-            let error_energy: f64 = actual[channel]
+            let error_energy: f64 = samples
                 .iter()
                 .zip(&expected)
                 .map(|(a, b)| (*a as f64 - *b as f64).powi(2))

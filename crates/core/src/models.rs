@@ -49,6 +49,16 @@ pub trait Models: Send + Sync {
         padding: (u32, u32),
     ) -> Result<AsrText, ChildError>;
     fn ctc_scores(&self, pcm: &[f32], token_ids: &[i32]) -> Result<CtcScoresOut, ChildError>;
+    fn align_text(
+        &self,
+        _pcm: &[f32],
+        _text: &str,
+    ) -> Result<Vec<crate::ipc::TimedUnit>, ChildError> {
+        Err(ChildError::failed(
+            "Supplied-text timing unavailable",
+            false,
+        ))
+    }
     fn embed_voice(&self, pcm: &[f32]) -> Result<crate::ipc::VoiceEmbedding, ChildError>;
     fn setup_check(&self, models: &[String]) -> Result<Vec<SetupModelReport>, ChildError>;
     fn separate(&self, _pcm: &[f32]) -> Result<crate::ipc::SeparatedAudio, ChildError> {

@@ -112,6 +112,13 @@ pub struct AsrText {
     pub token_count: u32,
 }
 
+/// Offsets in the exact supplied text and the unpadded 16 kHz audio window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedUnit {
+    pub utf16: [usize; 2],
+    pub samples: Option<[usize; 2]>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CtcScoresOut {
     pub valid_frames: u32,
@@ -245,6 +252,10 @@ pub enum Request {
     TranscribeClose {
         handle: Handle,
     },
+    AlignText {
+        pcm: Vec<f32>,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,6 +278,7 @@ pub enum Response {
     Separated(SeparatedAudio),
     SeparationProgress(Option<SeparatedAudio>),
     TranscriptionProgress(Option<AsrText>),
+    TimedText(Vec<TimedUnit>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -288,7 +300,7 @@ pub fn request_timeout(request: &Request) -> Duration {
         | Request::SeparateOpen { .. }
         | Request::TranscribeOpen { .. } => 60,
         Request::LanguageProbe { .. } => 10,
-        Request::CtcScores { .. } => 30,
+        Request::CtcScores { .. } | Request::AlignText { .. } => 30,
         Request::EmbedVoice { .. } => 10,
         Request::VadFeed { .. } | Request::DiarFeed { .. } => 10,
         Request::SetupCheck { .. } | Request::PrepareAlignment | Request::PrepareSeparation => 120,

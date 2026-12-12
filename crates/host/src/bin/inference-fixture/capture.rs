@@ -115,7 +115,11 @@ pub fn run() {
                     }
                 });
             let target = endpoint + samples;
-            audio(endpoint, target, &sources);
+            if dual && root.join("stall-microphone").exists() {
+                audio(endpoint, target, &["system"]);
+            } else {
+                audio(endpoint, target, &sources);
+            }
             endpoint = target;
             fs::write(root.join(format!("sent-{stage}")), endpoint.to_string()).unwrap();
         }
@@ -174,7 +178,14 @@ pub fn run() {
                         }
                     }
                     if !paused {
-                        audio(endpoint, endpoint + 513, &sources);
+                        // Stop releases the producer's final buffered samples.
+                        // A stalled microphone cannot contribute to that tail.
+                        let active: &[&str] = if dual && root.join("stall-microphone").exists() {
+                            &["system"]
+                        } else {
+                            &sources
+                        };
+                        audio(endpoint, endpoint + 513, active);
                         endpoint += 513;
                     }
                     emit(json!({"type":"stopped","time":f64::from(endpoint)/16000.}));

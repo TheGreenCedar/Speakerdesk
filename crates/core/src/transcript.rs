@@ -29,6 +29,15 @@ pub struct ExportTooLarge;
 
 /// `transcript.validate`: copy, check, normalize, and sort a transcript object.
 pub fn validate(document: &Value, duration: f64) -> Result<Document, TranscriptError> {
+    let mut document = validate_unsorted(document, duration)?;
+    sort_segments(&mut document.segments);
+    Ok(document)
+}
+
+pub(crate) fn validate_unsorted(
+    document: &Value,
+    duration: f64,
+) -> Result<Document, TranscriptError> {
     let Some(source) = document.as_object() else {
         return Err(TranscriptError::new(messages::TRANSCRIPT_OBJECT));
     };
@@ -134,46 +143,58 @@ fn validated_segments(
         let Some(object) = value.as_object() else {
             return Err(TranscriptError::new(messages::SEGMENT_OBJECT));
         };
-        let start = object
-            .get("start")
-            .and_then(value_as_f64)
-            .ok_or_else(|| TranscriptError::new(messages::segment_times(index + 1)))?;
-        let end = object
-            .get("end")
-            .and_then(value_as_f64)
-            .ok_or_else(|| TranscriptError::new(messages::segment_times(index + 1)))?;
-        if !start.is_finite()
-            || !end.is_finite()
-            || !(0.0 <= start && start < end && end <= duration + limits::TIME_EPSILON_SECONDS)
-        {
-            return Err(TranscriptError::new(messages::segment_bounds(index + 1)));
-        }
-        let speaker_ok = object
-            .get("speaker")
-            .and_then(Value::as_str)
-            .is_some_and(|speaker| speakers.contains_key(speaker));
-        let text_ok = object
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.chars().count() <= limits::MAX_SEGMENT_TEXT_CHARS);
-        if !speaker_ok || !text_ok {
-            return Err(TranscriptError::new(messages::segment_speaker_or_text(
-                index + 1,
-            )));
-        }
-        let sid = match object.get("id") {
-            None => format!("seg-{index}"),
-            Some(Value::String(id)) => id.clone(),
-            Some(_) => return Err(TranscriptError::new(messages::SEGMENT_IDS)),
-        };
-        if sid.chars().count() > limits::MAX_SEGMENT_ID_CHARS || seen.contains(&sid) {
+        let segment = validated_segment(object, index, speakers, duration)?;
+        if !seen.insert(segment.id.clone()) {
             return Err(TranscriptError::new(messages::SEGMENT_IDS));
         }
-        seen.insert(sid.clone());
-        built.push(segment_from_map(object.clone(), sid, start, end));
+        built.push(segment);
     }
-    sort_segments(&mut built);
     Ok(built)
+}
+
+/// Passage edits validate the same fields as imports without rebuilding every other row.
+pub(crate) fn validated_segment(
+    object: &Map<String, Value>,
+    index: usize,
+    speakers: &BTreeMap<String, String>,
+    duration: f64,
+) -> Result<Segment, TranscriptError> {
+    let start = object
+        .get("start")
+        .and_then(value_as_f64)
+        .ok_or_else(|| TranscriptError::new(messages::segment_times(index + 1)))?;
+    let end = object
+        .get("end")
+        .and_then(value_as_f64)
+        .ok_or_else(|| TranscriptError::new(messages::segment_times(index + 1)))?;
+    if !start.is_finite()
+        || !end.is_finite()
+        || !(0.0 <= start && start < end && end <= duration + limits::TIME_EPSILON_SECONDS)
+    {
+        return Err(TranscriptError::new(messages::segment_bounds(index + 1)));
+    }
+    let speaker_ok = object
+        .get("speaker")
+        .and_then(Value::as_str)
+        .is_some_and(|speaker| speakers.contains_key(speaker));
+    let text_ok = object
+        .get("text")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.chars().count() <= limits::MAX_SEGMENT_TEXT_CHARS);
+    if !speaker_ok || !text_ok {
+        return Err(TranscriptError::new(messages::segment_speaker_or_text(
+            index + 1,
+        )));
+    }
+    let sid = match object.get("id") {
+        None => format!("seg-{index}"),
+        Some(Value::String(id)) => id.clone(),
+        Some(_) => return Err(TranscriptError::new(messages::SEGMENT_IDS)),
+    };
+    if sid.chars().count() > limits::MAX_SEGMENT_ID_CHARS {
+        return Err(TranscriptError::new(messages::SEGMENT_IDS));
+    }
+    Ok(segment_from_map(object.clone(), sid, start, end))
 }
 
 pub(crate) fn sort_segments(segments: &mut [Segment]) {
@@ -202,10 +223,11 @@ fn finish_document(
     speakers: BTreeMap<String, String>,
     segments: Vec<Segment>,
 ) -> Document {
-    let mut rest = source.clone();
-    rest.remove("speakers");
-    rest.remove("segments");
-    rest.remove("schema_version");
+    let mut rest: Map<String, Value> = source
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "speakers" | "segments" | "schema_version"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     let provenance = rest.remove("provenance");
     let warnings = take_string_array(&mut rest, "warnings");
     let diarization = take_value_array(&mut rest, "diarization");

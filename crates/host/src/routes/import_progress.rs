@@ -93,12 +93,11 @@ fn publish(
         if operation.cancellation.is_cancelled() || !operation.current(current) || current.status != "processing" {
             return Err(ApiError::new(409, "Import publication was superseded."));
         }
-        if let Some(checkpoint) = current.extra.get("import_checkpoint") {
-            if checkpoint["source_sha256"] != source_id || checkpoint["plan_sha256"] != progress.plan_sha256
-                || checkpoint["next_work"].as_u64().is_some_and(|cursor| cursor > progress.next_work as u64) {
+        if let Some(checkpoint) = current.extra.get("import_checkpoint")
+            && (checkpoint["source_sha256"] != source_id || checkpoint["plan_sha256"] != progress.plan_sha256
+                || checkpoint["next_work"].as_u64().is_some_and(|cursor| cursor > progress.next_work as u64)) {
                 return Err(ApiError::new(409, "Import checkpoint changed before publication."));
             }
-        }
         let document = current.document.get_or_insert_with(|| Document {
             schema_version:1, speakers:progress.speakers.clone(), segments:Vec::new(),
             provenance:Some(progress.provenance.clone()), warnings:progress.warnings.to_vec(),

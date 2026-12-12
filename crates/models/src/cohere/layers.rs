@@ -1,16 +1,19 @@
+#[cfg(test)]
 use crate::weights::take;
+use mlx_rs::{Array, Dtype, error::Exception};
+#[cfg(test)]
 use mlx_rs::{
-    Array, Dtype,
-    error::Exception,
     module::Param,
     nn::{Conv1d, Conv2d, Embedding, Linear, QuantizedEmbedding, QuantizedLinear},
 };
+#[cfg(test)]
 use speakerdesk_core::error::ChildError;
 use std::collections::HashMap;
 
 pub type Weights = HashMap<String, Array>;
 pub const BF16: Dtype = Dtype::Bfloat16;
 
+#[cfg(test)]
 pub fn quantized(
     w: &mut Weights,
     name: &str,
@@ -49,6 +52,7 @@ pub fn quantized(
     })
 }
 
+#[cfg(test)]
 pub fn embedding(
     w: &mut Weights,
     name: &str,
@@ -66,6 +70,7 @@ pub fn embedding(
     })
 }
 
+#[cfg(test)]
 pub fn conv1d(
     w: &mut Weights,
     name: &str,
@@ -88,6 +93,7 @@ pub fn conv1d(
     })
 }
 
+#[cfg(test)]
 pub fn conv2d(
     w: &mut Weights,
     name: &str,

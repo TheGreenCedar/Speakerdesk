@@ -189,6 +189,7 @@ pub(super) async fn upload(State(app): State<AppState>, request: Request) -> Res
                             id: id.clone(),
                             generation,
                             cancellation,
+                            voice_watches: Default::default(),
                             parent: None,
                         };
                         prepare_job(&shared, &id);
@@ -444,6 +445,7 @@ pub(super) fn execute_import(
         id: id.clone(),
         generation,
         cancellation: cancellation.clone(),
+        voice_watches: Default::default(),
         parent: None,
     };
     let current = shared.store.lock().expect("store").get(id, false);

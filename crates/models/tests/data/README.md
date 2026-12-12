@@ -68,10 +68,15 @@ distribution; the reference uses NumPy's generator. Feature tensors therefore
 are not claimed to match bit-for-bit. Decoded text and token count match this
 fixture. Valid frame counts exclude the extra centered STFT frame, while padded
 shapes pass through the subsampling masks. Encoder and cross-attention activation
-dtypes follow the reference's mixed Float32/BF16 execution.
+dtypes for the March comparison graph follow the reference's mixed Float32/BF16 execution.
+
+The Mac Nano test retains this independent English text and token-count check.
+It also exercises automatic prompting, cooperative decoding and timing after
+a spelling correction. For the original March comparison and a multilingual
+Nano replay, see [Transcribe 2 qualification](../../../../experiments/transcribe-v2.md).
 
 ```sh
-SPEAKERDESK_TEST_COHERE=/path/to/models/cohere-speech \
+SPEAKERDESK_TEST_COHERE=/path/to/models/cohere-nano \
   cargo test --release --locked -p speakerdesk-models --test cohere -- --ignored --nocapture
 ```
 

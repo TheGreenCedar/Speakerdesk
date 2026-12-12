@@ -17,6 +17,9 @@ use super::{CaptureError, CaptureEvent, EventKind, ProcessingReceipt, disk_guard
 
 const RATE: u32 = 16000;
 const TILE: u32 = 4000;
+// Use the existing maximum capture-clock jump as the grace period. This is
+// recording time on a drained queue, independent of wall time and signal level.
+const MAX_CLOCK_GAP: u32 = 5 * RATE;
 
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -47,6 +50,8 @@ pub struct CaptureSnapshot {
     pub committed_sample: u32,
     /// Original aligned tracks may extend beyond failed or buffered DSP output.
     pub raw_sample: u32,
+    /// Terminal selected-source endpoints before any timeline padding.
+    pub source_end_samples: BTreeMap<&'static str, u32>,
     pub late_samples: u64,
     /// Formerly committed audio changed. Transcript authority after this point is invalid.
     pub repaired_from_sample: Option<u32>,
@@ -63,6 +68,7 @@ impl Default for CaptureSnapshot {
             phase: CapturePhase::Starting,
             committed_sample: 0,
             raw_sample: 0,
+            source_end_samples: BTreeMap::new(),
             late_samples: 0,
             repaired_from_sample: None,
             derived_rebuilt: false,
@@ -79,7 +85,8 @@ pub(super) struct SourceWriter {
     helper: Helper,
     files: BTreeMap<&'static str, hound::WavWriter<File>>,
     tiles: BTreeMap<u32, Tile>,
-    last_packet: [f64; 2],
+    packet_end: [u32; 2],
+    recording_floor: u32,
     pcm_seen: bool,
     stopped: bool,
     write_failed: bool,
@@ -211,7 +218,8 @@ impl SourceWriter {
             helper,
             files,
             tiles: BTreeMap::new(),
-            last_packet: [0.; 2],
+            packet_end: [0; 2],
+            recording_floor: 0,
             pcm_seen: false,
             stopped: false,
             write_failed: false,
@@ -299,7 +307,6 @@ impl SourceWriter {
                     ));
                 }
                 self.add(value)?;
-                self.pcm_seen = true;
             }
             EventKind::Clock => {
                 if self.snapshot.phase == CapturePhase::Paused
@@ -321,7 +328,7 @@ impl SourceWriter {
                         .ok_or_else(|| invalid("Capture producer fence is stale or unordered."))?;
                     self.fence_sequence = sequence;
                 }
-                self.flush(seconds, false)?;
+                self.flush(seconds, EventKind::Clock)?;
                 if let Some(message) =
                     disk_guard_message(fs4::available_space(&self.config.folder)?)
                 {
@@ -366,11 +373,11 @@ impl SourceWriter {
                 self.snapshot.phase = CapturePhase::Recording;
             }
             EventKind::Paused => {
-                self.flush(seconds(value)?, true)?;
+                self.flush(seconds(value)?, EventKind::Paused)?;
                 self.snapshot.phase = CapturePhase::Paused;
             }
             EventKind::Stopped => {
-                self.flush(seconds(value)?, true)?;
+                self.flush(seconds(value)?, EventKind::Stopped)?;
                 self.stopped = true;
                 self.snapshot.phase = CapturePhase::Stopping;
             }
@@ -393,9 +400,30 @@ impl SourceWriter {
                 "Capture can resume only from an acknowledged Pause.",
             ));
         }
+        self.recording_floor = self.snapshot.raw_sample;
         self.resume_qualified = self.snapshot.processing.is_none();
         self.snapshot.phase = CapturePhase::Resuming;
         Ok(())
+    }
+
+    fn check_input(&mut self, now: u32) {
+        if self.snapshot.phase != CapturePhase::Recording {
+            // Startup can deliver microphone audio while system capture is
+            // still negotiating. Pause time is excluded by the helper clock.
+            self.recording_floor = now;
+            return;
+        }
+        // System audio can legitimately have no callbacks on an idle endpoint.
+        // Its producer owns route, stream failure and clock checks.
+        let last = self.packet_end[0].max(self.recording_floor);
+        if self.config.microphone && now.saturating_sub(last) >= MAX_CLOCK_GAP {
+            // Signal the transport to stop. As with late PCM, keep accepting
+            // already queued input so finish() can preserve the other track.
+            self.snapshot.error.get_or_insert_with(|| format!(
+                "Microphone audio stopped arriving at {:.3} s. Speech after that may be missing. Check the microphone connection and input settings, then start a new recording",
+                f64::from(last) / f64::from(RATE)
+            ));
+        }
     }
 
     fn require_active_input(&self) -> Result<(), CaptureError> {
@@ -425,7 +453,7 @@ impl SourceWriter {
             return Err(invalid("Invalid capture timestamp."));
         }
         let position = (seconds * f64::from(RATE)).round_ties_even() as u32;
-        if position > self.snapshot.raw_sample.saturating_add(RATE * 5) {
+        if position > self.snapshot.raw_sample.saturating_add(MAX_CLOCK_GAP) {
             return Err(invalid(
                 "Audio capture timing jumped; recording stopped to preserve its timeline.",
             ));
@@ -478,6 +506,9 @@ impl SourceWriter {
         if position.saturating_add(frames as u32) > self.max_frames() {
             return Err(invalid("Recording exceeds the PCM16 RIFF size limit."));
         }
+        if frames == 0 {
+            return Ok(());
+        }
         let reference: Vec<[f32; 2]> = samples
             .chunks_exact(packet.channels)
             .map(|s| [s[0], s[packet.channels - 1]])
@@ -507,18 +538,19 @@ impl SourceWriter {
         if mono.iter().any(|v| !v.is_finite()) {
             return Err(invalid("Nonfinite downmixed capture audio."));
         }
-        let rms = if frames == 0 {
-            0.
-        } else {
-            (mono.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / frames as f64)
-                .sqrt()
-                .min(1.) as f32
-        };
+        let rms = (mono.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / frames as f64)
+            .sqrt()
+            .min(1.) as f32;
         if source == 0 || self.config.system {
             self.snapshot.levels.insert(packet.source, rms);
         }
-        self.last_packet[source] =
-            self.last_packet[source].max(packet.time + frames as f64 / f64::from(RATE));
+        // A microphone can restart between two producer fences. Check the
+        // previous endpoint before admitting the returned samples.
+        if source == 0 && self.snapshot.phase == CapturePhase::Recording {
+            self.check_input(position);
+        }
+        self.pcm_seen = true;
+        self.packet_end[source] = self.packet_end[source].max(position + frames as u32);
         let mut offset = self
             .snapshot
             .raw_sample
@@ -605,20 +637,32 @@ impl SourceWriter {
         Ok(())
     }
 
-    fn flush(&mut self, seconds: f64, final_tail: bool) -> Result<(), CaptureError> {
+    fn flush(&mut self, seconds: f64, boundary: EventKind) -> Result<(), CaptureError> {
         if !seconds.is_finite() || seconds < 0. {
             return Err(invalid("Invalid capture clock."));
         }
+        let final_tail = boundary != EventKind::Clock;
         let mut target = self.position(if final_tail {
             seconds
         } else {
             (seconds - 0.5).max(0.)
         })?;
+        // Validate the clock above. A packet whose start already passed the
+        // clock check can end later than Stop or the maximum clock jump.
+        // A private echo reference must not extend a microphone-only recording.
+        if boundary == EventKind::Stopped {
+            target = target.max(self.packet_end[0]);
+            if self.config.system {
+                target = target.max(self.packet_end[1]);
+            }
+        }
+        let now = target.max((seconds * f64::from(RATE)).round_ties_even() as u32);
+        self.check_input(now);
         if !final_tail {
             target = target / TILE * TILE;
         }
         for (index, name) in ["microphone", "system"].into_iter().enumerate() {
-            if seconds - self.last_packet[index] > 0.5
+            if now.saturating_sub(self.packet_end[index]) > RATE / 2
                 && let Some(level) = self.snapshot.levels.get_mut(name)
             {
                 *level = 0.;
@@ -736,10 +780,17 @@ impl SourceWriter {
     }
 
     pub fn finish(mut self) -> CaptureSnapshot {
-        // Preserve valid packets still behind the watermark on every failure path.
+        for (index, name) in ["microphone", "system"].into_iter().enumerate() {
+            if self.snapshot.levels.contains_key(name) {
+                self.snapshot
+                    .source_end_samples
+                    .insert(name, self.packet_end[index]);
+            }
+        }
+        // Without a trusted Stop time, flush only through accepted packets.
         if (!self.stopped || self.clean_failed)
             && !self.write_failed
-            && let Err(error) = self.flush(self.last_packet[0].max(self.last_packet[1]), true)
+            && let Err(error) = self.flush(0., EventKind::Stopped)
         {
             self.snapshot.error.get_or_insert(error.to_string());
         }
@@ -769,15 +820,15 @@ impl SourceWriter {
                     // Never leave stale processed audio looking complete.
                     let cutoff = self.snapshot.repaired_from_sample.unwrap();
                     for name in ["audio", "microphone_clean"] {
-                        if self.config.folder.join(format!("{name}.wav")).exists() {
-                            if let Err(error) = truncate_wav(
+                        if self.config.folder.join(format!("{name}.wav")).exists()
+                            && let Err(error) = truncate_wav(
                                 &self.config.folder.join(format!("{name}.wav")),
                                 cutoff,
-                            ) {
-                                self.snapshot.error = Some(format!(
-                                    "Capture audio repair and invalidation failed: {error}. Original packets are retained."
-                                ));
-                            }
+                            )
+                        {
+                            self.snapshot.error = Some(format!(
+                                "Capture audio repair and invalidation failed: {error}. Original packets are retained."
+                            ));
                         }
                     }
                 }
@@ -908,10 +959,10 @@ impl SourceWriter {
             let m = read_pcm16(mic.as_mut(), count)?;
             let s = read_pcm16(system.as_mut(), count)?;
             let r = read_pcm16(reference.as_mut(), count * 2)?;
-            let stereo: Vec<[f32; 2]> = r.chunks_exact(2).map(|v| [v[0], v[1]]).collect();
+            let stereo = r.as_chunks::<2>().0;
             if let Some(echo) = &mut echo {
                 let out = echo
-                    .add(&m, &s, &stereo, false)
+                    .add(&m, &s, stereo, false)
                     .map_err(|e| invalid(e.to_string()))?;
                 write_rebuilt(&mut audio, clean.as_mut(), &out.clean, &out.system)?;
                 committed += out.clean.len() as u32;

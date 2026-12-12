@@ -39,7 +39,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
     let import = MenuItem::with_id(
         app,
         "import-recording",
-        "Import Recording…",
+        "Import Audio…",
         true,
         Some("Cmd+O"),
     )?;
@@ -65,6 +65,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
             &PredefinedMenuItem::select_all(app, None)?,
             &PredefinedMenuItem::separator(app)?,
             &find,
+            &crate::dictation::menu_item(app)?,
         ],
     )?;
     let window = Submenu::with_items(

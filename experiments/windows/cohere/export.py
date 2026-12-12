@@ -227,8 +227,7 @@ def write_case(directory, model, names, inputs, outputs, output_names):
 @torch.inference_mode()
 def run(args):
     torch.set_num_threads(args.threads)
-    pin = next(item for item in json.loads((ROOT / "crates/host/src/model-artifacts.json").read_text())
-               if item["id"] == "cohere-speech")
+    pin = json.loads(Path(__file__).with_name("source.json").read_text())
     for name in ("model.safetensors", "config.json", "preprocessor_config.json", "tokenizer.json"):
         path = args.model / name
         assert path.stat().st_size == pin["files"][name]["size"], name

@@ -21,6 +21,17 @@ const parts=[{text:'Hello 🙂, français.  ',speaker:'speaker_0',start:0,end:3}
   {text:'Last words stay exact.',speaker:'speaker_0',start:6,end:9}];
 const card=f=>f.document.getElementById('segments').children[0];
 
+test('one unchanged speaker label leaves words and attribution directly editable',()=>{
+  for(const [speaker,attribution] of [['unassigned','unknown'],['speaker_0','single']]){
+    const f=fixture(['One ','line.'].map(text=>({text,speaker,attribution})));
+    f.context.owner=speaker;
+    f.run("doc.segments[0].speaker=owner;window.before=JSON.stringify(doc);renderSegments()");
+    assert.equal(card(f).querySelector('textarea').hidden,false);
+    assert.equal(card(f).querySelector('.reading-turn-view'),null);
+    assert.equal(f.run('JSON.stringify(doc)===before'),true);
+  }
+});
+
 test('a bounded unassigned tail remains inline with explicit uncertainty and unchanged acoustic ownership',()=>{
   const f=fixture([{text:'The named speaker says the whole ',speaker:'speaker_0',start:1,end:4},
     {text:'phrase.',speaker:'unassigned',attribution:'unknown'}]);

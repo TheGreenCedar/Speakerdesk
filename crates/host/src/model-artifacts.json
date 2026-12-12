@@ -40,30 +40,22 @@
     }
   },
   {
-    "id": "cohere-speech",
-    "name": "Transcription",
-    "repo": "spokedotso/cohere-transcribe-03-2026-mlx-4bit",
-    "revision": "064e51eab6db47066cbeaa85e2894b5691bd8d12",
+    "id": "cohere-nano",
+    "name": "Cohere Transcribe 2 Nano",
+    "repo": "mlx-community/cohere-transcribe-2.0-nano-6bit",
+    "revision": "bcfe9cf6e6e81ee292267957db51aca8709ed5f6",
     "files": {
       "model.safetensors": {
-        "size": 1505759837,
-        "sha256": "ae947c13ba1cb8ce24c8bf72ded2520dcda1894ebf5a54fbb803c03bc28ef7fb"
-      },
-      "config.json": {
-        "size": 1218,
-        "sha256": "c9f2934c33c22014a339d2451493c72f2fddff289ca83c62cd07c6502fcc092d"
-      },
-      "preprocessor_config.json": {
-        "size": 420,
-        "sha256": "9f297d330646ecc8ebb9dc5784f48b7c35b118c913e306a1ccd0192f2c976332"
+        "size": 464944930,
+        "sha256": "fe11567f40ac85715018c0f1cef9c47d864b1dc6c6a3eb1203452d5a6fc381a4"
       },
       "tokenizer.json": {
-        "size": 1816694,
-        "sha256": "780ccca2de2ccd289971b1fb7d4f0b5ec2dc908872f6e350181c7eba9db3fa9f"
+        "size": 1816684,
+        "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
       },
-      "README.md": {
-        "size": 1676,
-        "sha256": "11b92505082f5707e9601f24141d480960919388d610f427ab2d6f07f5c85e45"
+      "alignment_tokenizer/tokenizer.json": {
+        "size": 1639617,
+        "sha256": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
       }
     }
   },
@@ -88,36 +80,6 @@
       "README.md": {
         "size": 2812,
         "sha256": "d68f867f75885b5fb22073dee9befb9bcb5586a4ba1cdfe39153f0335b2ca9e4"
-      }
-    }
-  },
-  {
-    "id": "coarse-alignment",
-    "name": "Transcript timing",
-    "repo": "csukuangfj2/sherpa-onnx-omnilingual-asr-1600-languages-300M-ctc-int8-2025-11-12",
-    "revision": "6fc542a3b0661c8278cca1230c34deb989f31202",
-    "files": {
-      "model.int8.onnx": {
-        "size": 365352120,
-        "sha256": "e7c4e54ee4c4c47829cc6667d5d00ed8ea7bef1dcfeef0fce766f77752a2726c"
-      },
-      "tokens.txt": {
-        "size": 86423,
-        "sha256": "a7a044c52cb29cbe8b0dc1953e92cefd4ca16b0ed968177b6beab21f9a7d0b31"
-      },
-      "LICENSE": {
-        "size": 581,
-        "sha256": "a70a523bafbb595c2844104feb313d204904dac91c3d186c05f22a10a71c7a94"
-      },
-      "README.md": {
-        "size": 13928,
-        "sha256": "8462bbca4935ffab8745b047fe6baab9b0329805818e58a926f0f7306af410fd"
-      }
-    },
-    "prepared": {
-      "model.safetensors": {
-        "size": 1302031832,
-        "sha256": "3dd733ec85933e07abfb6e363fcc1a37e693cbf9dda0e088db1f7c700252aa3d"
       }
     }
   },

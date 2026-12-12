@@ -10,7 +10,7 @@ use crate::messages::{
     self, ONLY_WORDS_SPEAKER_BOUNDS, PASSAGE_STALE, SUPPLY_PASSAGE_EDITS, TRANSCRIPT_STALE,
     WAIT_FOR_INFERENCE, WAIT_FOR_PASSAGES,
 };
-use crate::transcript::{json_truthy, number_as_i64, validate};
+use crate::transcript::{json_truthy, number_as_i64, sort_segments, validate_unsorted};
 
 const PASSAGE_EDIT_BLOCKED: &[&str] = &["preparing", "queued", "processing"];
 const NOT_FOUND: &str = "The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.";
@@ -145,10 +145,11 @@ pub fn edit_passage(input: PassageEditInput<'_>) -> Result<PassageEditOutcome, A
     if PASSAGE_EDIT_BLOCKED.contains(&input.status) {
         return Err(ApiError::new(409, WAIT_FOR_PASSAGES));
     }
-    let Some(prior) = document
+    let Some((index, prior)) = document
         .segments
         .iter()
-        .find(|segment| segment.id == input.segment_id)
+        .enumerate()
+        .find(|(_, row)| row.id == input.segment_id)
     else {
         return Err(ApiError::new(404, NOT_FOUND));
     };
@@ -158,25 +159,23 @@ pub fn edit_passage(input: PassageEditInput<'_>) -> Result<PassageEditOutcome, A
     ) {
         return Err(ApiError::new(409, PASSAGE_STALE));
     }
-    let prior = prior.clone();
-    let mut value = serde_json::to_value(document).expect("transcript document serializes");
-    apply_json_changes(&mut value, input.segment_id, changes);
-    let mut validated =
-        validate(&value, input.duration).map_err(|error| ApiError::new(400, error.message))?;
-    let Some(row) = validated
-        .segments
-        .iter_mut()
-        .find(|segment| segment.id == input.segment_id)
-    else {
-        return Err(ApiError::new(404, NOT_FOUND));
-    };
-    crate::separation::validate_bounds(row)?;
-    finish_passage_edit(row, &prior, changes);
-    let segment = row.clone();
-    validated.edited_at = Some(input.now);
+    let mut value = serde_json::to_value(prior).expect("passage serializes");
+    let fields = value.as_object_mut().expect("passage is an object");
+    fields.extend(changes.clone());
+    let mut segment =
+        crate::transcript::validated_segment(fields, index, &document.speakers, input.duration)
+            .map_err(|error| ApiError::new(400, error.message))?;
+    crate::separation::validate_bounds(&segment)?;
+    finish_passage_edit(&mut segment, prior, changes);
+    let mut updated = document.clone();
+    updated.segments[index] = segment.clone();
+    if segment.start != prior.start || segment.end != prior.end {
+        sort_segments(&mut updated.segments);
+    }
+    updated.edited_at = Some(input.now);
     Ok(PassageEditOutcome {
-        language_context_changed: language_row_interpretation_changed(&prior, &segment),
-        document: validated,
+        language_context_changed: language_row_interpretation_changed(prior, &segment),
+        document: updated,
         segment,
         revision: input.revision + 1,
     })
@@ -212,21 +211,6 @@ fn language_row_interpretation_changed(prior: &Segment, row: &Segment) -> bool {
             .is_some_and(|d| d["mode"] == "manual")
             && prior.language_detection != row.language_detection)
 }
-fn language_interpretation_changed(before: &Document, after: &Document) -> bool {
-    if before.segments.len() != after.segments.len() {
-        return true;
-    }
-    let priors: HashMap<&str, &Segment> = before
-        .segments
-        .iter()
-        .map(|row| (row.id.as_str(), row))
-        .collect();
-    after.segments.iter().any(|row| {
-        priors
-            .get(row.id.as_str())
-            .is_none_or(|prior| language_row_interpretation_changed(prior, row))
-    })
-}
 
 /// `save` rules: stale transcript revision, protected fields, server-owned restoration.
 pub fn save_transcript(input: SaveInput<'_>) -> Result<SaveOutcome, ApiError> {
@@ -241,27 +225,58 @@ pub fn save_transcript(input: SaveInput<'_>) -> Result<SaveOutcome, ApiError> {
     }
     let duration = input.duration.unwrap_or(0.0);
     let document_value = body.get("document").unwrap_or(&Value::Null);
-    let mut incoming =
-        validate(document_value, duration).map_err(|error| ApiError::new(400, error.message))?;
+    let mut incoming = validate_unsorted(document_value, duration)
+        .map_err(|error| ApiError::new(400, error.message))?;
     let imported = json_truthy(body.get("imported"));
-    let priors = prior_segments(input.saved);
+    let mut priors = prior_segments(input.saved);
+    let mut language_context_changed = false;
     for segment in &mut incoming.segments {
-        let prior = priors.get(&segment.id);
+        let prior = priors.remove(segment.id.as_str());
         apply_save_rules(segment, prior, imported, input.now);
         crate::separation::validate_bounds(segment)?;
+        language_context_changed |= input.saved.is_some()
+            && prior.is_none_or(|row| language_row_interpretation_changed(row, segment));
     }
-    crate::transcript::sort_segments(&mut incoming.segments);
-    let mut document = assemble_document(input.saved, incoming, imported, input.now);
-    document.edited_at = Some(input.now);
+    if let Some(saved) = input.saved.filter(|_| !imported) {
+        // A save from an editor that omits hidden passages must still allow Undo.
+        for (index, row) in saved
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| is_deleted(row))
+        {
+            let missing_turn = row
+                .reading_turns
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|turn| turn.get("speaker")?.as_str())
+                .any(|id| saved.speakers.contains_key(id) && !incoming.speakers.contains_key(id));
+            if !incoming.speakers.contains_key(&row.speaker) || missing_turn {
+                return Err(ApiError::new(
+                    400,
+                    messages::segment_speaker_or_text(index + 1),
+                ));
+            }
+            if priors.remove(row.id.as_str()).is_some() {
+                incoming.segments.push(row.clone());
+            }
+        }
+        if incoming.segments.len() > crate::limits::MAX_SEGMENTS {
+            return Err(ApiError::new(400, messages::SEGMENT_LIST));
+        }
+    }
+    // Equal-time rows are ordered by the original source and separation channel.
+    sort_segments(&mut incoming.segments);
+    language_context_changed |= !priors.is_empty();
+    let document = assemble_document(input.saved, incoming, imported, input.now);
     let (speaker_assignments, voice_checks) = reconcile_assignments(
         &document.speakers,
         imported,
         input.speaker_assignments,
         input.voice_checks,
     );
-    let language_context_changed = input
-        .saved
-        .is_some_and(|prior| language_interpretation_changed(prior, &document));
     Ok(SaveOutcome {
         language_context_changed,
         document,
@@ -274,45 +289,9 @@ pub fn save_transcript(input: SaveInput<'_>) -> Result<SaveOutcome, ApiError> {
     })
 }
 
-fn apply_json_changes(document: &mut Value, segment_id: &str, changes: &Map<String, Value>) {
-    let Some(segments) = document.get_mut("segments").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for segment in segments {
-        let matches = segment.get("id").and_then(Value::as_str) == Some(segment_id);
-        if !matches {
-            continue;
-        }
-        let Some(object) = segment.as_object_mut() else {
-            return;
-        };
-        for (key, change) in changes {
-            object.insert(key.clone(), change.clone());
-        }
-        return;
-    }
-}
-
 fn finish_passage_edit(row: &mut Segment, prior: &Segment, changes: &Map<String, Value>) {
-    let mut protected = prior.protected_fields.clone().unwrap_or_default();
-    for key in changes.keys() {
-        let key = if key == "deleted" {
-            "text"
-        } else {
-            key.as_str()
-        };
-        if !protected.iter().any(|field| field == key) {
-            protected.push(key.to_string());
-        }
-    }
-    protected.sort();
-    row.rest.remove("protected_fields");
-    row.protected_fields = Some(protected);
-    row.rest.remove("machine_revision");
-    row.machine_revision = Some(prior.machine_revision.unwrap_or(0) + 1);
-    row.rest.remove("refinement_state");
-    row.refinement_state = Some("edited".to_string());
-    clear_alignment_bundle(row);
+    let keys: Vec<_> = changes.keys().map(String::as_str).collect();
+    apply_protection(row, Some(prior), &keys);
     if (changes.contains_key("text") || changes.get("deleted") == Some(&Value::Bool(true)))
         && prior.rest.get("canonical_state").and_then(Value::as_str) == Some("open")
     {
@@ -331,6 +310,28 @@ fn finish_passage_edit(row: &mut Segment, prior: &Segment, changes: &Map<String,
             );
         }
     }
+    if keys == ["deleted"] {
+        // Only visibility changed. Advance the edit fence without granting a
+        // review or making stale timing and language evidence current again.
+        row.refinement_state = prior.refinement_state.clone();
+        if let Some(receipt) = &mut row.reading_turn_provenance {
+            if receipt["machine_revision"].as_i64() == prior.machine_revision
+                && prior.machine_revision.is_some()
+            {
+                receipt["machine_revision"] = Value::from(row.machine_revision);
+            } else {
+                clear_alignment_bundle(row);
+            }
+        }
+        if let Some(mut issue) = row.rest.remove("refinement_issue")
+            && issue["segment_version"] == crate::live::segment_version(prior)
+        {
+            issue["segment_version"] = Value::from(crate::live::segment_version(row));
+            row.rest.insert("refinement_issue".into(), issue);
+        }
+        return;
+    }
+    clear_alignment_bundle(row);
     if row.start != prior.start || row.end != prior.end {
         row.rest.remove("text_audio_anchor");
     }
@@ -342,7 +343,10 @@ fn finish_passage_edit(row: &mut Segment, prior: &Segment, changes: &Map<String,
         row.retry_candidate = None;
         row.rest.remove("retry_candidate");
     }
-    if !row.text.trim().is_empty() && !row.speaker.starts_with("overlap") {
+    if changes.contains_key("text")
+        && !row.text.trim().is_empty()
+        && !row.speaker.starts_with("overlap")
+    {
         row.rest.remove("review_resolution");
         row.review_resolution = Some("words_reviewed".to_string());
         row.rest.remove("review");
@@ -351,7 +355,16 @@ fn finish_passage_edit(row: &mut Segment, prior: &Segment, changes: &Map<String,
     clear_stale_refinement_issue(row);
 }
 
+fn is_deleted(segment: &Segment) -> bool {
+    segment.rest.get("deleted") == Some(&Value::Bool(true))
+}
+
 fn apply_save_rules(segment: &mut Segment, prior: Option<&Segment>, imported: bool, now: f64) {
+    if let Some(hidden) = prior.filter(|row| !imported && is_deleted(row)) {
+        // A whole-document save cannot edit a passage the editor is hiding.
+        segment.clone_from(hidden);
+        return;
+    }
     restore_server_owned(segment, prior);
     let edited = edited_keys(segment, prior);
     apply_protection(segment, prior, &edited);
@@ -391,38 +404,28 @@ fn restore_server_owned(segment: &mut Segment, prior: Option<&Segment>) {
         }
     }
     segment.rest.remove("decode_core_plan");
-    for key in SERVER_REST_KEYS {
-        segment.rest.remove(*key);
-    }
     for key in TYPED_SERVER_KEYS {
         segment.rest.remove(*key);
     }
-    segment.separation_candidate = None;
-    segment.separation = None;
-    segment.canonical_utterance_id = None;
-    segment.audio_revision = None;
-    segment.capture_source = None;
-    segment.alignment = None;
-    segment.speaker_activity = None;
-    segment.reading_turns = None;
-    segment.reading_turn_provenance = None;
-    let Some(prior) = prior else {
-        return;
-    };
-    segment.separation_candidate = prior.separation_candidate.clone();
-    segment.separation = prior.separation.clone();
-    segment.canonical_utterance_id = prior.canonical_utterance_id.clone();
-    segment.audio_revision = prior.audio_revision;
-    segment.capture_source = prior.capture_source.clone();
-    segment.alignment = prior.alignment.clone();
-    segment.speaker_activity = prior.speaker_activity.clone();
-    segment.reading_turns = prior.reading_turns.clone();
-    segment.reading_turn_provenance = prior.reading_turn_provenance.clone();
     for key in SERVER_REST_KEYS {
-        if let Some(value) = prior.rest.get(*key) {
-            segment.rest.insert((*key).to_string(), value.clone());
+        match prior.and_then(|row| row.rest.get(*key)) {
+            Some(value) => {
+                segment.rest.insert((*key).to_string(), value.clone());
+            }
+            None => {
+                segment.rest.remove(*key);
+            }
         }
     }
+    segment.separation_candidate = prior.and_then(|row| row.separation_candidate.clone());
+    segment.separation = prior.and_then(|row| row.separation.clone());
+    segment.canonical_utterance_id = prior.and_then(|row| row.canonical_utterance_id.clone());
+    segment.audio_revision = prior.and_then(|row| row.audio_revision);
+    segment.capture_source = prior.and_then(|row| row.capture_source.clone());
+    segment.alignment = prior.and_then(|row| row.alignment.clone());
+    segment.speaker_activity = prior.and_then(|row| row.speaker_activity.clone());
+    segment.reading_turns = prior.and_then(|row| row.reading_turns.clone());
+    segment.reading_turn_provenance = prior.and_then(|row| row.reading_turn_provenance.clone());
 }
 
 fn edited_keys(segment: &Segment, prior: Option<&Segment>) -> Vec<&'static str> {
@@ -463,6 +466,9 @@ fn apply_protection(segment: &mut Segment, prior: Option<&Segment>, edited: &[&s
         if !fields.iter().any(|field| field == *key) {
             fields.push((*key).to_string());
         }
+    }
+    if !is_deleted(segment) {
+        fields.retain(|field| field != "deleted");
     }
     fields.sort();
     segment.rest.remove("protected_fields");
@@ -572,14 +578,7 @@ fn apply_voice(segment: &mut Segment, prior: Option<&Segment>, imported: bool, n
             );
             object.insert("accepted_at".to_string(), f64_value(now));
             if explicit_language_repair && segment.text == prior.text {
-                let mut protected = segment.protected_fields.clone().unwrap_or_default();
-                if !protected.iter().any(|field| field == "text") {
-                    protected.push("text".into());
-                    protected.sort();
-                }
-                segment.protected_fields = Some(protected);
-                segment.machine_revision = Some(prior.machine_revision.unwrap_or(0) + 1);
-                segment.refinement_state = Some("edited".into());
+                apply_protection(segment, Some(prior), &["text"]);
                 clear_alignment_bundle(segment);
             }
         }
@@ -612,52 +611,33 @@ fn speaker_audio_eligible(segment: &Segment, track_id: &str) -> bool {
 
 fn assemble_document(
     saved: Option<&Document>,
-    mut incoming: Document,
+    incoming: Document,
     imported: bool,
     now: f64,
 ) -> Document {
-    if imported {
+    if let Some(saved) = saved.filter(|_| !imported) {
         return Document {
-            schema_version: 1,
+            schema_version: saved.schema_version,
             speakers: incoming.speakers,
             segments: incoming.segments,
-            provenance: Some(serde_json::json!({
-                "kind": "imported",
-                "timing": IMPORTED_TIMING,
-            })),
-            warnings: vec![IMPORTED_WARNING.to_string()],
-            diarization: Vec::new(),
+            provenance: saved.provenance.clone(),
+            warnings: saved.warnings.clone(),
+            diarization: saved.diarization.clone(),
             edited_at: Some(now),
-            rest: Map::new(),
+            rest: saved.rest.clone(),
         };
     }
-    if let Some(saved) = saved {
-        for row in &saved.segments {
-            if row.rest.get("deleted") == Some(&Value::Bool(true))
-                && !incoming
-                    .segments
-                    .iter()
-                    .any(|candidate| candidate.id == row.id)
-            {
-                incoming.segments.push(row.clone());
-            }
-        }
-        crate::transcript::sort_segments(&mut incoming.segments);
-        let mut document = saved.clone();
-        document.speakers = incoming.speakers;
-        document.segments = incoming.segments;
-        document.edited_at = Some(now);
-        return document;
-    }
+    let (kind, timing, warning) = if imported {
+        ("imported", IMPORTED_TIMING, IMPORTED_WARNING)
+    } else {
+        ("manual", MANUAL_TIMING, MANUAL_WARNING)
+    };
     Document {
         schema_version: 1,
         speakers: incoming.speakers,
         segments: incoming.segments,
-        provenance: Some(serde_json::json!({
-            "kind": "manual",
-            "timing": MANUAL_TIMING,
-        })),
-        warnings: vec![MANUAL_WARNING.to_string()],
+        provenance: Some(serde_json::json!({"kind":kind, "timing":timing})),
+        warnings: vec![warning.to_string()],
         diarization: Vec::new(),
         edited_at: Some(now),
         rest: Map::new(),
@@ -696,14 +676,14 @@ fn reconcile_assignments(
     (kept, voice_checks)
 }
 
-fn prior_segments(saved: Option<&Document>) -> HashMap<String, Segment> {
+fn prior_segments(saved: Option<&Document>) -> HashMap<&str, &Segment> {
     let Some(saved) = saved else {
         return HashMap::new();
     };
     saved
         .segments
         .iter()
-        .map(|segment| (segment.id.clone(), segment.clone()))
+        .map(|segment| (segment.id.as_str(), segment))
         .collect()
 }
 
@@ -803,6 +783,30 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_speaker_does_not_approve_the_words() {
+        let mut segment = prior_segment();
+        segment.review = Some(true);
+        segment.review_resolution = None;
+        let mut document = saved_document(segment);
+        document.speakers.insert("speaker_1".into(), "Bea".into());
+        let body = json!({"segment_revision":2,"changes":{"speaker":"speaker_1"}});
+        let result = edit_passage(PassageEditInput {
+            status: "ready",
+            duration: 10.,
+            revision: 7,
+            document: Some(&document),
+            segment_id: "one",
+            body: &body,
+            now: 12.,
+        })
+        .unwrap();
+        assert_eq!(result.segment.speaker, "speaker_1");
+        assert_eq!(result.segment.review, Some(true));
+        assert_eq!(result.segment.review_resolution, None);
+        assert_eq!(document.speakers["speaker_0"], "Ada");
+    }
+
+    #[test]
     fn passage_edit_protects_text_and_keeps_audio_anchor() {
         let document = saved_document(prior_segment());
         let body = json!({"segment_revision": 2, "changes": {"text": "Hello"}});
@@ -849,6 +853,88 @@ mod tests {
     }
 
     #[test]
+    fn undo_restores_speaker_turns_timing_and_unresolved_words() {
+        let cases: Vec<crate::document::Segment> =
+            serde_json::from_str(include_str!("../tests/testdata/reading-turns.json")).unwrap();
+        let mut original = bare_document(
+            &[
+                ("multiple_speakers", "Multiple speakers"),
+                ("speaker_0", "Ada"),
+                ("speaker_1", "Bea"),
+            ],
+            vec![cases[0].clone()],
+        );
+        original.segments[0].review = Some(true);
+        let version = crate::live::segment_version(&original.segments[0]);
+        original.segments[0].rest.insert(
+            "refinement_issue".into(),
+            json!({"kind":"language","segment_version":version}),
+        );
+        let change = |doc: &crate::document::Document, revision, deleted| {
+            edit_passage(PassageEditInput {
+                status: "ready",
+                duration: 1.,
+                revision,
+                document: Some(doc),
+                segment_id: "one",
+                body: &json!({"segment_revision":revision,"changes":{"deleted":deleted}}),
+                now: 12.,
+            })
+        };
+        let hidden = change(&original, 1, true).unwrap();
+        assert_eq!(change(&hidden.document, 1, false).unwrap_err().status, 409);
+        // A whole-document save must not strand a hidden turn without its name.
+        let (assignments, checks) = empty_maps();
+        let mut missing_bea = hidden.document.clone();
+        missing_bea.speakers.remove("speaker_1");
+        assert_eq!(
+            save_transcript(SaveInput {
+                status: "ready",
+                duration: Some(1.),
+                revision: 2,
+                saved: Some(&hidden.document),
+                body: &json!({"revision":2,"document":missing_bea}),
+                now: 13.,
+                speaker_assignments: &assignments,
+                voice_checks: &checks,
+            })
+            .unwrap_err()
+            .status,
+            400
+        );
+        let restored = change(&hidden.document, 2, false).unwrap();
+        for kind in ["srt", "vtt", "txt"] {
+            assert_eq!(
+                crate::export::export(&restored.document, kind).unwrap(),
+                crate::export::export(&original, kind).unwrap()
+            );
+        }
+        assert_eq!(
+            restored.segment.reading_turns,
+            original.segments[0].reading_turns
+        );
+        assert_eq!(restored.segment.review, Some(true));
+        assert_eq!(
+            restored.segment.rest["refinement_issue"]["segment_version"],
+            crate::live::segment_version(&restored.segment)
+        );
+        assert_eq!(restored.segment.review_resolution, None);
+        assert_eq!(restored.segment.machine_revision, Some(3));
+        original.segments[0].protected_fields = Some(vec!["text".into()]);
+        original.segments[0]
+            .rest
+            .get_mut("refinement_issue")
+            .unwrap()["segment_version"] = json!("stale");
+        let hidden = change(&original, 1, true).unwrap();
+        let restored = change(&hidden.document, 2, false).unwrap();
+        assert_eq!(
+            restored.segment.protected_fields,
+            original.segments[0].protected_fields
+        );
+        assert!(!restored.segment.rest.contains_key("refinement_issue"));
+    }
+
+    #[test]
     fn passage_deletion_is_protected_and_survives_stale_document_content() {
         let mut document = saved_document(prior_segment());
         document.segments[0]
@@ -881,12 +967,33 @@ mod tests {
                 .end_sample,
             16000
         );
-        assert_eq!(deleted.segment.protected_fields, Some(vec!["text".into()]));
+        assert_eq!(
+            deleted.segment.protected_fields,
+            Some(vec!["deleted".into()])
+        );
         assert_eq!(
             deleted.segment.rest.get("text_audio_anchor"),
             document.segments[0].rest.get("text_audio_anchor")
         );
         let (assignments, checks) = empty_maps();
+        let mut orphan = document.clone();
+        orphan.speakers = [("speaker_1".into(), "Bea".into())].into();
+        orphan.segments[0].speaker = "speaker_1".into();
+        assert_eq!(
+            save_transcript(SaveInput {
+                status: "ready",
+                duration: Some(10.),
+                revision: 8,
+                saved: Some(&deleted.document),
+                body: &json!({"revision":8,"document":orphan}),
+                now: 13.,
+                speaker_assignments: &assignments,
+                voice_checks: &checks,
+            })
+            .unwrap_err()
+            .status,
+            400
+        );
         let saved = save_transcript(SaveInput {
             status: "ready",
             duration: Some(10.),

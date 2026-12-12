@@ -121,7 +121,7 @@ function updateNameControls() {
     $('refresh-voice-clips').disabled=busy;
     $('refresh-voice-clips').textContent=sourceChanged?'Choose person again':'Refresh passages';
     $('name-message').textContent=sourceChanged
-      ? 'This speaker’s saved person assignment changed. Choose the person again in the speaker strip before applying a name.'
+      ? 'This speaker’s saved person assignment changed. Choose the person again in the speakers menu before applying a name.'
       : stale ? 'The transcript changed. Refresh passages before applying the name. Your chosen name is kept.'
       : $('name-person').value
       ? `Applies to all passages assigned to ${nameContext.personName} in this meeting.`
@@ -141,8 +141,7 @@ function updateNameControls() {
   $('voice-availability').hidden = state.reason === $('voice-availability').textContent;
   $('voice-settings').hidden = nameClipState?.status !== 'unavailable';
   $('voice-settings').disabled = state.busy;
-  $('voice-settings').textContent = nameClipState?.next_action === 'updates' ? 'Open update settings'
-    : nameClipState?.next_action === 'models' ? 'Set up voice model' : 'Voice settings';
+  $('voice-settings').textContent = 'Check models';
   $('name-voice-section').hidden = false;
 }
 async function refreshVoicePickerAfterSetup() {
@@ -270,13 +269,12 @@ function wirePeople() {
       player.currentTime = Math.max(voicePreviewStart, Math.min(voicePreviewEnd, player.currentTime));
   });
   $('voice-settings').addEventListener('click', () => {
-    const action = nameClipState?.next_action;
-    $('name-dialog').close(); openSettings(action === 'updates' ? 'updates' : action === 'models' ? 'models' : 'voices');
+    $('name-dialog').close(); openSettings('models');
   });
   $('refresh-voice-clips').addEventListener('click', () => identityAction(async () => {
     const context = nameContext;
     if(context.allPersonTracks && speakerPerson(context.track)!==context.sourcePersonId) {
-      $('name-dialog').close();notice('Choose the person in the speaker strip to reopen naming.');return;
+      $('name-dialog').close();notice('Choose the person in the speakers menu to reopen naming.');return;
     }
     const result = await api(`/api/jobs/${context.jid}`);
     if (nameContext !== context || selected?.id !== context.jid) return;

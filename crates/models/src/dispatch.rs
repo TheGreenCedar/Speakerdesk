@@ -25,8 +25,6 @@ macro_rules! load_network {
     }};
 }
 
-#[cfg(target_os = "macos")]
-const ALIGNMENT_CHECKPOINT: &str = speakerdesk_core::alignment::CHECKPOINT;
 #[cfg(windows)]
 const ALIGNMENT_CHECKPOINT: &str = speakerdesk_core::timing_policy::WINDOWS.checkpoint;
 #[cfg(target_os = "macos")]
@@ -41,6 +39,7 @@ pub struct Runtime {
     nemotron: Option<sortformer::network::Network>,
     cohere: Option<cohere::network::Network>,
     whisper: Option<whisper_lid::network::Network>,
+    #[cfg(windows)]
     ctc: Option<ctc::network::Network>,
     voice: Option<VoiceNetwork>,
     separation: Option<crate::mossformer2::network::Network>,
@@ -56,6 +55,19 @@ pub struct Runtime {
 
 #[cfg(any(target_os = "macos", windows))]
 impl Runtime {
+    // One admitted checkpoint serves one-shot and cooperative decoding. On
+    // Mac it also owns both timing heads and the separate alignment tokenizer.
+    fn speech(&mut self) -> Result<&mut cohere::network::Network, ChildError> {
+        if self.cohere.is_none() {
+            self.cohere = Some(load_network!(
+                self,
+                cohere::network::Network,
+                cohere::MODEL_ID
+            )?);
+        }
+        Ok(self.cohere.as_mut().expect("loaded above"))
+    }
+
     fn load_voice(&self) -> Result<VoiceNetwork, ChildError> {
         let directory = self.model_root.join("redimnet2-b6");
         #[cfg(target_os = "macos")]
@@ -83,6 +95,7 @@ impl Runtime {
             nemotron: None,
             cohere: None,
             whisper: None,
+            #[cfg(windows)]
             ctc: None,
             voice: None,
             separation: None,
@@ -124,11 +137,8 @@ impl Runtime {
                         }
                         sortformer::WEIGHT_PIN.to_string()
                     }
-                    "cohere-speech" => {
-                        if self.cohere.is_none() {
-                            self.cohere =
-                                Some(load_network!(self, cohere::network::Network, model)?);
-                        }
+                    cohere::MODEL_ID => {
+                        self.speech()?;
                         cohere::WEIGHT_PIN.to_string()
                     }
                     "whisper-language" => {
@@ -138,6 +148,7 @@ impl Runtime {
                         }
                         whisper_lid::WEIGHT_PIN.to_string()
                     }
+                    #[cfg(windows)]
                     "coarse-alignment" => {
                         if self.ctc.is_none() {
                             self.ctc = Some(load_network!(self, ctc::network::Network, model)?);
@@ -178,56 +189,41 @@ impl Runtime {
             return Ok(Response::Setup(reports));
         }
         match request {
-            Request::PrepareAlignment | Request::PrepareSeparation => {
-                #[cfg(windows)]
-                {
-                    if matches!(request, Request::PrepareAlignment) {
-                        ctc::prepare_windows::convert_cancellable(
-                            &self.model_root.join(".staging/coarse-alignment"),
-                            cancel,
-                        )?;
-                        Ok(Response::Ack)
-                    } else {
-                        Err(ChildError::failed(
-                            "Windows separation requires downloaded prebuilt artifacts",
-                            false,
-                        ))
+            #[cfg(windows)]
+            Request::PrepareAlignment => {
+                ctc::prepare_windows::convert_cancellable(
+                    &self.model_root.join(".staging/coarse-alignment"),
+                    cancel,
+                )?;
+                Ok(Response::Ack)
+            }
+            #[cfg(windows)]
+            Request::PrepareSeparation => Err(ChildError::failed(
+                "Windows separation requires downloaded prebuilt artifacts",
+                false,
+            )),
+            #[cfg(target_os = "macos")]
+            Request::PrepareSeparation => {
+                let directory = self.model_root.join(".staging/mossformer2-16k");
+                // The parent owns this private staging directory; never follow an old partial link.
+                let output = directory.join("model.safetensors.part");
+                match std::fs::symlink_metadata(&output) {
+                    Ok(meta) if !meta.is_file() || meta.is_symlink() => {
+                        return Err(crate::weights::error(
+                            "Model staging output is not a regular file",
+                        ));
                     }
+                    Ok(_) => std::fs::remove_file(&output).map_err(crate::weights::error)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(crate::weights::error(error)),
                 }
-                #[cfg(target_os = "macos")]
-                {
-                    let separation = matches!(request, Request::PrepareSeparation);
-                    let directory = self.model_root.join(if separation {
-                        ".staging/mossformer2-16k"
-                    } else {
-                        ".staging/coarse-alignment"
-                    });
-                    // The parent owns this private staging directory; never follow an old partial link.
-                    let output = directory.join("model.safetensors.part");
-                    match std::fs::symlink_metadata(&output) {
-                        Ok(meta) if !meta.is_file() || meta.is_symlink() => {
-                            return Err(crate::weights::error(
-                                "Model staging output is not a regular file",
-                            ));
-                        }
-                        Ok(_) => std::fs::remove_file(&output).map_err(crate::weights::error)?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(crate::weights::error(error)),
-                    }
-                    if separation {
-                        crate::mossformer2::prepare::convert_cancellable(
-                            &directory, &output, cancel,
-                        )?;
-                    } else {
-                        ctc::prepare::convert_cancellable(&directory, &output, cancel)?;
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(ChildError::Cancelled);
-                    }
-                    std::fs::rename(output, directory.join("model.safetensors"))
-                        .map_err(crate::weights::error)?;
-                    Ok(Response::Ack)
+                crate::mossformer2::prepare::convert_cancellable(&directory, &output, cancel)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ChildError::Cancelled);
                 }
+                std::fs::rename(output, directory.join("model.safetensors"))
+                    .map_err(crate::weights::error)?;
+                Ok(Response::Ack)
             }
             Request::Hello { .. } => Ok(Response::Ready {
                 build_id: env!("CARGO_PKG_VERSION").into(),
@@ -243,6 +239,7 @@ impl Runtime {
                     self.whisper
                         .as_ref()
                         .map(|_| whisper_lid::WEIGHT_PIN.into()),
+                    #[cfg(windows)]
                     self.ctc.as_ref().map(|_| ALIGNMENT_CHECKPOINT.into()),
                     self.voice
                         .as_ref()
@@ -347,20 +344,15 @@ impl Runtime {
                 pcm,
                 language,
                 padding,
-            } => {
-                if self.cohere.is_none() {
-                    self.cohere = Some(load_network!(
-                        self,
-                        cohere::network::Network,
-                        "cohere-speech"
-                    )?);
-                }
-                self.cohere
-                    .as_mut()
-                    .expect("loaded above")
-                    .transcribe(&pcm, &language, padding, cancel)
-                    .map(Response::Text)
-            }
+            } => self
+                .speech()?
+                .transcribe(&pcm, &language, padding, cancel)
+                .map(Response::Text),
+            #[cfg(target_os = "macos")]
+            Request::AlignText { pcm, text } => self
+                .speech()?
+                .align(&pcm, &text, cancel)
+                .map(Response::TimedText),
             Request::LanguageProbe { pcm } => {
                 if self.whisper.is_none() {
                     self.whisper = Some(load_network!(
@@ -375,6 +367,7 @@ impl Runtime {
                     .probe(&pcm, cancel)
                     .map(Response::Probe)
             }
+            #[cfg(windows)]
             Request::CtcScores { pcm, token_ids } => {
                 if self.ctc.is_none() {
                     self.ctc = Some(load_network!(
@@ -476,18 +469,7 @@ impl Runtime {
                         false,
                     ));
                 }
-                if self.cohere.is_none() {
-                    self.cohere = Some(load_network!(
-                        self,
-                        cohere::network::Network,
-                        "cohere-speech"
-                    )?);
-                }
-                let session = self
-                    .cohere
-                    .as_mut()
-                    .expect("loaded")
-                    .begin(&pcm, &language, padding, cancel)?;
+                let session = self.speech()?.begin(&pcm, &language, padding, cancel)?;
                 let id = self.next_session;
                 self.next_session = id
                     .checked_add(1)
@@ -598,6 +580,7 @@ pub fn dispatch(request: Request, cancel: &AtomicBool) -> Result<Response, Child
         }
         Request::EmbedVoice { pcm } => redimnet::embed_voice(&pcm).map(Response::Embedding),
         Request::SetupCheck { .. }
+        | Request::AlignText { .. }
         | Request::PrepareAlignment
         | Request::PrepareSeparation
         | Request::Separate { .. }

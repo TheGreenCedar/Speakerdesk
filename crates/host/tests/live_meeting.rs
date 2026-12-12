@@ -2294,7 +2294,7 @@ async fn saved_accuracy_finishes_local_failure_and_skips_unanchored_and_protecte
 
 #[tokio::test]
 async fn saved_long_accuracy_reaches_bounded_context_models_and_retains_missing_timing() {
-    // Native helper/model protocol replay. Missing CTC must retain prior words,
+    // Native helper/model protocol replay. Missing timing must retain prior words,
     // but the long route must actually attempt bounded decoding rather than reject duration.
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -2394,17 +2394,6 @@ async fn saved_long_context_publication_timing_and_late_terminal_pause() {
 async fn saved_long_context_publication_timing_and_late_terminal_case(case: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    fs::write(
-        root.join("fixture-ctc"),
-        b"synthetic overlap ownership scores",
-    )
-    .unwrap();
-    fs::create_dir(root.join("coarse-alignment")).unwrap();
-    fs::write(
-        root.join("coarse-alignment/tokens.txt"),
-        include_str!("testdata/ctc-tokens.txt"),
-    )
-    .unwrap();
     let host = Running::open(root, false).await;
     trigger(root, 1);
     let captured_mode = if case == "chinese" { "zh" } else { "auto" };
@@ -2434,7 +2423,7 @@ async fn saved_long_context_publication_timing_and_late_terminal_case(case: &str
     let old = &before["document"]["segments"][0];
     assert_eq!(old["language_mode"], captured_mode);
     assert_eq!(old["end"], 28. + 513. / 16000.);
-    // Authored raw contexts and absolute CTC event positions. The duplicate
+    // Authored raw contexts and absolute word onsets. The duplicate
     // bridge is the same event; the two repeats are distinct events.
     fs::write(
         root.join("context-replay.json"),
@@ -2629,28 +2618,24 @@ async fn saved_long_context_publication_timing_and_late_terminal_case(case: &str
             );
         }
         assert_eq!(row["reading_alignment"]["language"], language);
+        let timing = &speakerdesk_core::timing_policy::NANO;
         assert_eq!(
             row["reading_alignment"]["score_calibration_id"],
-            if language != "en" {
-                speakerdesk_core::timing_policy::FUNCTIONAL_POLICY_ID
-            } else {
-                speakerdesk_core::timing::CALIBRATION
-            }
+            timing.functional_policy_id
         );
-        if language != "en" {
-            assert_eq!(
-                row["reading_alignment"]["qualified_scope"],
-                "multilingual_functional_ctc_units"
-            );
-            assert_eq!(
-                row["reading_alignment"]["timing_accuracy_calibrated_languages"],
-                json!([])
-            );
-            assert_eq!(
-                row["reading_turn_provenance"]["calibration_id"],
-                speakerdesk_core::timing_policy::FUNCTIONAL_POLICY_ID
-            );
-        }
+        assert_eq!(row["reading_alignment"]["provider_id"], timing.provider_id);
+        assert_eq!(
+            row["reading_alignment"]["qualified_scope"],
+            "multilingual_functional_ctc_units"
+        );
+        assert_eq!(
+            row["reading_alignment"]["timing_accuracy_calibrated_languages"],
+            json!([])
+        );
+        assert_eq!(
+            row["reading_turn_provenance"]["calibration_id"],
+            timing.functional_policy_id
+        );
         assert_eq!(row["id"], old["id"]);
         assert_eq!(row["speaker"], old["speaker"]);
         assert_eq!(row["language_epoch"], old["language_epoch"]);
@@ -3205,7 +3190,7 @@ async fn rolling_accuracy_advances_with_bounded_queued_audio_and_respects_contro
 
 #[tokio::test]
 async fn rolling_accuracy_stop_retries_failed_anchors_once_and_preserves_protected_words() {
-    for case in ["recover", "incomplete", "protected"] {
+    for case in ["recover", "incomplete", "damaged", "protected"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join("first-stage-samples"), (44 * 2560).to_string()).unwrap();
@@ -3266,7 +3251,9 @@ async fn rolling_accuracy_stop_retries_failed_anchors_once_and_preserves_protect
                 .send().await.unwrap();
             assert_eq!(response.status(), 200);
         }
-        if case != "incomplete" {
+        if case == "damaged" {
+            fs::write(root.join("replay-transcript"), "Damaged\0words").unwrap();
+        } else if case != "incomplete" {
             fs::write(
                 root.join("replay-transcript"),
                 "Final complete accuracy words",
@@ -3288,7 +3275,7 @@ async fn rolling_accuracy_stop_retries_failed_anchors_once_and_preserves_protect
                 assert_eq!(row["refinement_state"], "refined");
                 assert_eq!(row["text"], "Final complete accuracy words");
             }
-            "incomplete" => {
+            "incomplete" | "damaged" => {
                 assert_eq!(finished["refinement_status"], "complete_with_exceptions");
                 let mut retained = row.clone();
                 let issue = retained
@@ -3299,7 +3286,7 @@ async fn rolling_accuracy_stop_retries_failed_anchors_once_and_preserves_protect
                 assert_eq!(issue["kind"], "accuracy");
                 assert_eq!(
                     retained, priors[0],
-                    "another empty result retains the original words and evidence"
+                    "a failed retry must retain the original words and evidence"
                 );
             }
             "protected" => {
@@ -3588,13 +3575,6 @@ async fn rolling_long_context_yields_to_live_audio_before_its_last_crop() {
     for mode in ["en", "auto"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        fs::write(root.join("fixture-ctc"), b"synthetic overlap ownership").unwrap();
-        fs::create_dir(root.join("coarse-alignment")).unwrap();
-        fs::write(
-            root.join("coarse-alignment/tokens.txt"),
-            include_str!("testdata/ctc-tokens.txt"),
-        )
-        .unwrap();
         let host = Running::open(root, false).await;
         let id = host.start_language(json!(["microphone"]), mode).await;
         assert_eq!(
@@ -5027,4 +5007,137 @@ async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_
         assert_ne!(saved["text"], "Separated replay words");
         host.close(root).await;
     }
+}
+
+#[tokio::test]
+async fn stalled_microphone_preserves_the_other_track_edits_and_warning_on_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Running::open(root, true).await;
+    trigger(root, 1);
+    let id = host.start_live_only(json!(["microphone", "system"])).await;
+    let path = format!("api/jobs/{id}");
+    let before = host
+        .wait(&path, |job| {
+            job["document"]["segments"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        })
+        .await;
+    let row = &before["document"]["segments"][0];
+    let sid = row["id"].as_str().unwrap();
+    let response = host.client.patch(format!("{}{path}/segments/{sid}", host.url))
+        .header("X-Speakerdesk-Token", &host.token)
+        .json(&json!({"segment_revision":row["machine_revision"],"changes":{"text":"Keep my correction"}})).send().await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    fs::write(root.join("stall-microphone"), b"system audio continues").unwrap();
+    fs::write(root.join("stage-2-samples"), b"80000").unwrap();
+    trigger(root, 2);
+    let saved = host
+        .wait(&path, |job| {
+            job["status"] == "failed" && job["inference_owned"] == false
+        })
+        .await;
+    let coverage = &saved["capture_audio_coverage"];
+    assert_eq!(
+        coverage["source_end_samples"],
+        json!({"microphone":112000,"system":192513})
+    );
+    assert_eq!(coverage["clean_samples"], 192513);
+    assert!(saved["message"].as_str().unwrap().contains("Microphone"));
+    host.close(root).await;
+    let reopened = Running::open(root, true).await;
+    let job = reopened.get(&path).await;
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["message"], saved["message"]);
+    assert_eq!(&job["capture_audio_coverage"], coverage);
+    let rows = job["document"]["segments"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["id"] == sid && r["text"] == "Keep my correction")
+    );
+    let playback = reopened
+        .client
+        .get(format!("{}{path}/audio", reopened.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(playback)).unwrap();
+    assert_eq!(reader.duration(), 192513);
+    // Only the buffered system audio emitted in response to Stop is left here.
+    reader.seek(192000).unwrap();
+    assert!(reader.samples::<i16>().any(|sample| sample.unwrap() != 0));
+    reopened.close(root).await;
+}
+
+#[tokio::test]
+async fn saved_accuracy_rejects_damaged_results_and_preserves_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Running::open(root, true).await;
+    let words = "Do not send 15 until Maya calls back.";
+    fs::write(root.join("replay-transcript"), words).unwrap();
+    let id = host.start_live_only(json!(["microphone", "system"])).await;
+    let path = format!("api/jobs/{id}");
+    trigger(root, 1);
+    host.wait(&path, |job| job["duration"].as_f64().unwrap_or(0.) >= 6.5)
+        .await;
+    let before = host.stop(&id).await;
+    let prior = before["document"]["segments"].as_array().unwrap();
+    assert_eq!(prior.len(), 2);
+    assert!(prior.iter().all(|row| row["text"] == words));
+    let replay = root.join("context-replay.json");
+    let damaged = "Do not send 15 until Ma\u{fffd} calls back.";
+    fs::write(
+        &replay,
+        json!([{"text":"…！"},{"text":damaged}]).to_string(),
+    )
+    .unwrap();
+    let resume = format!("{path}/refinement/resume");
+    assert_eq!(host.post(&resume, json!({})).await.status(), 202);
+    let rejected = host
+        .wait(&path, |job| job["inference_owned"] == false)
+        .await;
+    let rows = rejected["document"]["segments"].as_array().unwrap();
+    assert_eq!(rows.len(), prior.len());
+    assert_eq!(rejected["refinement_status"], "complete_with_exceptions");
+    for (row, original) in rows.iter().zip(prior) {
+        let mut retained = row.clone();
+        let issue = retained
+            .as_object_mut()
+            .unwrap()
+            .remove("refinement_issue")
+            .unwrap();
+        assert_eq!(issue["kind"], "accuracy");
+        assert_eq!(&retained, original);
+    }
+    host.close(root).await;
+
+    fs::remove_file(replay).unwrap();
+    let replacement = "Do not send fifteen until Maya calls back.";
+    fs::write(root.join("replay-transcript"), replacement).unwrap();
+    let reopened = Running::open(root, true).await;
+    assert_eq!(reopened.get(&path).await["document"], rejected["document"]);
+    assert_eq!(reopened.post(&resume, json!({})).await.status(), 202);
+    let repaired = reopened
+        .wait(&path, |job| job["inference_owned"] == false)
+        .await;
+    assert_eq!(repaired["refinement_status"], "complete");
+    let updated = repaired["document"]["segments"].as_array().unwrap();
+    assert_eq!(updated.len(), prior.len());
+    for row in updated {
+        assert_eq!(row["text"], replacement);
+        assert!(row["refinement_issue"].is_null());
+        let window = row["refinement_window"].as_str().unwrap();
+        let history = reopened
+            .get(&format!("{path}/refinement/revisions/{window}"))
+            .await;
+        assert_eq!(history["segments"][0]["text"], words);
+    }
+    reopened.close(root).await;
 }

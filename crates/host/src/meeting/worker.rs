@@ -855,6 +855,15 @@ pub(super) async fn worker(
                         enrichment.identity.changed();
                         enrichment.separation.changed(index);
                     }
+                    if let Some(job) = enrichment.relinked.take() {
+                        let generation = job.extra["language_context_generation"]
+                            .as_u64()
+                            .unwrap_or_default();
+                        engine.refresh_language_ownership(
+                            &job.document.expect("meeting document").segments,
+                            generation,
+                        );
+                    }
                     progressed |= enriched;
                 }
                 if !enriched {
@@ -908,6 +917,7 @@ pub(super) async fn worker(
 struct Enrichment {
     app: AppState,
     identity: crate::people_routes::LiveVoiceChecks,
+    relinked: Option<Job>,
     separation: crate::routes::separation::LiveSeparation,
 }
 impl Enrichment {
@@ -915,6 +925,7 @@ impl Enrichment {
         Self {
             app,
             identity: crate::people_routes::LiveVoiceChecks::new(true),
+            relinked: None,
             separation: crate::routes::separation::LiveSeparation::new(),
         }
     }
@@ -952,10 +963,26 @@ impl Enrichment {
                 }
             }
         }
-        if !self.identity.pending() {
-            return self.separation.step(&self.app, operation, &job, pump);
+        if self.identity.pending() {
+            return Ok(false);
         }
-        Ok(false)
+        if self.separation.step(&self.app, operation, &job, pump)? {
+            return Ok(true);
+        }
+        if !cfg!(any(target_os = "macos", windows))
+            || !matches!(job.status.as_str(), "recording" | "paused")
+        {
+            return Ok(false);
+        }
+        let Some(child) = self.app.models().live_models(&operation.cancellation) else {
+            return Ok(false);
+        };
+        let models = crate::routes::separation::cooperative::Cooperative::new(child, pump);
+        let (progress, relinked) = self
+            .identity
+            .step_tracks(&self.app, operation, &job, &models)?;
+        self.relinked = relinked;
+        Ok(progress)
     }
 }
 fn auxiliary_error(error: LiveError) -> ChildError {

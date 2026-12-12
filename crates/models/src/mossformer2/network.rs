@@ -182,7 +182,7 @@ impl Network {
         }
         if session.phase < 48 {
             let index = session.phase / 2;
-            let x = if session.phase % 2 == 0 {
+            let x = if session.phase.is_multiple_of(2) {
                 self.flash[index].forward(&session.x)
             } else {
                 self.fsmn[index].forward(&session.x)

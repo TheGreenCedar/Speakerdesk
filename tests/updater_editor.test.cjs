@@ -54,6 +54,7 @@ test('failed save retains edited words and never acknowledges installation', asy
 test('draft, retained correction, pending passage save, undo and open name edit are preserved',async()=>{
   for(const seed of [
     "passageDrafts.set('r0',{text:'Local draft'});",
+    "timingDrafts.set(selected.id+':r0:end','-1');",
     "recoverablePassageDrafts.set('r0',{text:'Retained correction'});",
     "passageSaveOperations.set(selected.id+':r0',{jid:selected.id});",
     "undoRemoval={jid:selected.id,timer:null};",
@@ -63,7 +64,7 @@ test('draft, retained correction, pending passage save, undo and open name edit 
     await f.run('prepareEditorUpdate(1,1)');
     assert.deepEqual(f.calls.map(c=>c.body?.op),['editor_error'],seed);
     assert.equal(f.run('JSON.stringify(doc)'),before);
-    assert.equal(f.run('passageDrafts.size + recoverablePassageDrafts.size + passageSaveOperations.size + Number(!!undoRemoval) + Number(!!document.querySelector("dialog[open]"))'),1);
+    assert.equal(f.run('timingDrafts.size + passageDrafts.size + recoverablePassageDrafts.size + passageSaveOperations.size + Number(!!undoRemoval) + Number(!!document.querySelector("dialog[open]"))'),1);
   }
 });
 
@@ -219,7 +220,7 @@ test('stalled update POST times out and leaves Cancel usable for retry',async()=
 test('stalled update response body cannot block later status polls',async()=>{
   const f=editor();f.context.setTimeout=(callback,ms)=>setTimeout(callback,ms===10000?5:ms);
   f.context.fetch=async()=>({ok:true,json:()=>new Promise(()=>{})});
-  await f.run('refreshUpdates()');assert.equal(f.run('updatePolling'),false);
+  await f.run('refreshUpdates()');assert.equal(f.run('updatePoll'),null);
   f.context.fetch=async()=>({ok:true,json:async()=>({id:1,state:'ready',reserved:false})});
   await f.run('refreshUpdates()');assert.equal(f.run('updateState.state'),'ready');
 });

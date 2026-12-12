@@ -11,7 +11,7 @@ function fixture(platform) {
   const f=frontend(root,{platform});f.seed(0,'uploaded');
   // Supply the real template's leaf copy to the existing lightweight DOM.
   for(const id of ['recovery-location-note','start-description','setup-card-text','capture-system-label',
-    'capture-note','privacy-copy','system-meter-label','setup-description','about-platform','about-models',
+    'capture-note','privacy-copy','system-meter-label',
     'recording-access-macos','recording-access-windows']) {
     const match=html.match(new RegExp(`<([\\w-]+)\\b([^>]*\\bid="${id}"[^>]*)>([\\s\\S]*?)<\\/\\1>`));
     assert.ok(match,`Template copy target ${id} exists`);
@@ -23,10 +23,10 @@ function fixture(platform) {
   return f;
 }
 
-test('host platform selects Windows copy and recording guidance while Mac copy stays unchanged',async()=>{
-  for(const [platform,device,audio,about] of [
-    ['windows','PC','System audio','Windows x64.'],
-    ['macos','Mac','Mac audio','Apple Silicon · macOS 15 or later · 16 GB memory recommended.'],
+test('recording help follows the host and only requests the selected sources',async()=>{
+  for(const [platform,device,audio] of [
+    ['windows','PC','System audio'],
+    ['macos','Mac','Mac audio'],
   ]) {
     const f=fixture(platform),el=id=>f.document.getElementById(id);
     // Browser identity is not the native host platform.
@@ -34,7 +34,7 @@ test('host platform selects Windows copy and recording guidance while Mac copy s
     assert.equal(el('privacy-copy').textContent,`Audio and transcripts stay on this ${device}`);
     assert.equal(el('capture-system-label').textContent,audio);
     assert.equal(el('system-meter-label').textContent,audio);
-    assert.equal(el('about-platform').textContent,about);
+    assert.match(html,/<a href="\/api\/notices" download>/);
     assert.match(el('start-description').textContent,new RegExp(`save on this ${device}\\.`));
     assert.match(el('recovery-location-note').textContent,new RegExp(`kept on this ${device} for review`));
     f.run('renderSaveState()');
@@ -43,20 +43,15 @@ test('host platform selects Windows copy and recording guidance while Mac copy s
     assert.equal(el('recording-access-windows').hidden,platform!=='windows');
     const permissions=el(`recording-access-${platform}`).textContent;
     if(platform==='windows') {
-      assert.match(permissions,/Microphone privacy settings/);
-      assert.match(permissions,/Let desktop apps access your microphone/);
+      assert.doesNotMatch(permissions,/Let desktop apps access your microphone/);
       assert.match(permissions,/default microphone and playback device/);
       assert.doesNotMatch(permissions,/macOS|Screen & System Audio Recording/);
       assert.match(el('capture-note').textContent,/default playback device, including other apps/);
-      assert.doesNotMatch(el('setup-description').textContent,/disabled|not available|Mac/);
-      assert.match(el('about-models').textContent,/exported third-party notices/);
-      assert.doesNotMatch(el('about-models').textContent,/MLX|disabled|not available/);
     } else {
-      assert.match(permissions,/two macOS permissions/);
+      assert.doesNotMatch(permissions,/two macOS permissions/);
+      assert.doesNotMatch(permissions,/Microphone/);
       assert.match(permissions,/Screen & System Audio Recording/);
-      assert.equal(el('capture-note').textContent,'Mac audio includes voices from your meeting app. Your Mac may ask for recording access when you start.');
-      assert.equal(el('setup-description').textContent,'Models run locally. Audio never leaves your Mac.');
-      assert.match(el('about-models').textContent,/MLX Audio runtime/);
+      assert.equal(el('capture-note').textContent,'Mac audio includes sound from other apps. Your Mac may ask for access when you start.');
     }
     for(const id of ['microphone-level','system-level']) {
       const meter=f.document.createElement('div');meter.className='audio-meter';
@@ -85,9 +80,10 @@ test('Windows unavailable setup stays disabled and its explanation follows suppo
   assert.equal(el('install-models').disabled,true);
   assert.equal(el('start-meeting').disabled,true);
   assert.equal(f.run('config.readiness.configured'),false);
-  assert.equal(el('settings-voice-note').textContent,'Recognition is off. Saved names and voices stay on this PC.');
+  assert.equal(el('recognize-voices').checked,false);
+  assert.equal(el('settings-voice-note').textContent,'');
   assert.equal(f.run("modelSetupMessage({supported:true,status:'missing'})"),
-    'Download the local models once. Meetings are transcribed offline on this PC.');
+    'Download models once to transcribe offline on this PC.');
 });
 
 test('voice location copy follows the host platform and saving still requires Remember voice',async()=>{

@@ -110,7 +110,10 @@ fn metallib_dir(mlx_c_root: &Path) -> PathBuf {
 fn build_and_link_mlx_c() {
     if let Some(root) = env::var_os("MLX_PREBUILT_ROOT") {
         let root = PathBuf::from(root);
-        assert!(root.join("lib/mlx.metallib").is_file(), "Missing pinned MLX runtime. Run scripts/fetch_mlx_runtime.sh before the Mac build.");
+        assert!(
+            root.join("lib/mlx.metallib").is_file(),
+            "Missing pinned MLX runtime. Run scripts/fetch_mlx_runtime.sh before the Mac build."
+        );
         let dst = Config::new("src/mlx-c")
             .define("MLX_C_USE_SYSTEM_MLX", "ON")
             .define("MLX_C_BUILD_EXAMPLES", "OFF")

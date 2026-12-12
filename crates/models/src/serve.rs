@@ -36,7 +36,7 @@ pub fn serve_on<R: Read + Send, W: Write + Send>(reader: R, writer: W) -> std::i
     )
 }
 
-fn serve_with<R: Read + Send, W: Write + Send>(
+pub(crate) fn serve_with<R: Read + Send, W: Write + Send>(
     mut reader: R,
     writer: W,
     mut execute: impl FnMut(Request, &Operation) -> Result<Response, ChildError>,

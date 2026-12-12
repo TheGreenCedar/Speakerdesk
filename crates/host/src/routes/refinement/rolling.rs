@@ -389,11 +389,11 @@ impl Runner {
                     document.segments.iter().position(|row| row.id == prior.id)
                 }));
             }
-            let accepted = match &result {
-                Ok(candidate) => publish_candidate(current, original, prior, candidate)
-                    .map_err(|e| ApiError::new(500, e.to_string()))?,
-                Err(_) => false,
+            let publication = match &result {
+                Ok(candidate) => publish_candidate(current, original, prior, candidate),
+                Err(error) => Err(error.clone()),
             };
+            let accepted = matches!(publication, Ok(true));
             if accepted {
                 let row = current
                     .document
@@ -408,7 +408,7 @@ impl Runner {
             }
             let interrupted=matches!(&result, Err(live::LiveError::Child(error)) if error.is_lifecycle_failure());
             if !accepted && !interrupted && fresh(current, original, prior) {
-                let error=result.as_ref().err().cloned().unwrap_or(live::LiveError::Message(if superseded {
+                let error=publication.err().unwrap_or(live::LiveError::Message(if superseded {
                     "Language context changed again; previous words and audio are retained."
                 } else { "Passage changed; previous words retained." }));
                 super::publish_passage_issue(current, prior, &error);

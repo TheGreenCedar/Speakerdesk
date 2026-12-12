@@ -6,8 +6,10 @@
 //! reads bounded crops from the retained WAV; it does not load MLX.
 
 mod context;
+mod finished;
 mod language_context;
 pub use context::Refinement as SavedRefinement;
+pub use finished::{SpeakerTracker, finish_speaker_tracks};
 pub use language_context::{MainLanguageSummary, borrowed_context_current, saved_language_context};
 use language_context::{same_anchor_window_context, summary_key};
 
@@ -1377,10 +1379,9 @@ fn saved_candidate(
                     probe["decision"]["probability"].as_f64().unwrap_or(0.),
                     probe["decision"]["margin"].as_f64().unwrap_or(0.),
                 )
-        }) {
-            if !witnesses.contains(probe) {
-                witnesses.push(probe.clone());
-            }
+        }) && !witnesses.contains(probe)
+        {
+            witnesses.push(probe.clone());
         }
     }
     if !witnesses.is_empty() {
@@ -1649,11 +1650,24 @@ pub fn apply_canonical_candidate(document: &Document, candidate: &Segment) -> Do
             .segments
             .sort_by(|left, right| left.start.total_cmp(&right.start));
     }
-    if !candidate.speaker.is_empty() {
+    // A track may only ever speak inside a shared passage. Register the
+    // observed voices without replacing an existing name or naming the group.
+    let tracks = candidate
+        .rest
+        .get("source_speaker_candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| single_speaker(id));
+    for speaker in std::iter::once(candidate.speaker.as_str())
+        .filter(|id| !id.is_empty())
+        .chain(tracks)
+    {
         document
             .speakers
-            .entry(candidate.speaker.clone())
-            .or_insert_with(|| speaker_label(&candidate.speaker));
+            .entry(speaker.to_string())
+            .or_insert_with(|| speaker_label(speaker));
     }
     document
 }
@@ -4649,6 +4663,32 @@ mod tests {
             applied.segments[0].refinement_state.as_deref(),
             Some("edited")
         );
+    }
+
+    #[test]
+    fn sequential_speakers_in_one_live_passage_keep_their_own_names() {
+        let mut doc = empty_document();
+        doc.speakers.insert("speaker_0".into(), "Jules".into());
+        let row: Segment = serde_json::from_value(serde_json::json!({
+            "id":"turns","start":0.,"end":9.,"speaker":"multiple_speakers","text":"A B A",
+            "canonical_utterance_id":"turns","canonical_state":"sealed","finalized":true,
+            "start_sample":0,"end_sample":144000,"audio_revision":1,
+            "speaker_candidates":["speaker_0","speaker_1"],
+            "source_speaker_candidates":["speaker_0","speaker_1"],
+            "speaker_activity":{"audio_revision":1,"observed_end_sample":144000,"regions":[
+                {"start_sample":0,"end_sample":48000,"speakers":["speaker_0"]},
+                {"start_sample":48000,"end_sample":96000,"speakers":["speaker_1"]},
+                {"start_sample":96000,"end_sample":144000,"speakers":["speaker_0"]}
+            ]}
+        }))
+        .unwrap();
+        let doc = apply_canonical_candidate(&doc, &row);
+        assert_eq!(doc.speakers["speaker_0"], "Jules");
+        assert_eq!(
+            doc.speakers.get("speaker_1").map(String::as_str),
+            Some("Speaker 2")
+        );
+        assert_eq!(doc.segments[0].speaker, "multiple_speakers");
     }
 
     pub(super) struct FakeModels {

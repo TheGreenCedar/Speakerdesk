@@ -104,14 +104,7 @@ impl ApplicationModels for Replay {
         pcm: &[f32],
         language: &str,
         cancellation: &CancellationToken,
-    ) -> Result<
-        (
-            SeparatedAudio,
-            [CandidateVoice; 2],
-            [Vec<(usize, usize)>; 2],
-        ),
-        String,
-    > {
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices, String> {
         self.separate_passage(pcm, language, cancellation)
             .map(|(audio, voices)| {
                 let ranges = if self.identity.is_some() {
@@ -206,6 +199,7 @@ impl ApplicationModels for Replay {
             text: "retried voice A".into(),
             language: language.into(),
             review: false,
+            partial: false,
             transcription_review: None,
             retry_parts: Vec::new(),
         })
@@ -583,12 +577,12 @@ async fn automatic_rows_export_restart_restore_and_do_not_repeat_the_same_source
         .as_str()
         .unwrap()
         .to_owned();
-    for channel in 0..2 {
-        assert_eq!(rows[channel]["separation"]["channel"], channel);
-        assert_eq!(rows[channel]["separation"]["origin_sample"], 32000);
-        assert_eq!(rows[channel]["separation"]["length_samples"], 32000);
-        assert!(rows[channel].get("alignment").is_none());
-        assert!(rows[channel].get("reading_turns").is_none());
+    for (channel, row) in rows.iter().enumerate().take(2) {
+        assert_eq!(row["separation"]["channel"], channel);
+        assert_eq!(row["separation"]["origin_sample"], 32000);
+        assert_eq!(row["separation"]["length_samples"], 32000);
+        assert!(row.get("alignment").is_none());
+        assert!(row.get("reading_turns").is_none());
         let asset = temp
             .path()
             .join(JOB)

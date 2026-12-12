@@ -2,12 +2,16 @@
 const recoveryPageId=crypto.randomUUID().replaceAll('-','');
 // Recovery is a separate copy for review. It never writes canonical passages.
 window.speakerdeskRecoverySnapshot=(closing=false)=>{
+  if(closing && (window.speakerdeskDictation?.active() || window.speakerdeskGlobal?.busy())){
+    recoveryClosing=true;
+    throw new Error('Finish or cancel dictation before closing.');
+  }
   if(closing){
     recoveryClosing=true;
     for(const surface of document.querySelectorAll('main,.sidebar,.settings-overlay,dialog'))surface.inert=true;
   }
   const hasUnsaved=dirty || saving || hasPassageDrafts() || hasRecoverablePassageDrafts() || hasPendingPassageSaves() || timingDrafts.size>0;
-  return {schema_version:1,receiver_ready:true,page_id:recoveryPageId,job_id:selected?.id || null,name:selected?.name || '',revision:selected?.revision ?? null,
+  return {schema_version:1,note_snapshot:window.speakerdeskNotes?.snapshot(),receiver_ready:true,page_id:recoveryPageId,job_id:selected?.id || null,name:selected?.name || '',revision:selected?.revision ?? null,
     has_unsaved:!!hasUnsaved,document:dirty || saving?structuredClone(doc):null,
     passage_drafts:structuredClone(Array.from(passageDrafts)),recoverable_drafts:structuredClone(Array.from(recoverablePassageDrafts)),
     pending_passage_saves:structuredClone(Array.from(passageSaveOperations)),timing_drafts:Array.from(timingDrafts)};
@@ -29,6 +33,8 @@ window.speakerdeskRecoveryFailed=(message,closing=false)=>{
 };
 function recoveryText(receipt){
   const snapshot=receipt.snapshot || receipt,parts=[`Recovery copy: ${snapshot.name || 'Meeting'}`,`Recording: ${snapshot.job_id || ''}`,`Saved revision: ${snapshot.revision ?? 'unknown'}`,'Review these words against the current transcript. This copy has not been applied.'];
+  if(snapshot.note)return [snapshot.note.text,snapshot.note.pending].filter(Boolean).join('\n\n');
+  if(snapshot.note_snapshot?.note)parts.push('Note draft',recoveryText(snapshot.note_snapshot));
   for(const segment of snapshot.document?.segments || [])parts.push(`${passageTime(segment.start)} · ${segment.speaker || ''}\n${segment.text || ''}`);
   for(const [label,entries] of [['Passage corrections',snapshot.passage_drafts],['Recoverable corrections',snapshot.recoverable_drafts]])
     for(const [id,draft] of entries || [])parts.push(`${label} · ${id}\n${draft.text || ''}`);

@@ -4,6 +4,7 @@ mod sqlite;
 
 pub use legacy::import_legacy;
 pub use sqlite::SqliteJobStore;
+pub use sqlite::notes::{Note, NoteBody, NoteLink, NoteSummary};
 
 use std::time::Duration;
 
@@ -91,6 +92,13 @@ UPDATE jobs SET has_refinable_passages = EXISTS (
  AND COALESCE(json_extract(value, '$.timing'), '') != 'audio_coverage'
  AND COALESCE(json_extract(value, '$.audio_state'), '') NOT IN ('digital_silence','constant_signal','model_non_speech')
 );
+"), M::up("
+CREATE TABLE notes (
+  id TEXT PRIMARY KEY CHECK(length(id) = 32),
+  revision INTEGER NOT NULL,
+  updated REAL NOT NULL,
+  body TEXT NOT NULL
+);
 ")])
 }
 
@@ -132,7 +140,7 @@ mod tests {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let tables: Vec<String> = connection
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
             .unwrap()

@@ -10,7 +10,7 @@ function fixture(platform='MacIntel') {
   f.Element.prototype.select=function(){this.setSelectionRange(0,this.value.length);};
   for(const [id,action,title,input] of [
     ['new-meeting','new-meeting','New meeting'],['setup-toggle','settings','Settings'],
-    ['files','import-recording','Import recording',true],['meeting-search','find','Search saved meetings',true],
+    ['files','import-recording','Import audio',true],['meeting-search','find','Search saved meetings',true],
     ['search','find','Find in transcript',true],['save','save','All changes saved on this Mac']
   ]) {
     const control=f.document.getElementById(id);control.tagName=input?'INPUT':'BUTTON';

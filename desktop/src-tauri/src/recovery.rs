@@ -124,7 +124,7 @@ impl Recovery {
             if result.len() > MAX_BYTES {
                 return Err("The private draft recovery copy is larger than 5 MB.".into());
             }
-            let value: serde_json::Value = serde_json::from_str(result)
+            let mut value: serde_json::Value = serde_json::from_str(result)
                 .map_err(|_| "The editor did not return a draft recovery copy.")?;
             if value.get("error").is_some()
                 || (host_page && value.get("receiver_ready") == Some(&serde_json::json!(false)))
@@ -144,6 +144,13 @@ impl Recovery {
                 _ => return Err("The editor returned an invalid recovery page identity.".into()),
             };
             let session = format!("{:032x}", self.session ^ page);
+            // A note can be open alone or beside a meeting. Its draft must not
+            // be discarded on meeting deletion, or included in a meeting receipt.
+            if let Some(note) = value.get_mut("note_snapshot").filter(|v| !v.is_null()) {
+                self.store
+                    .save(&session, request.sequence, &note.take())
+                    .map_err(|_| "Could not save the private note recovery copy.")?;
+            }
             self.store
                 .save(&session, request.sequence, &value)
                 .map_err(|_| "Could not save the private draft recovery copy.")?;
@@ -273,6 +280,53 @@ mod tests {
         assert_eq!(state.failure_callback(close, 2), None);
         assert_eq!(state.pending, Some(newer));
     }
+    #[test]
+    fn closing_preserves_personal_writing_separately_from_meeting_corrections() {
+        let root = std::env::temp_dir().join(format!(
+            "speakerdesk-note-recovery-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recovery = Recovery::open(&root).unwrap();
+        let meeting = "a".repeat(32);
+        let note = "b".repeat(32);
+        let snapshot = serde_json::json!({
+            "schema_version":1, "receiver_ready":true, "page_id":"c".repeat(32),
+            "job_id":meeting, "has_unsaved":true, "document":{"segments":[]},
+            "note_snapshot":{
+                "schema_version":1, "job_id":note, "has_unsaved":true,
+                "note":{"text":"My private notes", "pending":"Uninserted speech"}
+            }
+        });
+        let close = recovery.state.lock().unwrap().begin(1, true).unwrap();
+        assert_eq!(
+            recovery
+                .complete(close, &snapshot.to_string(), true, || 1)
+                .unwrap(),
+            Completion::Close
+        );
+        let receipts = recovery.store.list().unwrap();
+        assert_eq!(receipts.len(), 2);
+        let meeting_copy = receipts.iter().find(|r| r["job_id"] == meeting).unwrap();
+        let saved = recovery
+            .store
+            .read(meeting_copy["id"].as_str().unwrap())
+            .unwrap();
+        assert!(saved["snapshot"]["note_snapshot"].is_null());
+        recovery.store.discard_job(&meeting).unwrap();
+        let copies = recovery.store.list().unwrap();
+        assert_eq!(copies.len(), 1);
+        let saved = recovery
+            .store
+            .read(copies[0]["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(saved["snapshot"], snapshot["note_snapshot"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn stale_callbacks_cannot_write_or_approve_close_and_restart_keeps_old_copies() {
         let root = std::env::temp_dir().join(format!(

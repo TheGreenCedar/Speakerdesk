@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Speakerdesk records your microphone when you start a meeting so it can save and transcribe your conversation on this Mac.</string>
+	<string>Speakerdesk uses your microphone when you dictate or record a meeting. Speech is transcribed on your computer.</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Speakerdesk captures Mac audio when you start a meeting so voices from your meeting app can be saved and transcribed on this Mac. Screen images are not saved.</string>
 </dict>

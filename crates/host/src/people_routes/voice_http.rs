@@ -49,6 +49,7 @@ pub(super) fn meeting(job: &Job) -> Result<RecognitionMeeting, HttpError> {
     let segments = doc
         .segments
         .iter()
+        .filter(|row| row.rest.get("deleted") != Some(&Value::Bool(true)))
         .map(|segment| serde_json::from_value(serde_json::to_value(segment)?))
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalid_job)?;
@@ -476,6 +477,7 @@ pub(super) fn embeddings(
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Vec<f64>>, HttpError> {
     let mut vectors = Vec::with_capacity(clips.len());
+    let mut seen = std::collections::BTreeSet::new();
     for clip in clips {
         if cancellation.is_cancelled() {
             return Err(conflict("Voice operation cancelled."));
@@ -483,6 +485,14 @@ pub(super) fn embeddings(
         let path = clip_recording_path(root, job, clip)?;
         let pcm = audio::read_pcm16_range(path, clip.start, clip.end)
             .map_err(|e| conflict(e.to_string()))?;
+        if clips.len() > 1 {
+            // Disjoint timestamps can still contain copies of the same clip.
+            // Compare original PCM, never a repeated/cropped model input.
+            let bytes: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            if !seen.insert(speakerdesk_core::memo::sha256_hex(&bytes)) {
+                return Err(voice_error(voice::VoiceError::Nonoverlapping));
+            }
+        }
         let result = models.embed_voice(&pcm, cancellation).map_err(conflict)?;
         if result.model != policy.model {
             return Err(conflict(

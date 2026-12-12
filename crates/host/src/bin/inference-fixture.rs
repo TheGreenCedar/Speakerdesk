@@ -165,8 +165,9 @@ fn main() {
                             model: match model.as_str() {
                                 "silero-speech" => "mlx-community/silero-vad-v6@2ebf4a5".into(),
                                 "nemotron" => "mlx-community/Nemotron-3-Diarization@59ed2dbfc1346dcea9d423c71306a3a2499c568f".into(),
+                                "cohere-nano" => speakerdesk_core::timing_policy::NANO.checkpoint.into(),
                                 "cohere-speech" => "spokedotso/cohere-transcribe-03-2026-mlx-4bit@064e51eab6db47066cbeaa85e2894b5691bd8d12".into(),
-                                "coarse-alignment" if root.join("fixture-ctc").exists() => speakerdesk_core::alignment::CHECKPOINT.into(),
+                                "coarse-alignment" => speakerdesk_core::timing_policy::WINDOWS.checkpoint.into(),
                                 "whisper-language" => speakerdesk_core::languages::LID_CHECKPOINT.into(),
                                 "redimnet2-b6" if root.join("fixture-voice").exists() => "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU".into(),
                                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
@@ -225,33 +226,18 @@ fn main() {
                     let mut frames = Vec::new();
                     while *observed < end {
                         let next = (*observed + 512).min(end);
+                        let quiet = silence.iter().any(|(a, b)| *observed >= *a && next <= *b)
+                            || (root.join("fixture-overlap").exists()
+                                && capture_vad == Some(handle.session)
+                                && *observed >= 4 * 16000
+                                && (!root.join("fixture-live-continuity").exists()
+                                    || !(7 * 16000..11 * 16000).contains(observed)));
+                        let probability = if quiet { 0. } else { 0.99 };
                         frames.push(speakerdesk_core::ipc::VadFrame {
                             start: *observed,
                             end: next,
-                            raw_p: if silence.iter().any(|(a, b)| *observed >= *a && next <= *b) {
-                                0.
-                            } else if root.join("fixture-overlap").exists()
-                                && capture_vad == Some(handle.session)
-                                && *observed >= 4 * 16000
-                                && (!root.join("fixture-live-continuity").exists()
-                                    || !(7 * 16000..11 * 16000).contains(observed))
-                            {
-                                0.
-                            } else {
-                                0.99
-                            },
-                            norm_p: if silence.iter().any(|(a, b)| *observed >= *a && next <= *b) {
-                                0.
-                            } else if root.join("fixture-overlap").exists()
-                                && capture_vad == Some(handle.session)
-                                && *observed >= 4 * 16000
-                                && (!root.join("fixture-live-continuity").exists()
-                                    || !(7 * 16000..11 * 16000).contains(observed))
-                            {
-                                0.
-                            } else {
-                                0.99
-                            },
+                            raw_p: probability,
+                            norm_p: probability,
                             gain: 1.,
                             constant: false,
                         });
@@ -263,6 +249,9 @@ fn main() {
                         observed: *observed,
                     }))
                 }
+            }
+            Request::DiarFeed { .. } if root.join("fail-speakers").is_file() => {
+                Err(ChildError::failed("speaker analysis unavailable", true))
             }
             Request::DiarFeed { handle, pcm, last } => {
                 assert!(sessions.contains(&handle.session));
@@ -493,6 +482,53 @@ fn main() {
                 } else {
                     Ok(Response::Text(text))
                 }
+            }
+            Request::AlignText { pcm, text } => {
+                // Reuse the authored absolute onsets, including repeated words
+                // across crops. Split Chinese phrases at the display boundaries.
+                let crop = script
+                    .as_ref()
+                    .and_then(|rows| rows.get(context_index.checked_sub(1)?))
+                    .filter(|row| row["text"] == text && row["words"].is_array())
+                    .filter(|row| {
+                        row["end_sample"]
+                            .as_i64()
+                            .zip(row["start_sample"].as_i64())
+                            .is_some_and(|(end, start)| end - start == pcm.len() as i64)
+                    });
+                let mut samples = Vec::new();
+                if let Some(row) = crop {
+                    let start = row["start_sample"].as_i64().unwrap();
+                    for word in row["words"].as_array().unwrap() {
+                        let mut offset =
+                            usize::try_from(word[1].as_i64().unwrap() - start).unwrap();
+                        for unit in speakerdesk_core::timing::raw_units(
+                            word[0].as_str().unwrap(),
+                            speakerdesk_core::timing_policy::TIMING_UNIT_POLICY_ID,
+                        )
+                        .unwrap()
+                        {
+                            let next = offset + (unit.end_char - unit.start_char) * 640;
+                            samples.push([offset, next - 320]);
+                            offset = next;
+                        }
+                    }
+                }
+                let mut samples = samples.into_iter();
+                let units = speakerdesk_core::timing::raw_units(
+                    &text,
+                    speakerdesk_core::timing_policy::TIMING_UNIT_POLICY_ID,
+                )
+                .unwrap();
+                Ok(Response::TimedText(
+                    units
+                        .into_iter()
+                        .map(|u| speakerdesk_core::ipc::TimedUnit {
+                            utf16: [u.start_utf16, u.end_utf16],
+                            samples: samples.next(),
+                        })
+                        .collect(),
+                ))
             }
             Request::CtcScores { pcm, token_ids }
                 if script.as_ref().is_some_and(|script| {

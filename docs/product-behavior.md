@@ -6,7 +6,7 @@ These are the user-visible rules the product promises. Terms follow [GLOSSARY.md
 
 Owner: `core/src/language.rs`, `core/src/languages.rs`, `core/src/limits.rs`.
 
-- New meetings and imports use the language default from Settings, which is **Auto** unless the user picks one of Cohere's 14 supported languages. Changing Settings never changes an existing job.
+- New meetings, imports and dictation use the language default from Settings, which is **Auto** unless the user picks one of Cohere's 14 supported languages. Changing Settings never changes an existing job.
 - In Auto mode, Whisper tiny scores language on short probes before Cohere runs. A supported winner applies when its probability is at least **0.90** and its margin is at least **0.20**. These are closed-set scores, not accuracy guarantees.
 - An uncertain probe first uses the speaker’s main language when independent, confident acoustic observations establish it. Otherwise it uses the meeting’s main language. This evidence belongs to the same audio source, language epoch and stream generation; a pause does not erase it. Saved accuracy can use later observed speech to resolve an earlier uncertain passage. Borrowed language never becomes a new acoustic vote. Confident local language switches and confident unsupported-language detections take precedence; explicit language choices remain authoritative. Without qualified context, the existing best-effort or explicit-language repair behavior applies.
 - Accepted speech and accuracy results update the main-language evidence during the same operation, including changes to an earlier direct observation. Stop retries use the evidence accepted by then; a pause or a new saved pass is not needed to learn later speech.
@@ -19,6 +19,23 @@ Owner: `core/src/speech.rs`.
 
 Silero v6 runs on two views of the original audio: raw, and a peak-conditioned view (gain `min(256, 0.25 / peak)`). It uses the maximum of the two probabilities, with 0.5 onset and 0.35 release hysteresis. Diarization and Cohere always receive original audio. No amplitude threshold or word filter decides what counts as speech. A missing or failed inspection never establishes silence, and empty ASR output never does either.
 
+## Library and playback
+
+- Meetings and Notes are separate, collapsible lists. The time or date is beside each title. Search looks in both lists. Use the panel button beside Speakerdesk to hide or show the library.
+- A meeting opens on the transcript. The speaker count opens the people in this meeting and **Add speaker**. Selecting a timestamp plays that passage. The player supports continuous playback, seeking, ten-second jumps, volume and speed. Hover a passage or focus it with the keyboard for editing controls. Text wraps below the name in narrow panes.
+
+## Notes and dictation
+
+- **New note** opens a blank page on its own or beside the open meeting. No title or download is required. The first line identifies the note in the library. It saves independently of the recording. If another editor saves first, keep the unsaved text in a new note.
+- **My note → … → Insert timestamp** adds the playback position or the current recording time. Select the link to play from that moment after Stop. Editing the transcript does not move it. Removing the recording leaves the writing intact and disables playback. Meeting exports exclude personal notes.
+- **My note → … → Quote from meeting** lists saved lines in order. Play a line to check it or select the words to insert them with an audio link. **Highlights only** filters for a question mark or an explicit English decision or action cue. A changed source invalidates the list. Nothing enters personal writing until selected.
+- **Dictation** shows one shortcut for notes and other apps. The default is **Ctrl+Shift+Space**. Click the keys to change them, press Escape to cancel, or use the reset arrow to restore the default. A failed change preserves the previous shortcut. The note button and Edit menu show the current keys.
+- In a note, hold the shortcut or the microphone button. Wait for **Listening** and release to insert a single undoable edit. Escape cancels. Setup, permission failure and early release must leave the note untouched. Speech is limited to 24 seconds. Incomplete words or a changed destination leave a draft to insert, copy or dismiss.
+- **Settings → Dictation spellings** accepts a preferred spelling or a pair such as `speaker desk = Speakerdesk`. The editor offers exact word or phrase matches after insertion. Each change needs a click. Transcripts and previous writing keep their original spelling.
+- Turn on **Use in other apps** in Dictation or choose **Edit → Dictate in Other Apps**. Click a supported field, hold the same shortcut to speak and release to insert. Quitting stops the system shortcut. The chosen keys persist. Notes work with the switch off. A browser preview can change the shortcut for its own notes only.
+- Opening Dictation and changing shortcuts never start capture. Only missing permissions appear. The microphone button requests access or opens its settings. On macOS, Accessibility appears only when other apps are enabled and need access. Speakerdesk checks again when you return.
+- Windows accepts standard Unicode Edit controls. Password fields are refused before capture. If the destination changes or delivery is uncertain, check the field before copying the draft. Speakerdesk never sends the message or pastes through the clipboard.
+
 ## Live text and refinement
 
 Owner: `core/src/live.rs`, `host/src/routes/refinement.rs`.
@@ -26,19 +43,21 @@ Owner: `core/src/live.rs`, `host/src/routes/refinement.rs`.
 - Windows microphone recording includes echo cancellation and noise suppression using a small model bundled with the app; it needs no separate download or setup choice. Its playback reference follows the default speaker endpoint even when **System audio** is unchecked. That checkbox controls what is retained and transcribed; a private cancellation reference never becomes a saved system track. Capture fails visibly if required processing is unavailable instead of silently substituting unprocessed audio.
 - Live meetings show provisional text, which becomes canonical utterances as speech settles. Rolling refinement improves canonical text during the meeting. Stop runs a bounded larger-context pass before the meeting is finalized.
 - Accuracy keeps each short saved passage's complete original audio anchor for decoding. Fresh speech admission and language routing still apply; a new speech boundary does not trim away that passage's opening context.
+- A result with no letters or numbers, a Unicode replacement character or a non-whitespace control character keeps the previous words and flags the affected passage. This check cannot judge the meaning of a readable rewrite.
 - Complete words can finish the accuracy pass even when automatic language routing is uncertain. The language evidence stays in passage details; short passages containing multiple supported languages keep separate timing receipts. Empty, truncated, unsupported or failed results retain the previous words. Accuracy continues through other eligible passages and finishes with passage exceptions when local work fails. Each exception keeps its reason beside the retained passage; runtime interruptions remain global and retryable. Unanchored coverage gaps and protected edits are skipped. Stop retries failed live passages once; it does not repeat failed work indefinitely.
-- Words remain in one chronological reading column as accuracy work finishes. Pending machine work does not create a manual **Needs review** region. After recording stops, passages blocked by language appear at their timestamps with a reason and visible language controls, including a failed language recheck whose previous words were retained. **Processing & help** points to those passages, including when search has hidden them, and holds routine accuracy, separation readiness and keyboard help. Recording/import progress, save state and service failures remain visible. Successfully accepted readable uncertainty keeps its evidence in passage details; silence does not become a repair task. A retained correction whose original passage was replaced stays in its own section.
+- Words remain in one chronological reading column as accuracy work finishes. Pending machine work does not create a manual **Needs review** region. After recording stops, passages blocked by language appear at their timestamps with a reason and visible language controls, including a failed language recheck whose previous words were retained. **Meeting options** (… beside Export) points to those passages, including when search has hidden them, and holds routine accuracy, separation readiness and keyboard help. Recording/import progress, save state and service failures remain visible. Successfully accepted readable uncertainty keeps its evidence in passage details; silence does not become a repair task. A retained correction whose original passage was replaced stays in its own section.
 - Server-only language warnings and candidates do not block autosave. Returned warning metadata refreshes beside passages while focused or newer drafts stay intact; concurrent changes to passage authority still conflict.
 - Speaker badges match unnamed labels such as **Speaker 2**, then show initials when a person is named. Unlinked track colors remain stable through naming and save/reopen. Tracks assigned to the same saved person share one color and reading continuity; internal track IDs never determine displayed speaker numbers. Mixed and unassigned audio do not take a speaker number.
 - Refinement never overwrites a **protected edit** (user words, speaker or bounds). It never changes names or neighbouring passages, and never alters the original audio.
 - A short unassigned tail in an otherwise single-speaker passage can read inline, explicitly marked as unassigned. Its acoustic ownership and timing remain unresolved; distinct speakers, overlap and standalone unknown speech retain their own paragraphs.
-- Transcript timing (supplied-text CTC) is required for transcription. The Mac provider functionally covers all 14 languages, with accuracy calibrated in English only. The Windows candidate uses a separate provider identity and claims no calibrated timing languages, including English. CJK text uses character units. Units that are unsupported or uncertain stay unresolved instead of being guessed. Invalid or missing acoustic scores never acquire a timing calibration claim.
+- On macOS, Cohere Transcribe 2 Nano can time the supplied words in all 14 languages. On Windows, the separate timing model follows the same text-preservation rule. Both return estimates. Neither inherits accuracy measurements from the older English timing model. Missing evidence leaves a gap. The text stays intact.
 - While a live passage grows, unchanged words retain their validated timing on the previously transcribed audio prefix. Speaker attribution is recalculated against current observations. New audio does not extend the words' timing evidence; changed words, sources, languages or protected edits invalidate reuse.
 
 - An ordinary language, transcription or timing failure affects its passage; later
   speech can still transcribe. A timing-model failure retains decoded words without
   claiming resolved timing. Child loss and hardware/runtime failures still use the
   recording recovery path.
+- When recording time advances five seconds without accepted microphone samples, the meeting stops with an interruption warning. Quiet microphone samples still count. Padding and paused time do not. Retain accepted audio from both sources. See [capture checks](capture-checks.md).
 - Late audio or capture overload interrupts the meeting visibly. Already accepted
   original audio is retained, and playback is repaired where possible. Corrections
   survive repair; text and acoustic claims affected by the repaired audio are marked
@@ -49,6 +68,7 @@ Owner: `core/src/live.rs`, `host/src/routes/refinement.rs`.
 Owner: `core/src/import/pipeline.rs`, `host/src/routes/import_progress.rs`,
 `speakerdesk/static/app.js`, `speakerdesk/static/live_editor.js`.
 
+- When speaker analysis alone reports a model error, imports keep playable audio and words under **Speaker unassigned**. **Retry speakers** runs just speaker analysis against that recording. Timing or speaker corrections remain protected. If the recording changes during retry, keep the newer version. Loss of the inference process is a separate failure.
 - Imports show accepted passages while the remaining audio is processing. Those
   passages can be corrected immediately; later batches and Resume preserve the
   accepted corrections. Whole-document replacement and structural controls wait
@@ -58,11 +78,12 @@ Owner: `core/src/import/pipeline.rs`, `host/src/routes/import_progress.rs`,
   identity invalidates stale work. Cancel is safe to repeat while ownership drains.
 - Imports retain their captured language setting and use the same main-language
   policy and passage eligibility as live recordings and saved accuracy.
+- When all words have the passage’s label, including an entirely unassigned passage, edit the text directly. Mixed speaker turns keep the full-passage editor.
 - Timing edits are staged until valid and saved. Failed saves or failed navigation
   retain the current words, timing drafts and playback. Saved accuracy can update
   other passages while a correction remains focused. Save and export state includes
   every outstanding draft, including invalid timing and recoverable corrections.
-- **Delete passage** removes the full underlying passage, including all its speaker paragraphs, from reading and every export. It keeps the original audio and a protected deletion record so background accuracy, live publication, import continuation and stale document content cannot recreate it. The existing **Undo** notice restores the passage through the same revision-checked edit path.
+- **Delete passage** hides the whole passage from reading and every export. The original audio stays intact. Background processing and older saves cannot bring the passage back. **Undo** restores its words, speaker turns, timing and unresolved issues without marking anything reviewed. Other corrections still save while Undo is visible. Fix or reset invalid times before deleting a passage.
 - Hovering or focusing a continuation passage reveals its compact **Passage actions** button without moving the transcript. Opening that button expands the controls; repairable passage problems stay visible.
 - The native app keeps private recovery copies of unsaved corrections. On normal
   close it waits for a durable copy; on failure it stays open with a copy path.
@@ -90,27 +111,42 @@ Owner: `host/src/routes/retry.rs`, `core/src/review.rs`, `core/src/export.rs`.
 
 Owner: `core/src/separation.rs`, `core/src/voice/separation.rs`, `host/src/routes/separation.rs`, `host/src/routes/separation_identity.rs`.
 
+- When three or more voices overlap, the original recording and words remain available. The two-output model is unavailable for that passage.
 - During recording, Speakerdesk automatically processes completed, unedited passages with observed overlap between exactly two voices, within one language setting and at most **24.5 s** long. The existing recording worker resumes long separation and separated transcription in steps, processing pending live audio and controls between steps. Neural work remains serial; a running model step must finish before it yields. The same automatic processing runs after imports and saved accuracy work. It uses the required, locally prepared separation model from standard model setup.
 - A successful attempt saves two voice estimates beside the original passage. The original words and speaker paragraphs remain the reading view. **Compare voice estimates** offers original, Voice A and Voice B playback with play/pause controls. Nonempty generated text alone never replaces the original. After recording and processing finish, **Use both voices** explicitly accepts the estimates as two editable rows; **Keep original** discards them.
 - With recognition enabled and a qualified separated-voice policy, accepting a new estimate can then associate each row with an existing meeting track or compatible saved voice. Output channel order never identifies a speaker. A strong match can be used while its sibling stays unassigned; ambiguous estimates or two estimates matching the same identity stay unassigned. Saved-voice matches create unconfirmed assignments; reusing a meeting track preserves its current name and manual assignment. Generated estimates remain ineligible for voice enrollment. The original words and audio remain in passage history, and an unchanged pair offers **Use original transcript and audio**. Older candidates without saved speech ranges remain usable without automatic identity inference.
 - Protected edits, stale source observations, pending candidates and already separated rows are skipped. Each original passage's source/model pair is attempted once automatically, including failed or interrupted attempts and restored originals; live child-loss recovery may retry the interrupted passage under the new child generation. Failure, cancellation or edits during processing retain the current words and original recording. A new accuracy result invalidates estimates based on the superseded passage.
 
+## Settings
+
+Owner: `speakerdesk/templates/index.html`, `speakerdesk/static/app.js`, `host/src/native.rs`.
+
+- **Settings → Appearance** previews Montréal, Cave, Aurora, Ember and Canopy. Choose a palette independently of **System**, **Light** or **Dark**. New libraries start in Montréal and follow the system. Older libraries keep their light or dark preference. The choice is stored locally and applied before the editor opens.
+- The same pane holds default language, saved voice matching and dictation spellings. Recording permissions expand to show platform guidance and a microphone action when access is missing. Permission requests depend on the selected audio sources.
+- A failed preference change restores the saved value and shows the error beside the control. A delayed status check cannot undo a newer change. Automatic voice matching and the availability of its model are separate. Turning off matching keeps saved voices.
+- **Transcription models** lists installed and missing models. The download estimate counts only missing or failed models. Bundled word timing has no separate download or settings row. An empty installation shows setup, without operating-system errors for missing files. A failed setup still shows the error and retry. A failure to refresh People does not change transcription readiness.
+- The footer identifies the running build. The desktop app offers the license export and shows **App updates** separately from the installed version. A downloaded update stays ready until the user chooses to install. Closing Settings postpones installation.
+
 ## Model setup
 
 Owner: `host/src/setup.rs`, `host/src/native.rs`, `speakerdesk/static/app.js`.
 
-- All installations use the same required local models, including overlapping voice separation. First setup and upgrades missing separation offer the normal **Download models** action before new transcription or recording starts. Downloads require that explicit action; startup only checks installed models.
+- Both platforms require local speech detection, speaker labels, transcription, language detection, voice recognition and overlapping voice separation. Windows downloads the timing model separately within the same setup. Upgrading to Nano leaves the older files intact. Setup only downloads after **Download models** or **Retry setup**.
 - A setup attempt succeeds when all required models have activated and initialized with the expected identities. A prepared file alone does not establish separation readiness. Already verified models are reused when finishing or retrying setup.
-- Meeting start and the transcript show separation readiness before users need Settings. Settings puts the shared download/retry action before model explanations. A failed or interrupted attempt offers **Retry setup** for the required model set. Detailed model and timing explanations remain collapsed. Saved recordings and corrections remain accessible during repair, and successful setup restores transcription and recording readiness.
+- Meeting start and Settings share one download, progress indicator and **Retry setup** action for the required models, including transcript timing. Meeting start and the transcript show separation readiness. Saved recordings and corrections remain accessible during repair. Successful setup restores transcription and recording readiness.
 - The last eight explicit setup attempts retain their target, start time, activation state and final error on this device. Retrying does not erase the first failure. An interrupted attempt remains identifiable after restart.
 
 ## People and voices
 
 Owner: `core/src/people.rs`, `core/src/voice.rs`, `host/src/people_routes/`.
 
+- Speakerdesk can recognize returning voices beyond the eight labels available in a single window. It compares short sections separately for each input during imports, while recording has spare time and after Stop. It requires repeated evidence for 9–32 distinct tracks. Otherwise it keeps the original labels. Edited, named, restarted or repaired meetings and pending corrections are protected. Shared speech without word timing keeps the group. These temporary comparisons cannot save a voice or assign a name.
+- Changing the speaker in a passage selector affects that passage only. It does not approve the words, rename a person or enroll a voice. A later confident conflict in the same operation can withdraw an automatic name until confirmed. Manual choices take precedence.
 - People stores reusable names. Naming a speaker track applies to the current meeting only, and never renames a person or changes a saved voice.
-- Assigning several detected voices to the same saved person shows one person in the speaker strip and passage selectors, including after reopening and later accuracy updates. Equal names alone never combine speakers. The person strip changes all voices currently assigned to that person in the meeting. A passage's name control, under **Timing & details** for a saved passage, changes only its detected voice and can unlink or reassign it. Original acoustic tracks, passages and voice evidence remain separate; voice enrollment still requires choosing clips from one detected voice. JSON exports retain those tracks and their saved-person assignments.
-- **Remember voice** is the single explicit consent action. It needs a confirmed person and at least two finalized, non-overlapping clips of **2–10 s** each. Long passages offer separate 6-second windows. Adding a name, downloading models, or confirming a recognition never enrolls a voice.
+- People who take turns in a single live passage each keep their own speaker entry. A verified stretch of one person speaking can be used for recognition and offered for voice enrollment even when someone else speaks elsewhere in that passage. Overlap, deleted passages and changes to speaker or timing are excluded.
+- If a clear first choice falls short on one sample, Speakerdesk can check one more independent pair of finalized samples during the same operation. Both new samples must meet the usual matching requirements for that same person. A tie, an existing name or a manual decision ends automatic checking.
+- Assigning several detected voices to the same saved person shows one person in the speakers menu and passage selectors, including after reopening and later accuracy updates. Equal names alone never combine speakers. The person strip changes all voices currently assigned to that person in the meeting. The name control on a detected track can unlink or reassign that track. Original acoustic tracks, passages and voice evidence remain separate; voice enrollment still requires choosing clips from one detected voice. JSON exports retain those tracks and their saved-person assignments.
+- **Remember voice** is the single explicit consent action. It needs a confirmed person and at least two finalized, non-overlapping clips of **2–10 s** each. Long passages offer separate 6-second windows. Two copies of the same samples count once. Adding a name, downloading models, or confirming a recognition never enrolls a voice.
 - Recognition is on by default and can be turned off in Settings. Automatic matches are labelled Recognized and stay unconfirmed. They never create or update a profile. Profiles from an incompatible model identity are kept but take no part in recognition until the user replaces them with consent. **Forget voice** removes only the stored voice; names, recordings and text remain.
 - Saved-voice recognition runs during recording as soon as enough observed solo audio is available, including a stable prefix of an ongoing passage. It uses the same calibrated matching rules as saved recordings and yields to pending live audio between clips. Later source changes, manual naming, disabled recognition, or profile replacement/forgetting invalidate an outstanding match.
 - Introduction suggestions come from conservative English patterns ("I'm …", "my name is …") and need the user's confirmation.
@@ -127,7 +163,7 @@ Owner: `desktop/src-tauri/src/updates.rs`, `menus.rs`, `host/src/native_updates.
 | --- | --- |
 | ⌘, | Settings |
 | ⌘N | New Meeting |
-| ⌘O | Import recordings |
+| ⌘O | Import audio |
 | ⌘F | Find in transcript / search meetings |
 | ⌘S | Save transcript edits |
 | Escape | Close Settings; clear an active search |

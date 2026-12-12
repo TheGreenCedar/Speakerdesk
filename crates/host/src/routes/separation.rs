@@ -190,7 +190,7 @@ fn valid_episode(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-mod cooperative;
+pub(crate) mod cooperative;
 
 struct SeparatorSession {
     models: crate::inference::ChildModels,
@@ -428,7 +428,6 @@ impl LiveSeparation {
                 true,
                 true,
                 result,
-                models.as_ref(),
             );
             return Ok(true);
         };
@@ -443,15 +442,14 @@ impl LiveSeparation {
                 // bounded recovery; a model/data failure remains a recorded attempt.
                 let key = domain::source_key(&p.original, &p.segment);
                 let _ = app.store().update_job(&p.original.id, |job| {
-                    if operation.current(job) {
-                        if let Some(attempts) = job
+                    if operation.current(job)
+                        && let Some(attempts) = job
                             .extra
                             .get_mut("separation_attempts")
                             .and_then(|a| a.get_mut(&p.segment.id))
                             .and_then(Value::as_object_mut)
-                        {
-                            attempts.remove(&key);
-                        }
+                    {
+                        attempts.remove(&key);
                     }
                     Ok::<_, ApiError>(())
                 });
@@ -464,7 +462,6 @@ impl LiveSeparation {
                 true,
                 true,
                 Err(error.to_string()),
-                models.as_ref(),
             );
             if matches!(
                 error,
@@ -617,7 +614,7 @@ fn execute(
         })
     })();
     finish(
-        operation, original, segment, episode, automatic, false, result, models,
+        operation, original, segment, episode, automatic, false, result,
     );
 }
 
@@ -686,7 +683,6 @@ fn finish(
     automatic: bool,
     live: bool,
     result: Result<Candidate, String>,
-    _models: &dyn ApplicationModels,
 ) {
     let source_key = domain::source_key(original, segment);
     let mut store = operation.shared.store.lock().expect("jobs");
@@ -736,90 +732,6 @@ pub(super) fn interrupt(job: &mut Job) {
             "separation_error".into(),
             json!("Separation stopped. Original words and audio are retained."),
         );
-    }
-}
-
-#[cfg(test)]
-mod automatic_tests {
-    use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    };
-
-    struct CountingModel(AtomicUsize);
-    impl ApplicationModels for CountingModel {
-        fn infer(&self, _: &Job, _: &CancellationToken) -> Result<Document, String> {
-            unreachable!()
-        }
-        fn separation_available(&self) -> bool {
-            true
-        }
-        fn separate_passage(
-            &self,
-            _: &[f32],
-            _: &str,
-            _: &CancellationToken,
-        ) -> Result<
-            (
-                speakerdesk_core::ipc::SeparatedAudio,
-                [domain::CandidateVoice; 2],
-            ),
-            String,
-        > {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err("scripted separation failure".into())
-        }
-    }
-
-    #[test]
-    fn queued_work_skips_capture_and_setup_without_consuming_the_attempt() {
-        for activity in [Activity::Setup, Activity::recording()] {
-            let root = tempfile::tempdir().unwrap();
-            let app = AppState::open(root.path()).unwrap();
-            let job: Job = serde_json::from_value(json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"mix","status":"ready","language":"en","duration":2.,"created":0.,"updated":0.,"operation_generation":7,"document":{"speakers":{},"segments":[{"id":"mixed","start":0.,"end":2.,"speaker":"multiple_speakers","text":"original words","audio_revision":0,"speaker_activity":{"audio_revision":0,"observed_end_sample":32000,"regions":[{"start_sample":0,"end_sample":32000,"speakers":["speaker_0","speaker_1"]}]}}]}})).unwrap();
-            let folder = root.path().join(job.id.as_str());
-            fs::create_dir(&folder).unwrap();
-            let mut writer = audio::RecordingWriter::create(folder.join("audio.wav")).unwrap();
-            writer.write_samples(&vec![0.125; 32000]).unwrap();
-            drop(writer);
-            app.insert_job(job.clone());
-            let models = Arc::new(CountingModel(AtomicUsize::new(0)));
-            app.set_models(models.clone());
-            let (started, waiting) = mpsc::channel();
-            let (release, blocked) = mpsc::channel();
-            app.worker.enqueue(move || {
-                started.send(()).unwrap();
-                blocked.recv().unwrap();
-            });
-            waiting.recv().unwrap();
-            app.queue_separation(job.id.clone(), 7);
-            let lease = app.admission.lease(activity).unwrap();
-            let recording = if activity == Activity::recording() {
-                let mut other = job.clone();
-                other.id = JobId::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
-                Some(
-                    app.begin_recording_operation(&mut app.store(), &mut other)
-                        .unwrap(),
-                )
-            } else {
-                None
-            };
-            release.send(()).unwrap();
-            app.drain();
-            let skipped = app.store().get(&job.id, false).unwrap().unwrap();
-            assert_eq!(models.0.load(Ordering::SeqCst), 0);
-            assert!(!skipped.extra.contains_key("separation_attempts"));
-            assert_eq!(skipped.document, job.document);
-            drop(recording);
-            drop(lease);
-            app.queue_separation(job.id.clone(), 7);
-            app.drain();
-            let attempted = app.store().get(&job.id, false).unwrap().unwrap();
-            assert_eq!(models.0.load(Ordering::SeqCst), 1);
-            assert!(attempted.extra.contains_key("separation_attempts"));
-            assert_eq!(attempted.document, job.document);
-        }
     }
 }
 
@@ -1158,5 +1070,89 @@ async fn serve_audio(path: Option<PathBuf>, request: Request) -> Response {
     {
         Ok(response) => response.map(axum::body::Body::new),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod automatic_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    struct CountingModel(AtomicUsize);
+    impl ApplicationModels for CountingModel {
+        fn infer(&self, _: &Job, _: &CancellationToken) -> Result<Document, String> {
+            unreachable!()
+        }
+        fn separation_available(&self) -> bool {
+            true
+        }
+        fn separate_passage(
+            &self,
+            _: &[f32],
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<
+            (
+                speakerdesk_core::ipc::SeparatedAudio,
+                [domain::CandidateVoice; 2],
+            ),
+            String,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("scripted separation failure".into())
+        }
+    }
+
+    #[test]
+    fn queued_work_skips_capture_and_setup_without_consuming_the_attempt() {
+        for activity in [Activity::Setup, Activity::recording()] {
+            let root = tempfile::tempdir().unwrap();
+            let app = AppState::open(root.path()).unwrap();
+            let job: Job = serde_json::from_value(json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"mix","status":"ready","language":"en","duration":2.,"created":0.,"updated":0.,"operation_generation":7,"document":{"speakers":{},"segments":[{"id":"mixed","start":0.,"end":2.,"speaker":"multiple_speakers","text":"original words","audio_revision":0,"speaker_activity":{"audio_revision":0,"observed_end_sample":32000,"regions":[{"start_sample":0,"end_sample":32000,"speakers":["speaker_0","speaker_1"]}]}}]}})).unwrap();
+            let folder = root.path().join(job.id.as_str());
+            fs::create_dir(&folder).unwrap();
+            let mut writer = audio::RecordingWriter::create(folder.join("audio.wav")).unwrap();
+            writer.write_samples(&vec![0.125; 32000]).unwrap();
+            drop(writer);
+            app.insert_job(job.clone());
+            let models = Arc::new(CountingModel(AtomicUsize::new(0)));
+            app.set_models(models.clone());
+            let (started, waiting) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            app.worker.enqueue(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+            waiting.recv().unwrap();
+            app.queue_separation(job.id.clone(), 7);
+            let lease = app.admission.lease(activity).unwrap();
+            let recording = if activity == Activity::recording() {
+                let mut other = job.clone();
+                other.id = JobId::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+                Some(
+                    app.begin_recording_operation(&mut app.store(), &mut other)
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            release.send(()).unwrap();
+            app.drain();
+            let skipped = app.store().get(&job.id, false).unwrap().unwrap();
+            assert_eq!(models.0.load(Ordering::SeqCst), 0);
+            assert!(!skipped.extra.contains_key("separation_attempts"));
+            assert_eq!(skipped.document, job.document);
+            drop(recording);
+            drop(lease);
+            app.queue_separation(job.id.clone(), 7);
+            app.drain();
+            let attempted = app.store().get(&job.id, false).unwrap().unwrap();
+            assert_eq!(models.0.load(Ordering::SeqCst), 1);
+            assert!(attempted.extra.contains_key("separation_attempts"));
+            assert_eq!(attempted.document, job.document);
+        }
     }
 }

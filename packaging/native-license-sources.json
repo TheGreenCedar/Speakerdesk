@@ -1,5 +1,9 @@
 {
   "packages": {
+    "accessibility-sys-0.2.0": {
+      "url": "https://raw.githubusercontent.com/eiz/accessibility/63a4a9c4ecdc143bed1d65b989aa18bbc5fd8129/LICENSE-MIT",
+      "sha256": "d1c601ed68df4536b2edf7b9934a2c4a205b3515411b1a4e212abe91c5cee212"
+    },
     "alloc-stdlib-0.3.0": {
       "url": "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE",
       "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"

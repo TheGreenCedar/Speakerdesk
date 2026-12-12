@@ -267,6 +267,9 @@ test('separation needs actual two-track concurrency and leaves ordinary passages
   f.run("doc.segments[0].speaker_activity.regions.push({start_sample:16000,end_sample:32000,speakers:['speaker_2']});renderSegments()");
   assert.equal(button(f,'Retry voice separation').disabled,true);
   assert.match(f.document.getElementById('segments').textContent,/exactly two voices/);
+  f.run("doc.segments[0].speaker_activity.regions[0].speakers.push('speaker_2');renderSegments()");
+  assert.equal(button(f,'Retry voice separation').disabled,true);
+  assert.match(f.document.getElementById('segments').textContent,/Three or more voices overlap/);
   f.run("doc.segments[0].speaker_activity.regions=[{start_sample:0,end_sample:16000,speakers:['speaker_0']},{start_sample:16000,end_sample:32000,speakers:['speaker_1']}];renderSegments()");
   assert.equal(button(f,'Retry voice separation'),undefined);
   f.run("doc.segments[0].speaker_activity.regions=[{start_sample:0,end_sample:32000,speakers:['speaker_0','speaker_1']}];doc.segments[0].end=25;renderSegments()");

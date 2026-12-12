@@ -388,18 +388,17 @@ pub fn run<M: crate::models::Models + ?Sized>(
     Ok((audio, voices))
 }
 
+pub type SeparatedVoices = (
+    crate::ipc::SeparatedAudio,
+    [CandidateVoice; 2],
+    [Vec<(usize, usize)>; 2],
+);
+
 pub fn run_with_evidence<M: crate::models::Models + ?Sized>(
     models: &M,
     pcm: &[f32],
     language: &str,
-) -> Result<
-    (
-        crate::ipc::SeparatedAudio,
-        [CandidateVoice; 2],
-        [Vec<(usize, usize)>; 2],
-    ),
-    crate::error::ChildError,
-> {
+) -> Result<SeparatedVoices, crate::error::ChildError> {
     let audio = prepare_audio(models.separate(pcm)?, pcm.len())?;
     let (a, a_regions) = decode_voice_with_evidence(models, &audio.channels[0], language)?;
     let (b, b_regions) = decode_voice_with_evidence(models, &audio.channels[1], language)?;
@@ -424,8 +423,8 @@ pub fn prepare_audio(
         }
         let bytes = crate::audio::pcm16_bytes(channel)
             .map_err(|e| crate::error::ChildError::failed(e.to_string(), false))?;
-        for (sample, bytes) in channel.iter_mut().zip(bytes.chunks_exact(2)) {
-            *sample = i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.;
+        for (sample, bytes) in channel.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *sample = i16::from_le_bytes(*bytes) as f32 / 32768.;
         }
     }
     Ok(audio)
@@ -446,7 +445,7 @@ pub fn decode_voice_with_evidence<M: crate::models::Models + ?Sized>(
     channel: &[f32],
     language: &str,
 ) -> Result<(CandidateVoice, Vec<(usize, usize)>), crate::error::ChildError> {
-    let result = crate::import::separated_passage(models, channel, language).map_err(|e| {
+    let result = crate::import::single_voice_passage(models, channel, language).map_err(|e| {
         e.child
             .unwrap_or_else(|| crate::error::ChildError::failed(e.message, false))
     })?;

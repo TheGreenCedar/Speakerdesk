@@ -228,6 +228,20 @@ impl Models for ChildModels {
         }
     }
 
+    fn align_text(
+        &self,
+        pcm: &[f32],
+        text: &str,
+    ) -> Result<Vec<speakerdesk_core::ipc::TimedUnit>, ChildError> {
+        match self.exchange(Request::AlignText {
+            pcm: pcm.to_vec(),
+            text: text.to_owned(),
+        })? {
+            Response::TimedText(units) => Ok(units),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn ctc_scores(&self, pcm: &[f32], token_ids: &[i32]) -> Result<CtcScoresOut, ChildError> {
         match self.exchange(Request::CtcScores {
             pcm: pcm.to_vec(),

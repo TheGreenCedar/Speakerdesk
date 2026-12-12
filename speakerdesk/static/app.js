@@ -8,7 +8,7 @@ let config, jobs = [], selected = null, doc = null, dirty = false, polling = fal
 let meeting = null, followingLive = true, passageEnd = null, passageStart = null, retrying = false, separationRequestMessage = '', startingJob = null;
 let changingLiveLanguage = false, changingDefaultLanguage = false, defaultLanguageGeneration = 0;
 let pendingExport = null, autosaveTimer = null, setupState = null, undoRemoval = null;
-let updateState = {id: 0, state: 'unavailable'}, updateFrozen = false, updatePolling = false;
+let updateState = {id: 0, state: 'unavailable'}, updateFrozen = false, updatePoll = null;
 let updatePreparation = null, updateRequesting = false, localMutations = 0;
 let startupUpdateChecked = false, newMeetingOpening = false;
 let dismissedUpdateVersion = '';
@@ -47,7 +47,7 @@ async function api(path, options = {}) {
   if(recoveryClosing && mutation)throw new Error('Saving your private recovery copy before closing.');
   if (updateFrozen && mutation && !updater && !updateSave) throw new Error('Speakerdesk is preparing an update. Cancel the update to continue.');
   const headers = {'X-Speakerdesk-Token': token, ...options.headers};
-  if (options.body && !(options.body instanceof FormData)) headers['Content-Type'] = 'application/json';
+  if (options.body && !headers['Content-Type'] && !(options.body instanceof FormData)) headers['Content-Type'] = 'application/json';
   if (mutation && !updater) localMutations++;
   let updateTimer, controller;
   try {
@@ -55,7 +55,7 @@ async function api(path, options = {}) {
     const operation=(async()=>{
       let response;
       try { response=await fetch(path, {...requestOptions, headers,...(controller?{signal:controller.signal}:{})}); }
-      catch(error){if(!updater)markServiceUnavailable();throw error;}
+      catch(error){if(!updater && !requestOptions.signal?.aborted)markServiceUnavailable();throw error;}
       const data = await response.json();
       if (!response.ok) throw Object.assign(new Error(data.error || 'Local request failed.'),{status:response.status});
       return data;
@@ -114,7 +114,8 @@ window.speakerdeskExportStatus=(nonce,phase)=>{
   if(!operation?.native || !/^[0-9a-f]{32}$/.test(nonce) || operation.nonce!==nonce)return false;
   const messages={downloading:'Preparing export…',choosing:'Choose where to save the export.',writing:'Saving export…',saved:'Export saved.',cancelled:'Export cancelled.',failed:'Export could not be saved. Try again.'};
   if(!Object.hasOwn(messages,phase))return false;
-  notice(messages[phase],phase==='failed');
+  if(operation.licenses && !$('setup').hidden)$('license-status').textContent=messages[phase];
+  else notice(messages[phase],phase==='failed');
   if(['saved','cancelled','failed'].includes(phase))finishExport(operation);
   return true;
 };
@@ -123,14 +124,14 @@ async function downloadExport(kind=null) {
   if(pendingExport)return;
   const snapshot={id:selected?.id,name:selected?.name,generation:selectionGeneration};
   if(kind && (!['txt','srt','vtt','json'].includes(kind) || !/^[0-9a-f]{32}$/.test(snapshot.id || '')))throw new Error('Choose a saved meeting to export.');
-  const operation={nonce:crypto.randomUUID().replaceAll('-',''),native:window.speakerdeskNativeExport===true};
+  const operation={nonce:crypto.randomUUID().replaceAll('-',''),native:window.speakerdeskNativeExport===true,licenses:!kind};
   pendingExport=operation;renderExportState();
   try {
     const checkMeeting=()=>{
       if(kind && (selected?.id!==snapshot.id || selectionGeneration!==snapshot.generation))throw new Error('The selected meeting changed. Choose Export again.');
-      if(kind && (dirty || hasPassageDrafts() || hasRecoverablePassageDrafts() || timingDrafts.size))throw new Error('Save or discard your latest edits before exporting.');
+      if(kind && (dirty || hasUnsavedDrafts() || hasPendingPassageSaves()))throw new Error('Save or discard your latest edits before exporting.');
     };
-    if(kind){if(hasPassageDrafts() || hasRecoverablePassageDrafts() || timingDrafts.size)throw new Error('Save or discard passage drafts before exporting.');await flushSave();checkMeeting();}
+    if(kind){if(hasUnsavedDrafts())throw new Error('Save or discard passage drafts before exporting.');await flushSave();checkMeeting();}
     if(pendingExport!==operation)return;
     const path=kind?`/api/jobs/${snapshot.id}/export/${kind}`:'/api/notices';
     const url=new URL(path,location.origin);url.searchParams.set('download',operation.nonce);
@@ -158,9 +159,7 @@ function scheduleAutosave() {
   autosaveTimer = setTimeout(() => {
     autosaveTimer = null;
     if (!dirty || !selected || !doc || isLive()) return;
-    // A removal stays local while Undo is offered: the server drops audio
-    // anchors and edit protection for passages missing from a saved document.
-    if (saving || undoRemoval) { scheduleAutosave(); return; }
+    if (saving || hasPendingPassageSaves()) { scheduleAutosave(); return; }
     save({quiet: true}).catch(error => notice(`Couldn’t save automatically: ${error.message}`, true));
   }, 1200);
 }
@@ -185,28 +184,29 @@ function emptyFailedCapture(job) {
   return job?.kind==='meeting' && job.status==='failed' &&
     (job.capture_audio?.state==='empty' || (!job.capture_audio && !job.duration));
 }
+function libraryDate(seconds) {
+  const date=new Date(seconds*1000), now=new Date();
+  return date.toDateString()===now.toDateString()
+    ?date.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})
+    :date.toLocaleDateString(undefined,{month:'short',day:'numeric',year:date.getFullYear()===now.getFullYear()?undefined:'numeric'});
+}
 function renderJobs() {
+  window.speakerdeskNotes?.refresh();
   $('job-count').textContent = jobs.length;
-  const host=$('jobs'), existing=new Map(Array.from(host.children).map(child=>[child.dataset.jobId || child.dataset.group,child]));
+  const host=$('jobs'), existing=new Map(Array.from(host.children).map(child=>[child.dataset.jobId,child]));
   const retained=new Set();let cursor=host.firstChild;
   const place=child=>{retained.add(child);if(child!==cursor)host.insertBefore(child,cursor);cursor=child.nextSibling;};
-  const query=$('meeting-search').value.toLowerCase();let lastDate='';
-  const today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
+  const query=$('meeting-search').value.toLowerCase();
   for (const job of jobs) {
     if(query && !job.name.toLowerCase().includes(query))continue;
-    const date=new Date(job.created*1000),dateKey=date.toDateString();
-    const group=date.toDateString()===today.toDateString()?'Today':date.toDateString()===yesterday.toDateString()?'Yesterday':date.toLocaleDateString(undefined,{month:'short',day:'numeric'});
-    if(dateKey!==lastDate){
-      const heading=existing.get(dateKey) || node('div',group,'date-group');heading.dataset.group=dateKey;
-      if(heading.textContent!==group)heading.textContent=group;place(heading);lastDate=dateKey;
-    }
     let button=existing.get(job.id);
     if(!button){button=node('button',undefined,'job');button.dataset.jobId=job.id;button.append(node('strong'),node('small'));button.addEventListener('click',()=>select(job.id).catch(e=>notice(e.message,true)));}
-    const signature=JSON.stringify([job.name,job.created,job.status]);
+    const date=libraryDate(job.created), signature=JSON.stringify([job.name,date,job.status]);
     if(button.dataset.signature!==signature){
-      const status=liveStatuses.includes(job.status)?` · ${job.status==='starting'?'Starting':job.status==='finishing'?'Finishing':job.status==='paused'?'Paused':'Recording'}`:job.status==='failed'?' · Interrupted':job.status==='delete_failed'?' · Cleanup failed':job.status==='deleting'?' · Deleting':'';
-      button.title=job.name;button.querySelector('strong').textContent=job.name;
-      button.querySelector('small').textContent=date.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})+status;
+      const status={starting:'Starting',finishing:'Finishing',paused:'Paused',recording:'Recording',failed:'Interrupted',delete_failed:'Cleanup failed',deleting:'Deleting'}[job.status];
+      button.title=job.name+' · '+new Date(job.created*1000).toLocaleString();
+      button.querySelector('strong').textContent=job.name;
+      button.querySelector('small').textContent=status || date;
       button.dataset.signature=signature;
     }
     setPassageClass(button,'active',selected?.id===job.id);place(button);
@@ -219,37 +219,46 @@ function languageReady(mode) {
     && (config.readiness.word_alignment === false || setupState?.alignment?.ready !== false);
 }
 function setStatus() {
+  window.speakerdeskNotes?.refresh();
   $('recording-name').textContent = selected.name; $('recording-name').title = selected.name;
-  $('meeting-date').textContent = new Date(selected.created*1000).toLocaleString(undefined,{weekday:'long',month:'long',day:'numeric',hour:'numeric',minute:'2-digit'});
+  $('meeting-date').textContent = new Date(selected.created*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
   const starting=startingJob===selected.id;
-  const passageMessage=separationRequestMessage || (selected.passage_separation ? selected.passage_separation.phase || 'Separating voices locally…' : retrying || selected.passage_retry ? 'Retrying passage locally…' : '');
+  const missingSpeakers=selected.kind==='import' && selected.status==='ready' && doc?.provenance?.speaker_analysis==='failed';
+  const labeling=missingSpeakers && selected.inference_owned;
+  const passageMessage=missingSpeakers
+    ? (labeling?'Checking speakers…': 'Speaker analysis failed. Your words are saved.')
+    : separationRequestMessage || (selected.passage_separation ? selected.passage_separation.phase || 'Separating voices locally…' : retrying || selected.passage_retry ? 'Retrying passage locally…' : '');
   $('job-message').textContent = passageMessage || (starting ? 'Starting transcription…' : selected.message);
   const live=isLive(), busy=live || starting || ['preparing','processing','queued'].includes(selected.status);
-  $('job-progress').hidden=selected.kind==='meeting' || !(busy || retrying || selected.passage_retry || selected.passage_separation);
+  $('job-progress').hidden=selected.kind==='meeting' || !(labeling || busy || retrying || selected.passage_retry || selected.passage_separation);
   $('editor').inert=updateFrozen || retrying || (busy && !live && !isProgressiveImport());
   $('recording-dot').hidden=!live;
   if(live)$('recording-dot').removeAttribute('hidden');else $('recording-dot').setAttribute('hidden','');
   $('recording-dot').classList.toggle('paused',selected.status==='paused');
-  $('run').hidden = (!!doc?.segments?.length && !isProgressiveImport()) || live; $('run').disabled = serviceUnavailable || busy || !!selected.inference_owned || !languageReady(selected.language);
-  $('run').textContent=isProgressiveImport()?'Resume transcription':'Transcribe';
+  $('run').hidden = (!missingSpeakers && !!doc?.segments?.length && !isProgressiveImport()) || live; $('run').disabled = serviceUnavailable || busy || !!selected.inference_owned || !languageReady(selected.language);
+  $('run').textContent=missingSpeakers?'Retry speakers':isProgressiveImport()?'Resume transcription':'Transcribe';
   $('processing-row').hidden=!busy && !serviceUnavailable && !['failed','delete_failed','deleting'].includes(selected.status) && $('run').hidden;
-  $('run').title = languageReady(selected.language) ? '' : setupState?.status==='loading' ? 'Loading models…' : 'Finish model setup in Settings → Models first.';
+  $('run').title = languageReady(selected.language) ? '' : setupState?.status==='loading' ? 'Loading models…' : 'Finish setup under Transcription models in Settings.';
   $('manual').hidden = !!doc || busy || !selected.duration;
   $('delete').disabled = busy || !!selected.inference_owned;
   $('delete').title=selected.status==='delete_failed'?'Retry media cleanup':'Delete recording';
   const cancelPending=cancelingJobs.has(selected.id) && (!!selected.inference_owned || ['preparing','processing','queued'].includes(selected.status));
   if(cancelingJobs.has(selected.id) && !selected.inference_owned && !['preparing','processing','queued'].includes(selected.status))cancelingJobs.delete(selected.id);
-  $('cancel-job').hidden=selected.kind==='meeting' || (!['preparing','processing','queued'].includes(selected.status) && !cancelPending);
+  $('cancel-job').hidden=selected.kind==='meeting' || (!labeling && !['preparing','processing','queued'].includes(selected.status) && !cancelPending);
   $('cancel-job').disabled=serviceUnavailable || cancelPending;
   $('cancel-job').textContent=cancelPending?'Stopping processing…':'Cancel processing';
   $('duration').textContent = selected.duration ? time(selected.duration) : emptyFailedCapture(selected)?'No audio':'Preparing…';
   $('segment-count').textContent = doc && !live ? passageCountLabel() : '';
   $('save').hidden = !doc || (live && !hasPassageDrafts() && !hasRecoverablePassageDrafts() && !hasPendingPassageSaves()); $('search').disabled = !doc;
   $('player').hidden = !selected.duration || live;
+  $('scrub').max=selected.duration || 0;
   document.querySelector('.player-panel').hidden=live || emptyFailedCapture(selected);
   document.querySelector('.export-menu').inert=live || !doc;
   document.querySelector('.export-menu').hidden=live;
-  $('speaker-tools').hidden=live || isProgressiveImport();$('add').hidden=live || isProgressiveImport();$('editor-hints').hidden=live || !doc || isProgressiveImport();
+  $('speaker-tools').hidden=!doc || live || isProgressiveImport();
+  $('speaker-tools').inert=$('editor').inert;
+  $('add').hidden=live || isProgressiveImport();
+  $('editor-hints').hidden=live || !doc || isProgressiveImport();
   $('import').disabled=live || isProgressiveImport();
   renderFollowLive();
   $('listening').hidden=!live || !!doc?.segments?.length;
@@ -298,8 +307,9 @@ function nameSpeaker(id,allPersonTracks=false) {
   if(updateFrozen){notice('Cancel the update before changing a speaker name.',true);return;}
   flushSave().then(() => openNamePicker(id,allPersonTracks)).catch(error => notice(error.message, true));
 }
+function isSpeakerTrack(id) { return id!=='unassigned' && id!=='multiple_speakers' && !id.startsWith('overlap'); }
 function speakerPerson(id) {
-  if(id==='unassigned' || id==='multiple_speakers')return null;
+  if(!isSpeakerTrack(id))return null;
   const assignment=selected.speaker_assignments?.[id];
   // A local name draft breaks its saved assignment, just as transcript save does.
   return typeof assignment?.person_id==='string' && assignment.person_id && assignment.name===doc.speakers[id]
@@ -323,7 +333,7 @@ function speakerLabel(id) {
   return doc.speakers[id] || 'Unknown speaker';
 }
 function speakerColor(id) {
-  if(id==='unassigned' || id==='multiple_speakers')return -1;
+  if(!isSpeakerTrack(id))return -1;
   // Named tracks share a person's color; unlinked track colors survive renaming.
   id=speakerPerson(id)?speakerIdentity(id):id;
   let hash=0;for(const char of id)hash=(hash*31+char.codePointAt(0))>>>0;
@@ -345,36 +355,56 @@ function refreshSpeakerRecognition(card,segment) {
   const top=card.querySelector('.segment-top');top.insertBefore(hint,top.querySelector('.segment-actions'));
 }
 function speakerNameControl(id,className='name-speaker',allPersonTracks=false) {
-  const assigned=id!=='unassigned',label=speakerLabel(id);
+  const assigned=isSpeakerTrack(id),label=speakerLabel(id);
   const control=node(assigned?'button':'span',label,className);control.dataset.speaker=id;
   if(assigned) {
     control.type='button';control.title='Name this speaker or remember their voice';
     control.setAttribute('aria-label',`Name or remember voice for ${label}`);
     control.addEventListener('click',()=>nameSpeaker(id,allPersonTracks));
   }else {
-    control.title='These words have no assigned speaker.';
+    control.title=label;
     control.setAttribute('aria-label',label);
   }
   return control;
 }
+function hasUnsavedDrafts() {
+  return timingDrafts.size > 0 || hasPassageDrafts() || hasRecoverablePassageDrafts();
+}
+async function preparePassageChange() {
+  if(!hasUnsavedDrafts() && !hasPendingPassageSaves())await flushSave();
+  if(timingDrafts.size)throw new Error('Fix or reset the invalid timing before changing passages.');
+  if(hasPassageDrafts() || hasRecoverablePassageDrafts() || hasPendingPassageSaves())
+    throw new Error('Save or discard passage drafts before changing passages.');
+}
 async function removePassage(segment) {
-  if(updateFrozen || hasPassageDrafts() || hasPendingPassageSaves()){notice('Save or discard passage corrections before deleting a passage.',true);return;}
+  if(updateFrozen || isPassageSaving(segment.id))return;
   const jid=selected.id;
   const update=async deleted=>{
-    await flushSave();
-    if(selected?.id!==jid)return false;
+    // Restoring a hidden row cannot hide a draft on another passage.
+    if(deleted)await preparePassageChange();
+    else await flushSave();
+    if(selected?.id!==jid || updateFrozen || isPassageSaving(segment.id))return false;
     const current=doc.segments.find(row=>row.id===segment.id);if(!current)return false;
-    const key=`${jid}:${segment.id}`,operation={jid,segment:structuredClone(current)};
+    const key=`${jid}:${segment.id}`,operation={jid,segment:structuredClone(current),changes:{deleted}};
     passageSaveOperations.set(key,operation);renderSaveState();
+    const card=playbackCards.get(segment.id);
+    if(card)card.inert=true;
+    if(card?.classList.contains('active'))$('inspector').hidden=true;
     let result;
-    try {result=await api(`/api/jobs/${jid}/segments/${encodeURIComponent(segment.id)}`,{method:'PATCH',body:JSON.stringify({segment_revision:current.machine_revision ?? 0,changes:{deleted}})});}
-    finally {passageSaveOperations.delete(key);renderSaveState();}
+    try {result=await api(`/api/jobs/${jid}/segments/${encodeURIComponent(segment.id)}`,{method:'PATCH',body:JSON.stringify({segment_revision:current.machine_revision ?? 0,changes:operation.changes})});}
+    finally {if(card)card.inert=false;passageSaveOperations.delete(key);renderSaveState();}
     if(selected?.id!==jid)return false;
     selectionGeneration++;
-    doc.segments[doc.segments.findIndex(row=>row.id===segment.id)]=result.segment;
+    const index=doc.segments.findIndex(row=>row.id===segment.id);
+    if(index<0 || result.revision<selected.revision)return false;
+    doc.segments[index]=result.segment;
     const saved=selected.document?.segments.findIndex(row=>row.id===segment.id);
-    if(saved>=0)selected.document.segments[saved]=structuredClone(result.segment);
-    renderSegments();renderSaveState();return true;
+    if(saved>=0){
+      selected.document.segments[saved]=structuredClone(result.segment);
+      // A skipped revision can contain someone else's edits. Let poll fetch it.
+      if(result.revision===selected.revision+1)selected.revision=result.revision;
+    }
+    renderSegments();setStatus();renderSaveState();return true;
   };
   try {
     if(!await update(true))return;
@@ -398,7 +428,9 @@ function renderSearchResults(visible, query) {
 }
 function speakerOptions(selectEl, current) {
   selectEl.replaceChildren();
+  selectEl.title='Change the speaker for this passage only';
   for (const id of visibleSpeakers()) {
+    if(!isSpeakerTrack(id) && id!=='unassigned' && id!==current)continue;
     const selected=speakerIdentity(id)===speakerIdentity(current);
     const option = node('option', speakerLabel(id)); option.value = selected?current:id; option.selected = selected; selectEl.append(option);
   }
@@ -407,13 +439,15 @@ function renderSpeakerList() {
   const host=$('speaker-list'),signature=JSON.stringify([doc.speakers,selected.speaker_assignments]);
   if(host.dataset.signature===signature)return;
   host.dataset.signature=signature;host.replaceChildren();
-  visibleSpeakers().forEach(id => {
+  const speakers=visibleSpeakers().filter(isSpeakerTrack);
+  $('speaker-count').textContent=speakers.length===1?'1 speaker':speakers.length?speakers.length+' speakers':'Add speakers';
+  speakers.forEach(id => {
     const row = node('div', undefined, 'speaker-name');
     const dot = node('span', undefined, 'speaker-dot'); dot.dataset.color = speakerColor(id);
     const group=!!speakerPerson(id) && Object.keys(doc.speakers).some(track=>track!==id && speakerIdentity(track)===speakerIdentity(id));
     const choose = speakerNameControl(id,'speaker-name-action name-speaker',group);
     choose.replaceChildren(dot, node('span', speakerLabel(id)));
-    if(id!=='unassigned')choose.append(icon('pencil'));
+    choose.append(icon('pencil'));
     row.append(choose); host.append(row);
   });
 }
@@ -482,14 +516,18 @@ function passageSearchText(segment) {
   return segment.text+' '+speakerLabel(segment.speaker)+' '+names;
 }
 function refreshReadingTurnView(card,segment) {
-  const turns=validReadingTurns(segment);let binding=readingTurnBindings.get(card);
+  // A projection that repeats the passage label would only hide the editor.
+  const slices=validReadingTurns(segment);
+  const turns=slices?.some(t=>t.attribution==='overlap' || t.speaker!==segment.speaker) ? slices : null;
+  let binding=readingTurnBindings.get(card);
   if(!binding && !turns)return;
   if(!binding) {
     const body=card.querySelector('.segment-body'),text=body.querySelector(':scope > textarea');
     if(!text)return;
     const host=node('div',undefined,'reading-turn-view');host.setAttribute('role','group');
     host.setAttribute('aria-label',`Speaker turns for passage at ${passageTime(segment.start)}`);
-    const button=node('button','Edit passage','segment-action edit-whole-passage');button.type='button';
+    const button=node('button',undefined,'segment-action edit-whole-passage');button.type='button';
+    button.append(icon('square-pen'));
     button.setAttribute('aria-label',`Edit whole passage at ${passageTime(segment.start)}`);
     body.append(host);card.querySelector('.segment-actions').append(button);
     binding={host,text,button,editing:false,signature:null};readingTurnBindings.set(card,binding);
@@ -549,6 +587,9 @@ function refreshReadingTurnView(card,segment) {
     }
     for(const turn of paragraphs) {
       const row=node('section',undefined,'reading-turn');
+      const avatar=node('span',undefined,'speaker-avatar');
+      avatar.setAttribute('aria-hidden','true');
+      updateSpeakerAvatar(avatar,turn.attribution==='single'?turn.speaker:turn.attribution==='overlap'?'multiple_speakers':'unassigned');
       row.dataset.attribution=turn.includesUnassigned?'single_with_unassigned':turn.attribution;
       const label=node('div',undefined,'reading-turn-meta');label.append(node('span',readingTurnLabel(turn),'reading-turn-speaker'));
       if(turn.attribution==='single' && turn.slices.some(slice=>selected.speaker_assignments?.[slice.speaker]?.source==='automatic_voice')) {
@@ -556,7 +597,11 @@ function refreshReadingTurnView(card,segment) {
         const recognized=node('span',allRecognized?'Recognized':'Includes recognized voice','review-tag');recognized.title='Matched a saved voice. Choose the passage speaker name to confirm or correct it.';label.append(recognized);
       }
       if(turn.includesUnassigned)label.append(node('span','Includes unassigned words','reading-unassigned-note'));
-      if(turn.start!==null)label.append(node('span',passageTime(turn.start),'reading-turn-time'));
+      if(turn.start!==null){
+        const stamp=passageTime(turn.start);
+        label.title=stamp;
+        label.append(node('span',stamp,'reading-turn-time sr-only'));
+      }
       const words=node('p',undefined,'reading-turn-words');
       if(turn.includesUnassigned) {
         for(const slice of turn.slices) {
@@ -569,18 +614,19 @@ function refreshReadingTurnView(card,segment) {
           words.append(unassigned);
         }
       }else words.textContent=turn.text;
-      row.append(label,words);host.append(row);
+      row.append(avatar,label,words);host.append(row);
     }
   }
   const blocked=passageDrafts.has(segment.id) || recoverablePassageDrafts.has(segment.id) || isPassageSaving(segment.id);
   const reading=!!turns && !binding.editing && !blocked && text.value===segment.text && document.activeElement!==text;
   host.hidden=!reading;text.hidden=reading;button.hidden=!turns;
-  button.disabled=blocked;button.textContent=reading?`Edit full passage${host.children.length>1?` (${host.children.length} speaker paragraphs)`:''}`:'View speaker turns';
-  button.title=scope;
+  button.disabled=blocked;
+  button.title=reading?'Edit full passage · '+scope:'View speaker turns';
+  button.setAttribute('aria-label',button.title);
   let explanation=card.querySelector('.whole-passage-note');
   if(!explanation){explanation=node('p','Editing the full passage. Speaker turns are a reading view; editing words may make their attribution unavailable.','whole-passage-note');text.parentElement.insertBefore(explanation,text);}
   explanation.textContent=`${scope}. `+(turns?'Editing the full passage: all speaker paragraphs together. Speaker attribution becomes unavailable when the words change; timing and original audio are kept.':'Speaker-turn attribution is unavailable for these words. This is the full original passage.');
-  explanation.hidden=reading;
+  explanation.hidden=reading || (!!slices && !turns);
   setPassageClass(card,'has-reading-turns',!!turns);setPassageClass(card,'editing-reading-turns',!reading);
 }
 function savedPassageSignature(segment) {
@@ -613,9 +659,8 @@ function savedCard(segment) {
   const speaker = node('select'); speakerOptions(speaker, segment.speaker); speaker.setAttribute('aria-label', 'Segment speaker');
   speaker.disabled=!!isLive();
   seek.disabled=!!isLive();
-  speaker.title='Change who spoke this passage';
   speaker.addEventListener('change', () => { segment.speaker = speaker.value; segment.review = true; changed(); renderSegments(); });
-  body.append(seek);top.append(speaker);
+  body.append(seek,avatar);top.append(speaker);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
     seek.setAttribute('aria-label',`Play separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
@@ -624,14 +669,14 @@ function savedCard(segment) {
   const repairToggle=node('button',undefined,'segment-action repair-toggle');repairToggle.type='button';
   repairToggle.append(icon('wrench'),node('span','Retry transcription'));repairToggle.title='Retry this passage in another language';
   repairToggle.setAttribute('aria-label',`Retry transcription at ${passageTime(segment.start)}`);repairToggle.setAttribute('aria-expanded','false');
-  const remove = node('button', 'Delete passage', 'segment-action remove-segment'); remove.type='button'; remove.setAttribute('aria-label', `Delete passage at ${passageTime(segment.start)}`); remove.title='Delete this full passage; original audio is kept';
+  const remove = node('button', undefined, 'segment-action remove-segment'); remove.append(icon('trash-2')); remove.type='button'; remove.setAttribute('aria-label', `Delete passage at ${passageTime(segment.start)}`); remove.title='Delete this full passage; original audio is kept';
   remove.addEventListener('click', () => removePassage(segment));
   const details=node('button',undefined,'segment-action passage-details-toggle');details.type='button';details.append(icon('sliders-horizontal'),node('span','Details'));
   details.setAttribute('aria-label',`Timing and details for passage at ${passageTime(segment.start)}`);details.title='Timing & details';
   details.addEventListener('click',()=>{showInspector(segment,card,true);$('segment-details').querySelector('input')?.focus();});
   actions.append(details,repairToggle,remove);actions.hidden=!!isLive();top.append(actions);
   const text = isLive()?node('p',segment.text,'segment-text'):node('textarea');
-  if(!isLive()){text.value=segment.text;text.rows=2;text.setAttribute('aria-label',`Transcript at ${time(segment.start)}`);text.placeholder='Enter transcript words';
+  if(!isLive()){text.value=segment.text;text.rows=1;text.setAttribute('aria-label',`Transcript at ${time(segment.start)}`);text.placeholder='Enter transcript words';
     text.addEventListener('input',()=>{segment.text=text.value;fitPassageText(text);changed();});}
 
   body.append(top,text);
@@ -643,17 +688,25 @@ function savedCard(segment) {
     repairToggle.addEventListener('click',()=>{repair.open=!repair.open;if(repair.open)repair.querySelector('select')?.focus();});
     repair.addEventListener('toggle',()=>repairToggle.setAttribute('aria-expanded',String(repair.open)));
   }else repairToggle.hidden=true;
-  card.append(avatar,body);refreshSpeakerRecognition(card,segment);refreshReadingTurnView(card,segment);
+  card.append(body);refreshSpeakerRecognition(card,segment);refreshReadingTurnView(card,segment);
   card.dataset.meetingId=selected.id;savedPassageBindings.set(card,segment);
-  // Defer a changed focused row until focus leaves, rather than losing its caret.
-  card.addEventListener('focusout',()=>queueMicrotask(()=>{
-    if(card.isConnected && !card.contains(document.activeElement) && card.dataset.stale==='true')renderSegments();
-  }));
+  // Replacing a row between mouse down and click discards the button being pressed.
+  card.addEventListener('mousedown',event=>{
+    if(card.dataset.stale==='true' && event.target.closest('button'))event.preventDefault();
+  });
+  card.addEventListener('focusout',event=>{
+    if(card.contains(event.relatedTarget) || card.dataset.stale!=='true')return;
+    queueMicrotask(()=>{if(card.isConnected && !card.contains(document.activeElement))renderSegments();});
+  });
   return card;
 }
 function renderSegments() {
   renderSpeakerList();
-  if(isLive() || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() || hasPendingPassageSaves() || doc.segments.some(segment=>segment.refinement_state==='provisional') || ['waiting','refining'].includes(selected.refinement_status)){renderLiveSegments();return;}
+  // Delete and Undo use both editors. They never switch a saved passage to live editing.
+  if(isLive() || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() ||
+      hasPendingPassageSaves(op=>op.changes?.deleted===undefined) ||
+      doc.segments.some(segment=>segment.refinement_state==='provisional') ||
+      ['waiting','refining'].includes(selected.refinement_status)){renderLiveSegments();return;}
   $('pending-phrases').hidden=true;
   const pane=$('transcript-pane'),host=$('segments'),previousScroll=pane.scrollTop;
   const inspected=$('inspector').hidden?null:host.querySelector('.segment.active')?.dataset.segmentId;
@@ -855,7 +908,10 @@ function separationUnavailable(segment) {
   for(const region of activity.regions) {
     if(!Number.isSafeInteger(region?.start_sample) || !Number.isSafeInteger(region?.end_sample) || region.start_sample<0 || region.end_sample<=region.start_sample || !Array.isArray(region.speakers) || region.speakers.some(s=>typeof s!=='string'))return 'This passage has invalid audio observations.';
     if(region.end_sample<=start || region.start_sample>=end)continue;
-    const voices=new Set(region.speakers);overlap ||= voices.size===2;for(const voice of voices)tracks.add(voice);
+    const voices=new Set(region.speakers);
+    if(voices.size>2)return 'Three or more voices overlap here. Only two can be separated. The original audio and words are saved.';
+    overlap ||= voices.size===2;
+    for(const voice of voices)tracks.add(voice);
   }
   if(tracks.size!==2 || !overlap)return 'Separation needs an observed overlap between exactly two voices.';
   if(Array.isArray(selected.language_history) && selected.language_history.some(epoch=>epoch.start_sample>start && epoch.start_sample<end))return 'Choose a passage inside one language setting.';
@@ -863,10 +919,7 @@ function separationUnavailable(segment) {
 }
 async function separationRequest(path,body) {
   const jid=selected.id,generation=selectionGeneration,cancelling=path==='/cancel';
-  if(!cancelling) {
-    if(hasPassageDrafts() || hasPendingPassageSaves())throw new Error('Save or discard passage drafts before separating or replacing a passage.');
-    await flushSave();
-  }
+  if(!cancelling)await preparePassageChange();
   if(selected?.id!==jid || generation!==selectionGeneration)throw new Error('The selected recording changed. Try again on its current passage.');
   separationRequestMessage={separation:'Starting voice separation…',cancel:'Stopping voice separation…',accept:'Saving separated voices…',discard:'Keeping the original passage…',restore:'Restoring the original passage…'}[path.split('/').pop()] || 'Starting voice separation…';
   retrying=true;const requestGeneration=++selectionGeneration;setStatus();
@@ -884,7 +937,9 @@ function playOriginalPassage(segment,episode=null) {
   passageStart=segment.start;passageEnd=segment.end;
   const path=episode?`/api/jobs/${selected.id}/separation/${episode}/original/audio`:`/api/jobs/${selected.id}/passages/${encodeURIComponent(segment.id)}/audio`;
   if(audio.getAttribute('src')!==path)audio.setAttribute('src',path);
-  audio.currentTime=segment.start;audio.play().catch(e=>notice(e.message,true));
+  audio.currentTime=segment.start;
+  updatePlaybackHighlight();
+  audio.play().catch(e=>{if(e.name!=='AbortError')notice(e.message,true);});
 }
 function playSeparatedPassage(card,segment) {
   const audio=card.querySelector('.separated-player');
@@ -996,7 +1051,7 @@ function renderPassageSeparation(panel,segment) {
   action.disabled=!!reason || !!selected.passage_retry || !!selected.passage_separation || setupState?.separation?.active===true;
   action.title=reason;action.addEventListener('click',async()=>{
     try {
-      if(!(setupState?.separation?.ready??setupState?.separation?.installed)){openSettings('models');throw new Error('Finish model setup in Settings → Models to separate overlapping voices.');}
+      if(!(setupState?.separation?.ready??setupState?.separation?.installed)){openSettings('models');throw new Error('Finish setup under Transcription models in Settings to separate voices.');}
       await separationRequest('/separation',()=>({revision:selected.revision,segment_id:segment.id}));
     }catch(error){notice(error.message,true);}
   });
@@ -1100,7 +1155,7 @@ function groupConsecutivePassages(host) {
   let previous,previousSection;
   for(const card of host.children) {
     const section=card.dataset.transcriptSection || 'transcript',start=section!==previousSection;
-    const continuation=!start && previous && !card.dataset.separationEpisode && !previous.dataset.separationEpisode && !['unassigned','multiple_speakers'].includes(card.dataset.speaker) && speakerIdentity(previous.dataset.speaker)===speakerIdentity(card.dataset.speaker);
+    const continuation=!start && previous && !card.dataset.separationEpisode && !previous.dataset.separationEpisode && isSpeakerTrack(card.dataset.speaker) && speakerIdentity(previous.dataset.speaker)===speakerIdentity(card.dataset.speaker);
     setPassageClass(card,'speaker-continuation',!!continuation);
     const exception=!!card.querySelector('.review-tag:not(.routine-state),.refinement-badge:not(.routine-state)');
     const compact=continuation && !exception;
@@ -1184,7 +1239,7 @@ function showInspector(segment,card,force=false,visibleSource=()=>true,commit=nu
   if(narrowLayout() && !force && $('inspector').hidden)return;
   $('inspector').hidden=false;
   const details=$('segment-details');details.replaceChildren();
-  if(segment.speaker!=='unassigned' && segment.speaker!=='multiple_speakers') {
+  if(isSpeakerTrack(segment.speaker)) {
     const name=node('button','Name / remember voice','text-button passage-name-control');name.type='button';
     name.addEventListener('click',()=>nameSpeaker(card.dataset.speaker));details.append(name);
   }
@@ -1220,7 +1275,6 @@ async function save({quiet = false} = {}) {
   if (!dirty) return;
   if (saving) throw new Error('A save is in progress. Try again when it finishes.');
   clearTimeout(autosaveTimer); autosaveTimer = null;
-  if (undoRemoval) { clearTimeout(undoRemoval.timer); undoRemoval = null; if (document.querySelector('#notice .notice-action')) notice(''); }
   const generation = editGeneration, jid = selected.id,base=selected,submitted=structuredClone(doc);
   saving = true; renderSaveState();
   try {
@@ -1245,6 +1299,7 @@ async function save({quiet = false} = {}) {
     for(const segment of doc.segments) {
       const saved=savedSegments.get(segment.id);
       if(!saved)continue;
+      segment.machine_revision=saved.machine_revision;
       if(saved.refinement_issue)segment.refinement_issue=structuredClone(saved.refinement_issue);
       else delete segment.refinement_issue;
       if(saved.start===segment.start && saved.end===segment.end && saved.speaker===segment.speaker) {
@@ -1263,7 +1318,7 @@ async function save({quiet = false} = {}) {
     }
     if($('editor').contains(document.activeElement))renderSegments();
     setStatus();
-    if (!quiet) notice(`Saved on this ${localDevice}.`);
+    if (!quiet && !undoRemoval) notice(`Saved on this ${localDevice}.`);
   } finally { saving = false; renderSaveState(); if (dirty) scheduleAutosave(); }
 }
 async function upload(files) {
@@ -1302,6 +1357,7 @@ async function startNewMeeting() {
       liveStatuses.includes(meeting?.status) || isLive() || identityBusy || retrying || hasPendingPassageSaves() || undoRemoval)return false;
     if((hasPassageDrafts() || hasRecoverablePassageDrafts()) && !confirm('Discard unsaved passage drafts?'))return false;
     passageDrafts.clear();recoverablePassageDrafts.clear();selected=doc=null;resetPlayback();dirty=false;selectionGeneration++;$('player').pause();$('player').removeAttribute('src');
+    if(window.speakerdeskNotes)$('empty').classList.add('beside-note');
     $('workspace').hidden=true;$('empty').hidden=false;renderJobs();renderStartState();renderShortcutHints();$('meeting-title').focus();
     return true;
   } finally { newMeetingOpening=false; }
@@ -1312,11 +1368,12 @@ async function dispatchAction(action) {
   try {
     if(action==='settings') { openSettings();return true; }
     if(action==='check-updates') {
-      if($('update-check').disabled || updateRequesting || updateState.state==='unavailable')return false;
-      openSettings('updates');await requestUpdate('check');return true;
+      openSettings('updates');
+      if(updateRequesting || ($('update-check').disabled && updateState.state!=='available'))return false;
+      await requestUpdate('check');return true;
     }
     if(action==='download-update') {
-      if(updateState.state!=='available' || updateRequesting || liveStatuses.includes(meeting?.status) || isLive())return false;
+      if(updateState.state!=='available' || updateRequesting || updateBlockReason())return false;
       openSettings('updates');await requestUpdate('download');return true;
     }
     if(!$('setup').hidden)return false;
@@ -1325,10 +1382,15 @@ async function dispatchAction(action) {
     if(action==='find') {
       const id=$('workspace').hidden?'meeting-search':'search';
       if(!usableActionControl(id))return false;
+      if(id==='meeting-search' && $('toggle-library').getAttribute('aria-expanded')==='false')$('toggle-library').click();
       $(id).focus();$(id).select();return true;
     }
+    if(action==='save' && window.speakerdeskNotes?.focused()) { await window.speakerdeskNotes.save();return true; }
     if(action==='save' && usableActionControl('save') && !isLive()) { await flushSave();notice(`Saved on this ${localDevice}.`);return true; }
-  } catch(error) { notice(error.message,true); }
+  } catch(error) {
+    if(action==='check-updates' || action==='download-update')updateError(error);
+    else notice(error.message,true);
+  }
   return false;
 }
 window.speakerdeskAction=dispatchAction;
@@ -1370,32 +1432,103 @@ function handleActionKey(event) {
   if(event.repeat)return;
   void dispatchAction(action);
 }
+// The audio element owns playback, including when started from a passage or note.
+function wirePlayback() {
+  const player=$('player'),play=$('play-meeting'),scrub=$('scrub');
+  const state=()=>{
+    play.classList.toggle('playing',!player.paused);
+    play.title=player.paused?'Play recording':'Pause recording';
+    play.setAttribute('aria-label',play.title);
+  };
+  const position=()=>{
+    const now=player.currentTime;
+    scrub.value=now;
+    scrub.style.backgroundSize=100*now/(Number(scrub.max) || 1)+'% 4px';
+    const stamp=time(now);
+    if($('position').textContent!==stamp)$('position').textContent=stamp;
+    scrub.setAttribute('aria-valuetext',stamp+' of '+time(Number(scrub.max)));
+  };
+  for(const event of ['play','pause','emptied','ended'])player.addEventListener(event,state);
+  for(const event of ['loadedmetadata','timeupdate','emptied'])player.addEventListener(event,position);
+  player.addEventListener('seeked',()=>{
+    position();
+    if(doc)updatePlaybackHighlight();
+  });
+  for(const button of document.querySelectorAll('[data-skip]')){
+    button.addEventListener('click',()=>{
+      passageStart=passageEnd=null;
+      player.currentTime=Math.max(0,Math.min(Number(scrub.max),player.currentTime+Number(button.dataset.skip)));
+      position();
+    });
+  }
+  play.addEventListener('click',()=>{
+    if(!player.paused){player.pause();return;}
+    passageEnd=null;
+    player.play().catch(error=>{if(error.name!=='AbortError')notice('Could not play this recording. '+error.message,true);});
+  });
+  scrub.addEventListener('input',()=>{
+    passageStart=passageEnd=null;
+    player.currentTime=Number(scrub.value);
+    position();
+  });
+  $('volume').addEventListener('input',()=>{
+    player.volume=Number($('volume').value);
+    player.muted=false;
+    $('volume').style.backgroundSize=100*player.volume+'% 4px';
+    $('volume').closest('details').classList.toggle('muted',!player.volume);
+  });
+  $('speed').addEventListener('change',()=>{player.playbackRate=Number($('speed').value);});
+}
 function wire() {
+  passageWidthObserver.observe($('transcript-pane'));
+  document.fonts?.ready.then(()=>{
+    const texts=$('segments').querySelectorAll('textarea');
+    for(const text of texts)delete text.dataset.fit;
+    fitPassageTexts(texts);
+  });
   wirePeople();
   renderShortcutHints();
+  $('toggle-library').addEventListener('click',()=>{
+    const button=$('toggle-library'), closed=button.getAttribute('aria-expanded')==='true';
+    button.setAttribute('aria-expanded',String(!closed));
+    button.title=closed?'Show library':'Hide library';
+    button.setAttribute('aria-label',button.title);
+  });
   $('new-meeting').addEventListener('click', () => void dispatchAction('new-meeting'));
   $('refinement-toggle').addEventListener('click',toggleRefinement);
-  $('meeting-search').addEventListener('input',renderJobs);
-  $('language').addEventListener('change',()=>changeDefaultLanguage().catch(error=>notice(error.message,true)));
-  $('setup-card-install').addEventListener('click',()=>installModels().catch(error=>{$('setup-card-status').textContent=error.message;}));
-  $('setup-card-details').addEventListener('click',()=>openSettings(setupState?.ready?'general':'models'));
-  document.querySelectorAll('.settings-tabs [role=tab]').forEach(tab=>{
-    tab.addEventListener('click',()=>showSettingsTab(tab.dataset.tab));
-    tab.addEventListener('keydown',event=>{
-      const tabs=[...document.querySelectorAll('.settings-tabs [role=tab]')],index=tabs.indexOf(tab);
-      const next={ArrowRight:index+1,ArrowLeft:index-1,Home:0,End:tabs.length-1}[event.key];
-      if(next===undefined)return;event.preventDefault();
-      const target=tabs[(next+tabs.length)%tabs.length];showSettingsTab(target.dataset.tab);target.focus();
-    });
+  $('meeting-search').addEventListener('input',()=>{
+    if($('meeting-search').value)document.querySelectorAll('.library-group').forEach(group=>group.open=true);
+    renderJobs();
+  });
+  document.addEventListener('click',event=>{
+    for(const menu of document.querySelectorAll('.tool-menu[open]')){
+      if(!menu.contains(event.target) || event.target.closest('button'))menu.open=false;
+    }
+  });
+  document.addEventListener('keydown',event=>{
+    if(event.key!=='Escape' || event.defaultPrevented || document.querySelector('dialog[open]'))return;
+    const menu=document.querySelector('.tool-menu[open]');
+    if(menu){menu.open=false;menu.querySelector('summary').focus();event.preventDefault();}
+  });
+  $('language').addEventListener('change',()=>{
+    $('language-error').textContent='';
+    return changeDefaultLanguage().catch(error=>settingsError('language-error',error));
+  });
+  for(const button of [$('setup-card-install'),$('install-models')]) button.addEventListener('click',()=>{
+    if(!button.disabled)return changeModelSetup('/api/setup');
+  });
+  $('setup-card-details').addEventListener('click',()=>openSettings('models'));
+  $('recording-help').addEventListener('toggle',event=>{
+    if(event.target.open)event.target.scrollIntoView({block:'nearest'});
+  });
+  $('model-details').addEventListener('click',()=>{
+    const info=$('model-info');
+    info.hidden=!info.hidden;
+    $('model-details').setAttribute('aria-expanded',String(!info.hidden));
+    if(!info.hidden)$('panel-models').scrollIntoView({block:'nearest'});
   });
   $('live-language').addEventListener('change',()=>changeLiveLanguage().catch(error=>notice(error.message,true)));
-  $('theme').value=speakerdeskTheme.get();
-  $('theme').addEventListener('change',async()=>{
-    const control=$('theme'),prior=config.theme || 'system';control.disabled=true;
-    changingTheme=true;themeGeneration++;
-    try { const result=await api('/api/preferences',{method:'PATCH',body:JSON.stringify({theme:control.value})});config.theme=result.theme;speakerdeskTheme.set(result.theme); }
-    catch(error){control.value=prior;notice(error.message,true);}finally{changingTheme=false;themeGeneration++;control.disabled=false;}
-  });
+  $('appearance').addEventListener('change',saveAppearance);
   $('cancel-job').addEventListener('click',async()=>{
     if(!selected || cancelingJobs.has(selected.id))return;
     const jid=selected.id;cancelingJobs.add(jid);$('cancel-job').disabled=true;$('cancel-job').textContent='Stopping processing…';
@@ -1404,7 +1537,9 @@ function wire() {
     finally{if(selected)setStatus();}
   });
   $('meeting-form').addEventListener('submit',async event=>{
-    event.preventDefault();$('start-meeting').disabled=true;
+    event.preventDefault();
+    if(window.speakerdeskDictation?.active()){notice('Finish dictation before starting a meeting.',true);return;}
+    $('start-meeting').disabled=true;
     try {
       if(changingLiveLanguage || changingDefaultLanguage)throw new Error('Wait for the language change to finish before starting.');
       if(!languageReady($('language').value)){openSettings('models');throw new Error('Finish local model setup before starting a meeting.');}
@@ -1432,50 +1567,58 @@ function wire() {
     active?.querySelector('textarea')?.focus({preventScroll:true});$('inspector').hidden=true;
   });
   $('clear-search').addEventListener('click',()=>{$('search').value='';renderSegments();$('search').focus();});
-  $('search').addEventListener('keydown',event=>{if(event.key==='Escape' && $('search').value){event.preventDefault();$('search').value='';renderSegments();}});
+  $('search').addEventListener('keydown',event=>{
+    if(event.key!=='Escape')return;
+    event.preventDefault();
+    if($('search').value){$('search').value='';renderSegments();}
+    else $('search').blur();
+  });
   document.addEventListener('keydown', handleActionKey);
   $('settings-close').addEventListener('click',closeSettings);
+  $('setup').addEventListener('click',event=>{if(event.target===$('setup'))closeSettings();});
   $('update-check').addEventListener('click',()=>void dispatchAction('check-updates'));
   $('update-download').addEventListener('click',()=>void dispatchAction('download-update'));
   $('update-notice-action').addEventListener('click',()=>void dispatchAction('download-update'));
   $('update-notice-dismiss').addEventListener('click',()=>void dismissUpdateNotice());
-  $('update-install').addEventListener('click',()=>requestUpdate('install').catch(error=>notice(error.message,true)));
-  $('update-cancel').addEventListener('click',()=>requestUpdate('cancel').catch(error=>notice(error.message,true)));
+  $('update-install').addEventListener('click',()=>requestUpdate('install').catch(updateError));
+  $('update-cancel').addEventListener('click',()=>requestUpdate('cancel').catch(updateError));
   document.addEventListener('keydown', event => {
-    if($('setup').hidden) return;
+    if($('setup').hidden || document.querySelector('dialog[open]')) return;
     if(event.key==='Escape') closeSettings();
     if(event.key==='Tab') {
-      const controls=Array.from($('setup').querySelectorAll('button:not([disabled]):not([hidden]),summary,select:not([disabled]),input:not([disabled]),a[href]')).filter(item => item.offsetParent!==null);
+      const controls=Array.from($('setup').querySelectorAll('button,summary,select,input,a[href]')).filter(item => item.offsetParent!==null && !item.disabled && item.tabIndex>=0 && !item.closest('[inert]'));
       const first=controls[0],last=controls.at(-1);
       if(event.shiftKey && document.activeElement===first){event.preventDefault();last.focus();}
       else if(!event.shiftKey && document.activeElement===last){event.preventDefault();first.focus();}
     }
   });
-  $('install-alignment').addEventListener('click',()=>alignmentAction('POST').catch(error=>{ $('alignment-status').textContent=error.message; }));
-  $('cancel-model-setup').addEventListener('click', async () => {
-    try { await api('/api/setup/cancel',{method:'POST'}); await refreshSetup(); }
-    catch(error) { $('model-status').textContent=error.message; }
-  });
-  $('install-models').addEventListener('click',() => installModels().catch(error => { $('model-status').textContent=error.message; }));
+  $('cancel-model-setup').addEventListener('click',()=>changeModelSetup('/api/setup/cancel'));
   $('recognize-voices').addEventListener('change',async event => {
-    const control=event.target;control.disabled=true;
+    const control=event.target;
+    if(control.disabled)return;
+    changingVoice=true;control.disabled=true;$('voice-error').textContent='';
     try { await api('/api/recognition',{method:'PATCH',body:JSON.stringify({enabled:control.checked})}); }
-    catch(error) { control.checked=!control.checked;notice(error.message,true); }
-    finally { control.disabled=false;await refreshSetup(); }
+    catch(error) { control.checked=!control.checked;settingsError('voice-error',error); }
+    finally { changingVoice=false;control.disabled=false;await refreshSetup(true); }
   });
   $('run').addEventListener('click', async () => {
     if(startingJob || !selected || $('run').disabled)return;
     const jid=selected.id,generation=selectionGeneration;
     startingJob=jid;setStatus();
     try {
-      const next=await api(`/api/jobs/${jid}/run`,{method:'POST'});
+      const labelsOnly=doc?.provenance?.speaker_analysis==='failed' && !isProgressiveImport();
+      if(labelsOnly)await preparePassageChange();
+      if(selected?.id!==jid)return;
+      const next=labelsOnly
+        ? await api(`/api/jobs/${jid}/speakers/retry`,{method:'POST',body:JSON.stringify({revision:selected.revision})})
+        : await api(`/api/jobs/${jid}/run`,{method:'POST'});
       if(selected?.id===jid && generation===selectionGeneration && !(next.revision<selected.revision))selected=next;
     } catch(error) { notice(error.message,true); }
     finally { startingJob=null;if(selected)setStatus(); }
   });
   $('manual').addEventListener('click', manual);
   $('save').addEventListener('click', () => void dispatchAction('save'));
-  $('speed').addEventListener('change', () => { $('player').playbackRate = Number($('speed').value); });
+  wirePlayback();
   $('player').addEventListener('timeupdate', () => {
     if (!doc) return;
     const now = $('player').currentTime;
@@ -1490,7 +1633,7 @@ function wire() {
     document.querySelector('#segments .segment:last-child textarea')?.focus();
   });
   $('add-speaker').addEventListener('click', () => {
-    const names=Object.entries(doc.speakers).filter(([id])=>id!=='unassigned' && id!=='multiple_speakers').map(([,name])=>name);
+    const names=Object.entries(doc.speakers).filter(([id])=>isSpeakerTrack(id)).map(([,name])=>name);
     let number=names.length+1;while(names.includes(`Speaker ${number}`))number++;
     const id=`manual_${crypto.randomUUID()}`;
     doc.speakers[id]=`Speaker ${number}`;changed();renderEditor();
@@ -1519,7 +1662,8 @@ function wire() {
   });
   document.querySelectorAll('[data-export]').forEach(button => button.addEventListener('click', () => downloadExport(button.dataset.export).catch(e=>notice(e.message,true))));
   document.querySelector('a[href="/api/notices"]').addEventListener('click',event=>{
-    event.preventDefault();downloadExport().catch(e=>notice(e.message,true));
+    event.preventDefault();$('license-status').textContent='';
+    downloadExport().catch(error=>settingsError('license-status',error));
   });
   $('delete').addEventListener('click', async () => {
     if (saving) { notice('Wait for this save to finish before deleting.'); return; }
@@ -1536,7 +1680,7 @@ function wire() {
       jobs = await api('/api/jobs'); renderJobs(); notice('Recording deleted from local storage.');
     } catch (e) { notice(e.message, true); if (dirty) scheduleAutosave(); }
   });
-  window.addEventListener('beforeunload', e => { if (dirty || saving || timingDrafts.size || hasPassageDrafts() || hasRecoverablePassageDrafts() || hasPendingPassageSaves()) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', e => { if (dirty || saving || hasUnsavedDrafts() || hasPendingPassageSaves() || window.speakerdeskNotes?.busy()) { e.preventDefault(); e.returnValue = ''; } });
   $('player').addEventListener('loadedmetadata',()=>{if(passageStart!==null)$('player').currentTime=passageStart;});
   $('player').addEventListener('error',()=>notice('Passage audio unavailable. Your words are retained.',true));
 }
@@ -1569,7 +1713,7 @@ async function init() {
   try {
     await refreshConfig();
     if(!wired)Object.entries(config.languages).forEach(([code, name]) => {
-      for(const id of ['language','live-language']){const option=node('option',id==='live-language' && code==='auto'?'Auto':name);option.value=code;$(id).append(option);}
+      for(const id of ['language','live-language']){const option=node('option',code==='auto'?(id==='live-language'?'Auto':'Auto-detect'):name);option.value=code;$(id).append(option);}
     });
     renderLanguageDefault();
     if(!wired){wire();wired=true;}
@@ -1586,128 +1730,188 @@ async function init() {
   } catch (e) { markServiceUnavailable(`Could not open the local workspace: ${e.message}. Choose Retry.`); }
   finally{initializing=false;}
 }
-function showSettingsTab(name) {
-  document.querySelectorAll('.settings-tabs [role=tab]').forEach(tab=>{const on=tab.dataset.tab===name;tab.setAttribute('aria-selected',String(on));tab.tabIndex=on?0:-1;});
-  document.querySelectorAll('.settings-panel').forEach(panel=>{panel.hidden=panel.id!==`panel-${name}`;});
+function settingsError(id,error) {
+  $(id).textContent=error.message;
+  if($('setup').hidden)notice(error.message,true);
+  else $(id).scrollIntoView?.({block:'nearest'});
 }
-function openSettings(tab) { if(tab)showSettingsTab(tab);$('setup').hidden=false;$('setup-toggle').setAttribute('aria-expanded','true');document.querySelector('main').inert=true;document.querySelector('.sidebar').inert=true;$('settings-close').focus();if(tab!=='updates')loadPeople().catch(error=>notice(error.message,true)); }
+function openSettings(section) {
+  const opening=$('setup').hidden;
+  $('setup').hidden=false;
+  $('setup-toggle').setAttribute('aria-expanded','true');
+  document.querySelector('main').inert=true;
+  document.querySelector('.sidebar').inert=true;
+  if(opening){
+    $('recording-help').open=$('release-notes').open=false;
+    $('model-info').hidden=true;
+    $('model-details').setAttribute('aria-expanded','false');
+    $('settings-body').scrollTop=0;
+    $('settings-close').focus();
+  }
+  if(section)$('panel-'+section).scrollIntoView?.({block:'nearest'});
+}
 function closeSettings() { if(updateFrozen)return; $('setup').hidden=true;document.querySelector('main').inert=false;document.querySelector('.sidebar').inert=false;$('setup-toggle').setAttribute('aria-expanded','false'); $('setup-toggle').focus(); }
 function formatBytes(bytes) {
   return bytes<1e8?`${Math.round(bytes/1e6)} MB`:`${(bytes/1e9).toFixed(1)} GB`;
 }
-let modelSetupRequest=false;
-async function installModels() {
+let modelSetupRequest=false,changingVoice=false;
+async function changeModelSetup(path) {
   if(modelSetupRequest)return;
   modelSetupRequest=true;
-  $('install-models').disabled=$('setup-card-install').disabled=true;
-  try { await api('/api/setup',{method:'POST'}); }
-  finally { modelSetupRequest=false;await refreshSetup(); }
+  $('model-action-error').textContent='';
+  $('cancel-model-setup').disabled=$('install-models').disabled=$('setup-card-install').disabled=true;
+  try { await api(path,{method:'POST'}); }
+  catch(error){settingsError('model-action-error',error);}
+  finally { modelSetupRequest=false;await refreshSetup(true); }
 }
-function modelSetupMessage(state) {
+function modelSetupMessage(state,failed) {
+  if(state.setup_available===false)return 'Model setup requires the desktop app.';
   if(!state.supported)return hostPlatform==='windows'?'Local transcription is not available in this Windows build. Model setup is disabled.':'This Mac can’t run the local models. Speakerdesk needs Apple Silicon and macOS 15 or later.';
-  if(state.status==='failed')return 'Model setup did not finish. Try again, or open Details for more information.';
-  return `Download the local models once. Meetings are transcribed offline on this ${localDevice}.`;
+  if(failed && state.operation?.target==='separation' && !state.separation?.ready)return 'Voice separation isn’t ready.';
+  if(failed)return 'Model setup did not finish.';
+  return state.can_download===false?'Finish the current task before setting up models.':`Download models once to transcribe offline on this ${localDevice}.`;
 }
 function renderStartState() {
   if(!config)return;
   const modelsReady=languageReady($('language').value), capture=meeting?.capture_available!==false;
-  const state=setupState, downloading=state?.status==='downloading', loading=state?.status==='loading', busy=downloading || loading;
-  $('setup-card').hidden=modelsReady || !state || loading;
-  $('setup-card-install').hidden=loading;
-  if(state && !modelsReady && !loading) {
-    const percent=state.total_bytes?Math.round(100*state.downloaded_bytes/state.total_bytes):0;
-    $('setup-card-text').textContent=downloading?`Downloading local models. Meetings are transcribed offline on this ${localDevice}.`:modelSetupMessage(state);
-    $('setup-card-progress').hidden=!downloading;$('setup-card-progress').value=percent;
-    $('setup-card-status').textContent=downloading?`${state.phase} · ${percent}%`:'';
-    $('setup-card-install').disabled=modelSetupRequest || busy || !state.supported || state.can_download===false || state.voice?.status==='downloading';
-    $('setup-card-install').querySelector('span').textContent=downloading?'Downloading…':state.status==='failed'?'Retry setup':`Download models · ${formatBytes(state.total_bytes)}`;
-  }
-  renderSeparationReadiness();
-  $('start-meeting').disabled=serviceUnavailable || busy || !modelsReady || !capture || changingLiveLanguage || changingDefaultLanguage;
+  const loading=setupState?.status==='loading',downloading=setupState?.status==='downloading';
+  $('setup-card').hidden=modelsReady || !setupState || loading;
+  $('start-meeting').disabled=serviceUnavailable || loading || downloading || !modelsReady || !capture || changingLiveLanguage || changingDefaultLanguage;
   $('start-hint').textContent=!capture?'Live recording isn’t available in this build. Use Import recording in the sidebar to transcribe a file.'
-    :loading?'Loading models…':downloading?'Finish model setup before starting a meeting.':!modelsReady?'Start meeting is available once the models are ready.':'';
+    :loading?'Loading models…':!modelsReady?'Start meeting is available once the models are ready.':'';
 }
-function renderSeparationReadiness() {
+function renderSeparationReadiness(failed,busy) {
   const separation=setupState?.separation;if(!separation)return;
-  const failed=separation.ready!==true && ['failed','interrupted'].includes(setupState.operation?.status);
-  const message=failed?'Automatic separation needs attention':separation.active?'Automatic separation is setting up':(separation.ready??separation.installed)?'Automatic separation is ready':separation.installed?'Automatic separation needs setup':'Automatic separation needs a model';
-  for(const id of ['start-separation-readiness','meeting-separation-readiness']) {
-    const host=$(id);host.replaceChildren();host.append(node('span',message));
-    if(!(separation.ready??separation.installed) || failed){const action=node('button',failed?'Retry setup':'Finish setup','text-button');action.addEventListener('click',()=>openSettings('models'));host.append(action);}
+  const start=$('start-separation-readiness'),meeting=$('meeting-separation-readiness');
+  const ready=separation.ready===true;
+  const message=ready?'Automatic separation is ready':busy?'Automatic separation is setting up':failed?'Automatic separation needs attention':separation.installed?'Automatic separation needs setup':'Automatic separation needs a model';
+  start.hidden=ready || busy;
+  start.textContent=message;
+  if(meeting.firstChild?.textContent===message)return;
+  meeting.replaceChildren(node('span',message));
+  if(!ready && !busy){
+    const action=node('button',failed?'Retry setup':'Finish setup','text-button');
+    action.addEventListener('click',()=>openSettings('models'));meeting.append(action);
   }
 }
-let alignmentChanging=false,alignmentGeneration=0;
-async function alignmentAction(method,body) {
-  alignmentChanging=true;alignmentGeneration++;
-  $('install-alignment').disabled=true;
-  try { await api('/api/setup/alignment',{method,...(body?{body:JSON.stringify(body)}:{})}); }
-  finally { alignmentChanging=false;alignmentGeneration++;await refreshSetup(); }
+function renderAlignment(alignment,loading,showCost) {
+  $('alignment-controls').hidden=!alignment || !!alignment.embedded;
+  if(!alignment || alignment.embedded)return;
+  const names=codes=>codes.map(code=>config?.languages[code]||code).join(', ')||'None';
+  const supported=alignment.supported_languages,calibrated=alignment.timing_accuracy_calibrated_languages||[];
+  const accuracy=calibrated.length?`Timing accuracy measured for ${names(calibrated)}.`:'Timing accuracy hasn’t been measured independently.';
+  $('alignment-coverage').textContent=`${names(supported)}. ${accuracy}`;
+  $('alignment-cost').textContent=`${formatBytes(alignment.total_bytes)} download · ${formatBytes(alignment.stored_bytes)} on disk`;
+  $('alignment-cost').hidden=!showCost;
+  $('alignment-status').textContent=alignment.error || (loading?(alignment.phase || 'Loading models…'):alignment.ready?'Ready':alignment.status==='downloading'?'Setting up…':'Not ready');
 }
-function renderAlignment(state) {
-  const alignment=state.alignment;$('alignment-controls').hidden=!alignment;
-  if(!alignment)return;
-  const busy=alignment.status==='downloading', loading=alignment.status==='loading';
-  const languages=alignment.supported_languages.map(code=>config?.languages[code]||code).join(', ');
-  const calibrated=(alignment.timing_accuracy_calibrated_languages||[]).map(code=>config?.languages[code]||code).join(', ');
-  $('alignment-coverage').textContent=`Supported languages: ${languages||'None'}. Timing accuracy measured against references: ${calibrated||'None'}.`;
-  if(alignment.supported_languages.some(code=>!(alignment.timing_accuracy_calibrated_languages||[]).includes(code)))
-    $('alignment-coverage').textContent+=' Accuracy in other supported languages has not been independently measured.';
-  $('alignment-cost').textContent=`${formatBytes(alignment.total_bytes)} download · ${formatBytes(alignment.stored_bytes)} stored · up to ${formatBytes(alignment.required_free_bytes)} free space needed.`;
-  $('alignment-cost').hidden=loading || (state.status==='failed' && !state.download_required);
-  $('alignment-message').textContent=loading?`Preparing transcript timing on this ${localDevice}.`:state.status==='failed' && !state.download_required?'Retry model setup to check transcript timing.':alignment.message;
-  $('alignment-status').textContent=alignment.error || (loading?(alignment.phase || 'Loading models…'):busy?`${alignment.phase} · ${alignment.total_bytes?Math.round(100*alignment.downloaded_bytes/alignment.total_bytes):0}%`:alignment.ready?'Ready':'Not ready');
-  $('alignment-progress').hidden=!busy;
-  $('alignment-progress').value=alignment.total_bytes?100*alignment.downloaded_bytes/alignment.total_bytes:0;
-  $('install-alignment').hidden=loading || (alignment.ready && alignment.status!=='failed') || alignment.can_download===false;
-  $('install-alignment').disabled=alignmentChanging || !alignment.can_download;
-  $('install-alignment').textContent=busy?'Setting up…':['failed','interrupted'].includes(alignment.status)?'Retry setup': 'Finish setup';
+function downloadSize(bytes) {
+  return bytes>=1e9?`${Math.ceil(bytes/1e7)/100} GB`:bytes>=1e6?`${Math.ceil(bytes/1e6)} MB`:formatBytes(bytes);
 }
-async function refreshSetup() {
-  const generation=alignmentGeneration;
+function renderModelList(state) {
+  const list=$('model-list');
+  const rows=new Map(Array.from(list.children,row=>[row.dataset.modelId,row]));
+  for(const model of state.models){
+    let row=rows.get(model.id);
+    if(!row){
+      row=node('div',undefined,'model-item');
+      row.dataset.modelId=model.id;
+      const name=model.name==='Speaker diarization'?'Speaker labels':model.name;
+      row.append(node('strong',name),node('span'));
+      list.append(row);
+    }
+    rows.delete(model.id);
+    const status=row.querySelector('span');
+    const label=state.status==='loading'?'Loading…':
+      model.name==='Voice recognition' && model.installed && !state.voice.available?'Unavailable':
+      model.installed?'Installed':downloadSize(model.bytes);
+    if(status.textContent!==label)status.textContent=label;
+  }
+  for(const row of rows.values())row.remove();
+}
+function renderSetup(state) {
+  const {operation,voice}=state;
+  const downloading=state.status==='downloading', loading=state.status==='loading', busy=downloading || loading;
+  const failed=!busy && !state.ready && (state.status==='failed' || ['failed','interrupted'].includes(operation?.status));
+  const canSetup=state.supported && state.setup_available!==false;
+  const showCost=canSetup && !busy && !state.ready && (!failed || state.download_required);
+  const percent=state.total_bytes?100*state.downloaded_bytes/state.total_bytes:0;
+  const progress=downloading?`${state.phase || 'Downloading models'} · ${Math.round(percent)}%`:'';
+  const label=downloading?'Setting up…':failed?'Retry setup':'Download models';
+  const disabled=busy || !canSetup || state.can_download===false || voice.status==='downloading';
+  for(const button of [$('setup-card-install'),$('install-models')]){
+    button.hidden=loading || state.ready || !canSetup || (downloading && button===$('install-models'));
+    button.disabled=disabled;
+    (button.querySelector('span') || button).textContent=label;
+  }
+  for(const bar of [$('setup-card-progress'),$('model-progress')]){
+    bar.hidden=!downloading;bar.value=percent;
+  }
+  const message=modelSetupMessage(state,failed);
+  $('setup-card-text').textContent=downloading?`Meetings are transcribed offline on this ${localDevice}.`:message;
+  const download=state.remaining_bytes??state.total_bytes,storage=state.remaining_storage??state.required_free_bytes;
+  const cost=showCost && download?`Up to ${downloadSize(download)} download`+
+    (storage && storage!==download?` · ${formatBytes(storage)} on disk`:''):'';
+  if($('setup-card-status').textContent!==(progress || cost))$('setup-card-status').textContent=progress || cost;
+  document.querySelector('a[href="/api/notices"]').hidden=state.setup_available===false;
+  $('model-controls').hidden=state.ready || state.setup_available===false;
+  $('model-state').textContent=state.ready?'Ready':state.setup_available===false?'Desktop only':'';
+  const needsAttention=!state.ready && (failed || !canSetup || state.can_download===false);
+  const status=loading?(state.phase || 'Loading models…'):progress || (needsAttention?message:'');
+  if($('model-status').textContent!==status)$('model-status').textContent=status;
+  $('cancel-model-setup').hidden=!state.can_cancel;
+  $('cancel-model-setup').disabled=!state.can_cancel;
+  if(state.ready && $('model-action-error').textContent)$('model-action-error').textContent='';
+  renderSeparationReadiness(failed,busy);
+  renderModelList(state);
+  renderAlignment(state.alignment,loading,showCost);
+  $('setup-disk-note').textContent=cost;
+  $('setup-disk-note').hidden=!cost;
+  $('model-error').textContent=[state.status!=='missing' && (state.error || (failed && state.core_ready===false && state.message)),
+    operation?.error && operation.error!==state.error?`Previous setup attempt: ${operation.error}`:null].filter(Boolean).join('\n');
+  if(!changingVoice){
+    $('recognize-voices').checked=voice.enabled;
+    $('recognize-voices').disabled=false;
+    $('settings-voice-note').textContent=!voice.enabled || voice.available?'':busy?'Setting up…':
+      canSetup?'Needs model setup':state.setup_available===false?'Requires the desktop app':'Unavailable on this device';
+  }
+}
+let setupPoll=null;
+async function refreshSetup(force=false) {
+  if(modelSetupRequest || (setupPoll && !force))return;
+  const pending=setupPoll=api('/api/setup');
   try {
-    const state=await api('/api/setup');
-    if(generation!==alignmentGeneration || alignmentChanging)return;
+    const state=await pending;
+    if(pending!==setupPoll || modelSetupRequest)return;
     const priorSeparation=setupState?.separation;
     setupState=state;
-    const downloading=state.status==='downloading', loading=state.status==='loading', busy=downloading || loading;
-    const list=$('model-list'),existing=new Map(Array.from(list.children).map(row=>[row.dataset.modelId,row])),retained=new Set();
-    state.models.forEach(model => {
-      const size=formatBytes(model.bytes);
-      let item=existing.get(model.id);
-      if(!item){item=node('div',undefined,'model-item');item.dataset.modelId=model.id;item.append(node('strong',model.name),node('span'));list.append(item);}
-      retained.add(item);
-      const alignment=model.id===state.alignment?.id?state.alignment:null;
-      const label=loading?'Loading…':model.name==='Voice recognition' && state.voice?.released===false && !state.voice?.available?'Unavailable':alignment?(alignment.ready?'Ready':alignment.status==='downloading'?'Setting up…':'Needs setup'):model.installed?'Installed':size;
-      if(item.querySelector('span').textContent!==label)item.querySelector('span').textContent=label;
-    });
-    for(const item of Array.from(list.children))if(!retained.has(item))item.remove();
-    renderAlignment(state);
-    if(state.required_free_bytes)$('setup-disk-note').textContent=`First setup needs an internet connection and about ${formatBytes(state.required_free_bytes)} of free disk space including prepared timing weights.`;
-    $('setup-disk-note').hidden=loading || state.ready || (state.status==='failed' && !state.download_required);
-    $('model-progress').hidden=!downloading;
-    $('model-progress').value=state.total_bytes?100*state.downloaded_bytes/state.total_bytes:0;
-    const operation=state.operation,failedModels=!state.ready && ['failed','interrupted'].includes(operation?.status);
-    $('model-status').textContent=hostPlatform==='windows' && !state.supported?modelSetupMessage(state):failedModels?'Model setup did not finish. Retry setup.':loading?(state.phase || 'Loading models…'):downloading?`${state.phase} · ${state.total_bytes?Math.round(100*state.downloaded_bytes/state.total_bytes):0}%`:state.ready?`Ready to transcribe on this ${localDevice}.`:modelSetupMessage(state);
-    $('model-error').textContent=[...new Set([state.error,state.message,operation?.error && operation.error!==state.error?`Previous setup attempt: ${operation.error}`:null].filter(Boolean))].join('\n');
-    $('model-error-details').hidden=!$('model-error').textContent;
-    $('install-models').hidden=loading || state.ready;
-    $('cancel-model-setup').hidden=!state.can_cancel;
-    const voice=state.voice,voiceBusy=voice.status==='downloading';
-    $('install-models').disabled=modelSetupRequest || busy || voiceBusy || !state.supported || state.can_download===false;
-    $('install-models').textContent=downloading?'Downloading…':(failedModels || state.status==='failed')?'Retry setup':`Download models · ${formatBytes(state.total_bytes)}`;
-    if(voiceAvailable!==voice.available) await loadPeople();
-    if(!busy) await refreshVoicePickerAfterSetup();
-    $('settings-voice-note').textContent=voice.enabled?voice.message:`Recognition is off. Saved names and voices stay on this ${localDevice}.`;
-    if(document.activeElement!==$('recognize-voices')) $('recognize-voices').checked=voice.enabled;
+    renderSetup(state);
     if(typeof state.core_ready==='boolean' && (state.core_ready !== config.readiness.configured || (state.automatic_language??true)!==config.readiness.automatic_language || (state.alignment?.ready??config.readiness.word_alignment)!==config.readiness.word_alignment)) {
-      await refreshConfig();renderLanguageDefault();if(selected)setStatus();
+      await refreshConfig();
+      if(pending!==setupPoll || modelSetupRequest)return;
+      renderLanguageDefault();if(selected)setStatus();
     }
     renderStartState();
     if(doc && JSON.stringify(priorSeparation)!==JSON.stringify(state.separation))renderSegments();
+    // The name picker can fail independently of transcription readiness.
+    try {
+      if(voiceAvailable!==state.voice.available)await loadPeople();
+      if(pending===setupPoll && !['loading','downloading'].includes(state.status))await refreshVoicePickerAfterSetup();
+    } catch(error) {
+      if($('name-dialog').open)$('name-message').textContent=error.message;
+    }
   } catch(error) {
-    $('model-error').textContent=error.message;$('model-error-details').hidden=false;
-    $('model-status').textContent='Could not check model setup. Open Details and try again.';
-  }
+    if(pending!==setupPoll || modelSetupRequest)return;
+    $('model-error').textContent=error.message;$('model-controls').hidden=false;
+    $('install-models').disabled=$('setup-card-install').disabled=true;
+    $('setup-disk-note').hidden=$('model-progress').hidden=true;
+    $('model-state').textContent='';
+    $('model-status').textContent='Could not check models. Retrying…';
+    if(!changingVoice){
+      $('recognize-voices').disabled=true;
+      $('settings-voice-note').textContent='Could not check voice settings. Retrying…';
+    }
+  } finally { if(setupPoll===pending)setupPoll=null; }
 }
 async function meetingAction(action) {
   if(!meeting?.id)return;
@@ -1720,13 +1924,39 @@ function liveLanguageTime(samples) {
   const hundredths=Math.floor(samples/160);
   return `${time(Math.floor(hundredths/100))}.${String(hundredths%100).padStart(2,'0')}`;
 }
+function displayAppearance(value) {
+  $('theme').value=speakerdeskTheme.set(value);
+  for(const input of $('palette').querySelectorAll('input'))input.checked=input.value===document.documentElement.dataset.palette;
+}
+async function saveAppearance(event) {
+  const focused=document.activeElement===event.target;
+  const theme=$('palette').querySelector('input:checked').value+':'+$('theme').value;
+  $('theme-error').textContent='';
+  $('theme').disabled=$('palette').disabled=changingTheme=true;
+  themeGeneration++;
+  displayAppearance(theme);
+  try {
+    const result=await api('/api/preferences',{method:'PATCH',body:JSON.stringify({theme})});
+    config.theme=result.theme;
+  }catch(error){
+    displayAppearance(config.theme);
+    settingsError('theme-error',error);
+  }finally{
+    themeGeneration++;
+    $('theme').disabled=$('palette').disabled=changingTheme=false;
+    // Chromium blurs disabled radios. Keep arrow navigation on the chosen palette.
+    if(focused && document.activeElement===document.body && !$('setup').hidden){
+      (event.target===$('theme')?$('theme'):$('palette').querySelector('input:checked')).focus({preventScroll:true});
+    }
+  }
+}
 async function refreshConfig() {
   const generation=defaultLanguageGeneration,appearance=themeGeneration,next=await api('/api/config');
   // A config read started before a preference commit must not undo it.
   if(config && (generation!==defaultLanguageGeneration || changingLiveLanguage || changingDefaultLanguage))next.default_language=config.default_language;
   if(config && (appearance!==themeGeneration || changingTheme))next.theme=config.theme;
   config=next;
-  if(['system','light','dark'].includes(next.theme)){speakerdeskTheme.set(next.theme);$('theme').value=next.theme;}
+  if(!changingTheme)displayAppearance(next.theme);
 }
 function renderLanguageDefault() {
   const control=$('language');
@@ -1821,46 +2051,66 @@ function freezeForUpdate(frozen) {
   $('settings-close').disabled = frozen;
   document.querySelector('main').inert = frozen || !$('setup').hidden;
   document.querySelector('.sidebar').inert = frozen || !$('setup').hidden;
-  document.querySelectorAll('.settings-panel').forEach(panel => { panel.inert = frozen && panel.id !== 'panel-updates'; });
-  const tabs = document.querySelector('.settings-tabs'); if (tabs) tabs.inert = frozen;
+  $('panel-general').inert=$('panel-models').inert=$('settings-footer').inert=frozen;
+  if(frozen && !$('update-cancel').disabled)$('update-cancel').focus();
   document.querySelectorAll('dialog').forEach(dialog => { dialog.inert = frozen; });
   $('editor').inert = frozen || retrying || (!!selected && !isProgressiveImport() && ['preparing','processing','queued'].includes(selected.status));
   renderSaveState();renderExportState();
 }
+function updateBlockReason() {
+  if(liveStatuses.includes(meeting?.status) || isLive())return 'Finish the recording before updating.';
+  return updateState.busy?'Wait for processing to finish before updating.':'';
+}
+function updateError(error) {
+  settingsError('update-error',error);
+}
 function renderUpdates() {
   renderUpdateNotice();
-  const state = updateState.state, version = updateState.version || '';
-  const messages = {idle:'Check for a newer Speakerdesk version.',checking:'Checking for updates…',current:'Speakerdesk is up to date.',
-    available:`Speakerdesk ${version} is available.`,downloading:'Downloading the update…',verifying:'Verifying the update…',
-    ready:updateState.error || `Speakerdesk ${version} is ready to install.`,preparing:'Saving your edits before updating…',preparing_install:'Saving your edits before updating…',
-    stopping:'Closing the local processing service…',shutting_down:'Closing the local processing service…',installing:'Installing the update. Speakerdesk will restart.',
-    error:updateState.error || 'The update could not finish. Try checking again.',unavailable:updateState.error || 'Updates are available in the installed desktop app.'};
-  $('update-status').textContent = messages[state] || 'Waiting for the update service…';
-  $('update-notes').textContent = typeof updateState.notes === 'string' ? updateState.notes : '';
-  $('update-notes').hidden = !$('update-notes').textContent;
-  const active = ['checking','downloading','verifying','preparing','preparing_install','stopping','shutting_down','installing'].includes(state);
-  const capture = liveStatuses.includes(meeting?.status) || liveStatuses.includes(selected?.status);
-  $('update-check').disabled = updateRequesting || active || updateFrozen || state === 'unavailable';
-  $('update-download').hidden = state !== 'available';
-  $('update-download').disabled = updateRequesting || capture;
-  $('update-install').hidden = state !== 'ready';
-  $('update-install').disabled = updateRequesting || capture;
-  $('update-cancel').hidden = !active && state !== 'ready' && !updateFrozen;
-  const cancellable = typeof updateState.cancellable === 'boolean' ? updateState.cancellable :
-    !['stopping','shutting_down','installing'].includes(state) && !updateState.reserved;
-  $('update-cancel').disabled = updateRequesting || !cancellable;
-  $('update-capture-note').hidden = !capture;
-  const progress = $('update-progress');progress.hidden = state !== 'downloading';
-  if (Number.isFinite(updateState.total_bytes) && updateState.total_bytes > 0) {
-    progress.max = updateState.total_bytes;progress.value = Math.min(updateState.downloaded_bytes || 0, progress.max);
-  } else progress.removeAttribute('value');
+  const {state,version,error,notes,cancellable,total_bytes,downloaded_bytes}=updateState;
+  $('panel-updates').hidden=state==='unavailable' && window.speakerdeskNativeUpdater!==true;
+  const release=version?`Speakerdesk ${version}`:'An update';
+  const messages={
+    idle:'',checking:'Checking for updates…',current:'You’re up to date.',
+    available:`${release} is available.`,downloading:'Downloading…',verifying:'Verifying the download…',
+    ready:`${release} is ready to install.`,preparing:'Saving your edits…',preparing_install:'Saving your edits…',
+    stopping:'Closing local processing…',shutting_down:'Closing local processing…',installing:'Installing and restarting…',
+    restart_required:'Restart Speakerdesk to finish updating.',cancelled:'Update cancelled.',
+    error:'Could not update. Try again.',unavailable:'Updates require the desktop app.'
+  };
+  const active=['checking','downloading','verifying','preparing','preparing_install','stopping','shutting_down','installing'].includes(state);
+  const action=state==='available'?'download':state==='ready'?'install':null;
+  const blocked=action?updateBlockReason():'';
+  const status=error || (messages[state]??'Waiting for the update service…');
+  if($('update-status').textContent!==status)$('update-status').textContent=status;
+  $('update-status').classList.toggle('error',!!error && state!=='unavailable');
+  $('release-notes').hidden=typeof notes!=='string' || !notes.trim();
+  if(!$('release-notes').hidden && $('update-notes').textContent!==notes)$('update-notes').textContent=notes;
+  // A new check discards an already verified download.
+  const check=['idle','current','error','cancelled'].includes(state) && !updateFrozen;
+  $('update-check').hidden=!check;
+  $('update-check').disabled=updateRequesting || !check;
+  for(const op of ['download','install']){
+    const button=$('update-'+op);
+    button.hidden=action!==op;
+    button.disabled=updateRequesting || updateFrozen || !!blocked;
+  }
+  const cancel=cancellable??(!['stopping','shutting_down','installing'].includes(state) && !updateState.reserved);
+  $('update-cancel').hidden=!(active || updateFrozen) || !cancel;
+  $('update-cancel').disabled=updateRequesting || !cancel;
+  $('update-capture-note').hidden=!blocked;
+  if(blocked)$('update-capture-note').textContent=blocked;
+  const progress=$('update-progress');progress.hidden=state!=='downloading';
+  if(Number.isFinite(total_bytes) && total_bytes>0){
+    progress.max=total_bytes;progress.value=Math.min(downloaded_bytes || 0,total_bytes);
+  }else progress.removeAttribute('value');
 }
 function renderUpdateNotice() {
   const version = updateState.version;
   $('update-notice').hidden = updateState.state !== 'available' || !version || version === dismissedUpdateVersion;
   $('update-notice-text').textContent = version ? `Speakerdesk ${version} is available.` : '';
-  $('update-notice-action').disabled = updateFrozen || updateRequesting || liveStatuses.includes(meeting?.status) || isLive();
-  $('update-notice-action').title = $('update-notice-action').disabled ? 'Finish the recording before updating.' : 'Download this update, then choose when to install and restart.';
+  const blocked=updateBlockReason();
+  $('update-notice-action').disabled=updateFrozen || updateRequesting || !!blocked;
+  $('update-notice-action').title=blocked || 'Download this update, then choose when to install and restart.';
 }
 async function dismissUpdateNotice() {
   if(updateFrozen || updateState.state !== 'available')return;
@@ -1879,9 +2129,11 @@ async function initializeUpdates() {
 }
 async function requestUpdate(op) {
   if (updateRequesting) return;
-  if (['download','install'].includes(op) && (liveStatuses.includes(meeting?.status) || isLive())) throw new Error('Finish the recording before updating. Paused recordings are still active.');
+  const blocked=updateBlockReason();
+  if(['download','install'].includes(op) && blocked)throw new Error(blocked);
+  $('update-error').textContent='';
   updateRequesting = true;renderUpdates();
-  try { await api('/api/updates',{method:'POST',body:JSON.stringify({op})});await refreshUpdates(); }
+  try { await api('/api/updates',{method:'POST',body:JSON.stringify({op})});await refreshUpdates(true); }
   finally { updateRequesting = false;renderUpdates(); }
 }
 async function boundedUpdateSave(action, milliseconds = 15000) {
@@ -1899,7 +2151,8 @@ async function prepareEditorUpdate(id, preparation) {
     const selection = selectionGeneration, generation = editGeneration, jid = selected?.id;
     try {
       if (liveStatuses.includes(meeting?.status) || isLive()) throw new Error('Finish the recording before installing an update. Paused recordings are still active.');
-      if (hasPassageDrafts() || hasRecoverablePassageDrafts()) throw new Error('Save or recover your passage drafts before installing an update.');
+      if (window.speakerdeskNotes?.busy()) throw new Error('Finish dictation and save your note before installing an update.');
+      if (hasUnsavedDrafts()) throw new Error('Save or reset your passage drafts before installing an update.');
       if (undoRemoval) throw new Error('Finish or undo the passage removal before installing an update.');
       if (pendingExport) throw new Error('Finish or cancel the export before installing an update.');
       if (hasPendingPassageSaves() || retrying || changingLiveLanguage || changingDefaultLanguage ||
@@ -1911,11 +2164,11 @@ async function prepareEditorUpdate(id, preparation) {
           await new Promise(resolve=>setTimeout(resolve,50));
         }
         if(!current())return;
-        if(undoRemoval || hasPassageDrafts() || hasRecoverablePassageDrafts() || hasPendingPassageSaves()) throw new Error('Finish or undo your local edits before installing an update.');
+        if(undoRemoval || hasUnsavedDrafts() || hasPendingPassageSaves()) throw new Error('Finish or undo your local edits before installing an update.');
         await flushSave({canContinue:current});
       });
       if (updatePreparation !== attempt || updateState.id !== id || updateState.preparation !== preparation || !['preparing','preparing_install'].includes(updateState.state)) return;
-      if (dirty || saving || localMutations || hasPassageDrafts() || hasRecoverablePassageDrafts() || hasPendingPassageSaves() ||
+      if (dirty || saving || localMutations || hasUnsavedDrafts() || hasPendingPassageSaves() ||
           selectionGeneration !== selection || selected?.id !== jid || editGeneration !== generation) throw new Error('Your edits changed while saving. Review them before trying the update again.');
       await api('/api/updates',{method:'POST',body:JSON.stringify({op:'editor_ready',id,preparation})});
     } catch (error) {
@@ -1929,12 +2182,14 @@ async function prepareEditorUpdate(id, preparation) {
   })();
   return attempt.promise;
 }
-async function refreshUpdates() {
-  if (updatePolling) return;
-  updatePolling = true;
+async function refreshUpdates(force=false) {
+  if (updatePoll && !force) return;
+  const pending=updatePoll=api('/api/updates');
   try {
-    const next = await api('/api/updates');
+    const next = await pending;
+    if (pending!==updatePoll) return;
     if (!Number.isSafeInteger(next.id) || next.id < updateState.id || typeof next.state !== 'string') return;
+    if(next.id!==updateState.id || next.state!==updateState.state)$('update-error').textContent='';
     updateState = next;
     // A poll begun before dismissal must not restore its stale preference.
     if(!dismissedUpdateVersion && typeof next.dismissed_version==='string')dismissedUpdateVersion=next.dismissed_version;
@@ -1943,22 +2198,21 @@ async function refreshUpdates() {
     renderUpdates();
     if (['preparing','preparing_install'].includes(next.state)) void prepareEditorUpdate(next.id,next.preparation);
   } catch (error) {
-    if (updateFrozen) $('update-status').textContent = 'Waiting for the local update service. Keep Speakerdesk open.';
-  } finally { updatePolling = false; }
+    if(pending!==updatePoll)return;
+    $('panel-updates').hidden=false;
+    $('update-status').textContent=updateFrozen?'Waiting for the update service. Keep Speakerdesk open.':'Could not check update status. Retrying…';
+  } finally { if(pending===updatePoll)updatePoll=null; }
 }
 function renderPlatformCopy() {
   if(hostPlatform!=='windows')return;
   const copy={
     'recovery-location-note':'Copies are kept on this PC for review. They never replace saved transcript words automatically.',
-    'start-description':'Record the conversation. Audio and arriving words save on this PC. Save passage corrections when you edit during processing.',
+    'start-description':'Audio and live transcript save on this PC.',
     'setup-card-text':'Checking local model availability on this PC.',
     'capture-system-label':'System audio',
     'capture-note':'System audio includes sound from your default playback device, including other apps. Check Windows microphone privacy settings before recording.',
     'privacy-copy':'Audio and transcripts stay on this PC',
     'system-meter-label':'System audio',
-    'setup-description':'Models run locally. Audio stays on this PC.',
-    'about-platform':'Windows x64.',
-    'about-models':'Model and dependency licenses are included in the exported third-party notices.',
   };
   for(const [id,text] of Object.entries(copy))$(id).textContent=text;
   $('recording-access-macos').hidden=true;

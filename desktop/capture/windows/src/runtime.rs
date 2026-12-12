@@ -1,7 +1,7 @@
+use super::wasapi::{self, Endpoint};
 use crate::{
     output::{Failure, Output},
     protocol::{self, AudioTimeline, Command, ProducerClock, Progress, RecordingClock, Source},
-    wasapi::{self, Endpoint},
 };
 use serde_json::{Value, json};
 use std::{
@@ -92,58 +92,90 @@ impl Session {
             "processing":"original_sources_no_apple_processing","sources":sources})
     }
     fn packets(&mut self, output: &Output) -> Result<(), Failure> {
-        for producer in &mut self.producers {
-            for index in 0..128 {
-                let Some(mut packet) = producer.endpoint.next()? else {
-                    break;
-                };
-                let channels = producer.endpoint.source.channels();
-                let frames = packet.samples.len() / channels;
-                let trim = if packet.ticks < self.floor {
-                    (self.floor - packet.ticks).div_ceil(625) as usize
-                } else {
-                    0
-                };
-                if trim >= frames {
-                    continue;
-                }
-                if trim > 0 {
-                    packet.samples.drain(..trim * channels);
-                    packet.ticks += trim as u64 * 625;
-                }
-                let time = producer.timeline.accept(
-                    packet.ticks,
-                    packet.samples.len() / channels,
-                    &self.clock,
-                )?;
+        for index in 0..self.producers.len() {
+            if let Err(failure) = self.drain_source(index, output) {
+                return Err(self.source_failure(index, failure, output));
+            }
+        }
+        Ok(())
+    }
+    fn source_failure(&mut self, failed: usize, mut failure: Failure, output: &Output) -> Failure {
+        // Freeze the devices before draining any audio still buffered by the
+        // other source. Startup and full output queues retain their own bounds.
+        if self.phase != Phase::Recording || !failure.retained.is_empty() {
+            return failure;
+        }
+        if let Err(error) = self.stop_producers() {
+            failure.message.push_str(&format!("; {error}"));
+        }
+        for peer in 0..self.producers.len() {
+            if peer != failed
+                && let Err(other) = self.drain_source(peer, output)
+            {
+                failure.message.push_str(&format!("; {}", other.message));
+                failure.retained = other.retained;
+                break;
+            }
+        }
+        failure
+    }
+    fn stop_and_drain(&mut self, output: &Output) -> Result<(), Failure> {
+        for (index, producer) in self.producers.iter_mut().enumerate() {
+            if let Err(error) = producer.endpoint.stop() {
+                return Err(self.source_failure(index, error.into(), output));
+            }
+        }
+        self.packets(output)
+    }
+    fn drain_source(&mut self, source: usize, output: &Output) -> Result<(), Failure> {
+        let producer = &mut self.producers[source];
+        for index in 0..128 {
+            let Some(packet) = producer.endpoint.next()? else {
+                break;
+            };
+            let channels = producer.endpoint.source.channels();
+            let frames = packet.samples.len() / channels;
+            let trim = self.floor.saturating_sub(packet.ticks).div_ceil(625) as usize;
+            // Even a fully trimmed packet counts toward the drain limit and can fail release.
+            if trim < frames {
+                let samples = &packet.samples[trim * channels..];
+                let ticks = packet.ticks + trim as u64 * 625;
+                let time = producer
+                    .timeline
+                    .accept(ticks, frames - trim, &self.clock)?;
                 producer.packet_seen = true;
                 producer.device_position = packet.device_position;
-                let events =
-                    protocol::audio_events(producer.endpoint.source, time, &packet.samples)?;
+                let events = protocol::audio_events(producer.endpoint.source, time, samples)?;
                 if matches!(self.phase, Phase::Starting | Phase::Resuming) {
                     self.pending.extend(events);
                     if self.pending.len() > 32 {
-                        return Err(Failure {message:"Capture reached its bounded startup queue before every producer was ready.".into(),retained:std::mem::take(&mut self.pending)});
+                        return Err(Failure {
+                            message: "Capture reached its bounded startup queue before every producer was ready.".into(),
+                            retained: std::mem::take(&mut self.pending),
+                        });
                     }
                 } else {
                     output.batch(events)?;
                 }
-                if let Some(error) = packet.error_after {
-                    return Err(error.into());
-                }
-                if index == 127 {
-                    return Err("WASAPI did not drain within its bounded producer pass."
-                        .to_string()
-                        .into());
-                }
+            }
+            if let Some(error) = packet.error_after {
+                return Err(error.into());
+            }
+            if index == 127 {
+                return Err("WASAPI did not drain within its bounded producer pass."
+                    .to_string()
+                    .into());
             }
         }
         Ok(())
     }
     fn poll(&mut self, output: &Output) -> Result<(), Failure> {
         let ingress = wasapi::now()?;
-        for producer in &mut self.producers {
-            producer.observation = producer.endpoint.observe()?;
+        for (index, producer) in self.producers.iter_mut().enumerate() {
+            producer.observation = match producer.endpoint.observe() {
+                Ok(observation) => observation,
+                Err(error) => return Err(self.source_failure(index, error.into(), output)),
+            };
             producer.device_position = producer.observation.position;
         }
         self.packets(output)?;
@@ -165,21 +197,27 @@ impl Session {
                 .observation
                 .ready(producer.endpoint.source, self.floor, producer.packet_seen)
         });
-        if matches!(self.phase, Phase::Starting | Phase::Resuming) {
-            if !ready {
-                if Instant::now() >= self.ready_deadline {
-                    let observations = self.producers.iter().map(|producer| format!(
+        let starting = matches!(self.phase, Phase::Starting | Phase::Resuming);
+        if starting && !ready {
+            if Instant::now() >= self.ready_deadline {
+                let observations = self.producers.iter().map(|producer| format!(
                         "{}: HRESULT 0x{:08x}, device_position={}, qpc_100ns={}, packet_seen={}",
                         producer.endpoint.source.name(), producer.observation.hresult as u32,
                         producer.observation.position, producer.observation.ticks, producer.packet_seen,
                     )).collect::<Vec<_>>().join("; ");
-                    return Err(format!("Capture did not observe fresh microphone/loopback producer state within five seconds; check Windows audio devices and microphone privacy. Last producer observations: {observations}").into());
-                }
-                return Ok(());
+                return Err(format!("Capture did not observe fresh microphone/loopback producer state within five seconds; check Windows audio devices and microphone privacy. Last producer observations: {observations}").into());
             }
-            for producer in &self.producers {
-                producer.endpoint.verify_route()?;
-            }
+            return Ok(());
+        }
+        // Start/Resume and their first fence describe this same drained observation.
+        // Check the route before publishing either, once per source and observation.
+        if !starting && Instant::now() < self.next_fence {
+            return Ok(());
+        }
+        for producer in &mut self.producers {
+            producer.endpoint.verify_route()?;
+        }
+        if starting {
             let phase = if self.phase == Phase::Starting {
                 "after_start"
             } else {
@@ -194,28 +232,22 @@ impl Session {
             output.batch(events)?;
             self.phase = Phase::Recording;
         }
-        if Instant::now() >= self.next_fence {
-            for producer in &self.producers {
-                producer.endpoint.verify_route()?;
-            }
-            let observed = self
-                .producers
-                .iter()
-                .map(|producer| producer.observation.ticks)
-                .min()
-                .unwrap_or(ingress)
-                .min(ingress);
-            output.event(self.progress.fence(self.clock.at(observed), ready)?)?;
-            self.next_fence = Instant::now() + Duration::from_millis(250);
-        }
+        let observed = self
+            .producers
+            .iter()
+            .map(|producer| producer.observation.ticks)
+            .min()
+            .unwrap_or(ingress)
+            .min(ingress);
+        output.event(self.progress.fence(self.clock.at(observed), ready)?)?;
+        self.next_fence = Instant::now() + Duration::from_millis(250);
         Ok(())
     }
     fn pause(&mut self, output: &Output) -> Result<(), Failure> {
         if self.phase == Phase::Paused {
             return Ok(());
         }
-        self.stop_producers()?;
-        self.packets(output)?;
+        self.stop_and_drain(output)?;
         let now = wasapi::now()?;
         self.clock.pause(now);
         let mut events = std::mem::take(&mut self.pending);
@@ -228,7 +260,7 @@ impl Session {
         if self.phase != Phase::Paused {
             return Ok(());
         }
-        for producer in &self.producers {
+        for producer in &mut self.producers {
             producer.endpoint.verify_route()?;
         }
         let floor = wasapi::now()?;
@@ -246,9 +278,8 @@ impl Session {
         Ok(())
     }
     fn stop(&mut self, output: &Output) -> Result<(), Failure> {
-        self.stop_producers()?;
         if self.phase != Phase::Paused {
-            self.packets(output)?;
+            self.stop_and_drain(output)?;
         }
         let mut events = std::mem::take(&mut self.pending);
         events.push_back(json!({"type":"stopped","time":self.clock.at(wasapi::now()?)}));
@@ -311,10 +342,10 @@ pub fn run(commands: Receiver<Input>) -> Result<(), String> {
                 Ok(Input::Error(error)) => return Err(error.into()),
                 Err(RecvTimeoutError::Timeout) => (),
             }
-            if let Some(session) = &mut session {
-                if session.phase != Phase::Paused {
-                    session.poll(&output)?;
-                }
+            if let Some(session) = &mut session
+                && session.phase != Phase::Paused
+            {
+                session.poll(&output)?;
             }
         }
     })();

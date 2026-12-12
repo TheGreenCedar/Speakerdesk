@@ -1,3 +1,4 @@
+use crate::diagnostics::Trace;
 use crate::protocol::{ProducerClock, Source, TICKS_PER_SECOND, render_refill_frames};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -259,7 +260,7 @@ pub struct Endpoint {
     capacity: u32,
     running: bool,
     seen_packet: bool,
-    diagnostics: bool,
+    diagnostics: Option<Trace>,
     clock_diagnostics: u8,
     packet_diagnosed: bool,
 }
@@ -388,13 +389,24 @@ impl Endpoint {
                 running: false,
                 seen_packet: false,
                 diagnostics: std::env::var("SPEAKERDESK_WASAPI_DIAGNOSTICS")
-                    .is_ok_and(|value| value == "1"),
+                    .is_ok_and(|value| value == "1")
+                    .then(Trace::default),
                 clock_diagnostics: 0,
                 packet_diagnosed: false,
             })
         }
     }
-    pub fn verify_route(&self) -> Result<(), String> {
+    pub fn verify_route(&mut self) -> Result<(), String> {
+        let Some(start) = self.diagnostics.as_ref().and_then(|_| now().ok()) else {
+            return self.check_route();
+        };
+        let result = self.check_route();
+        if let (Some(trace), Ok(end)) = (&mut self.diagnostics, now()) {
+            trace.route(start, end, result.is_ok());
+        }
+        result
+    }
+    fn check_route(&self) -> Result<(), String> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -455,13 +467,13 @@ impl Endpoint {
         }
         self.running = true;
         self.seen_packet = false;
-        if let Some(render) = &mut self.silent_render {
-            if let Err(error) = render.start(resume) {
-                return Err(match self.stop() {
-                    Ok(()) => error,
-                    Err(cleanup) => format!("{error}; {cleanup}"),
-                });
-            }
+        if let Some(render) = &mut self.silent_render
+            && let Err(error) = render.start(resume)
+        {
+            return Err(match self.stop() {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; {cleanup}"),
+            });
         }
         Ok(())
     }
@@ -473,10 +485,10 @@ impl Endpoint {
                 Err(error) => errors.push(failure("Stop WASAPI capture stream", error)),
             }
         }
-        if let Some(render) = &mut self.silent_render {
-            if let Err(error) = render.stop() {
-                errors.push(error);
-            }
+        if let Some(render) = &mut self.silent_render
+            && let Err(error) = render.stop()
+        {
+            errors.push(error);
         }
         if errors.is_empty() {
             Ok(())
@@ -509,7 +521,7 @@ impl Endpoint {
                 &mut position,
                 &mut ticks,
             );
-            if self.diagnostics && self.clock_diagnostics == 0 {
+            if self.diagnostics.is_some() && self.clock_diagnostics == 0 {
                 self.clock_diagnostics += 1;
                 eprintln!(
                     "{}",
@@ -553,7 +565,10 @@ impl Endpoint {
                 &mut position,
                 &mut ticks,
             );
-            if self.diagnostics && !self.packet_diagnosed && (frames != 0 || status.is_err()) {
+            if self.diagnostics.is_some()
+                && !self.packet_diagnosed
+                && (frames != 0 || status.is_err())
+            {
                 self.packet_diagnosed = true;
                 eprintln!(
                     "{}",
@@ -605,6 +620,11 @@ impl Endpoint {
                 .capture
                 .ReleaseBuffer(frames)
                 .map_err(|error| failure("Release WASAPI capture packet", error));
+            if let Some(trace) = &mut self.diagnostics
+                && let Ok(read) = now()
+            {
+                trace.packet(read, ticks, position, frames, flags);
+            }
             match copied {
                 Ok(mut packet) => {
                     if let Err(error) = release {
@@ -621,5 +641,14 @@ impl Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         let _ = self.stop();
+        if let Some(trace) = &self.diagnostics {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                json!({
+                    "type": "wasapi_timing", "source": self.source.name(), "trace": trace,
+                })
+            );
+        }
     }
 }

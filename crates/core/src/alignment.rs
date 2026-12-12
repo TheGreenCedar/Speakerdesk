@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use unicode_general_category::get_general_category;
 use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 
+mod nano;
 #[cfg(test)]
 mod timing_replay;
 #[cfg(test)]
@@ -207,7 +208,7 @@ fn attach_through(segment: &mut crate::document::Segment, alignment: Value, anch
             timing_unit_policy_id: Some(TIMING_UNIT_POLICY_ID.into()),
             provider_id: Some(descriptor.provider_id.into()),
             provider_identity_sha256: Some(descriptor.provider_identity_sha256.into()),
-            normalization_policy_id: Some(NORMALIZATION_POLICY_ID.into()),
+            normalization_policy_id: Some(descriptor.normalization.into()),
             words,
         }),
         speaker_activity: Some(activity.clone()),
@@ -238,13 +239,17 @@ fn attach_through(segment: &mut crate::document::Segment, alignment: Value, anch
         "text_sha256":sha256_hex(segment.text.as_bytes()),"audio_anchor":anchor,"activity_sha256":sha256_hex(activity_json.as_bytes()),"turns_sha256":sha256_hex(turns_json.as_bytes()),
         "method":"ctc_units_temporal_nvidia_v3","transition_margin_samples":4000,"uncertainty_policy":"emission_inside_activity_no_competing_owner_in_margin",
         "model_sha256":descriptor.model_sha256,"calibration_id":alignment["score_calibration_id"],"frame_calibration_id":alignment["frame_calibration_id"],
-        "timing_unit_policy_id":TIMING_UNIT_POLICY_ID,"provider_id":descriptor.provider_id,"provider_identity_sha256":descriptor.provider_identity_sha256,"normalization_policy_id":NORMALIZATION_POLICY_ID}),
+        "timing_unit_policy_id":TIMING_UNIT_POLICY_ID,"provider_id":descriptor.provider_id,"provider_identity_sha256":descriptor.provider_identity_sha256,"normalization_policy_id":descriptor.normalization}),
     );
 }
 
-pub struct Vocabulary {
-    tokens: Vec<String>,
-    lookup: HashMap<char, i32>,
+pub enum Vocabulary {
+    /// The recognizer owns both tokenization and alignment.
+    Nano,
+    Ctc {
+        tokens: Vec<String>,
+        lookup: HashMap<char, i32>,
+    },
 }
 impl Vocabulary {
     pub fn parse(contents: &str) -> Result<Self, String> {
@@ -279,7 +284,7 @@ impl Vocabulary {
                 chars.next().is_none().then_some((c, id as i32))
             })
             .collect();
-        Ok(Self { tokens, lookup })
+        Ok(Self::Ctc { tokens, lookup })
     }
 
     pub fn align<M: Models + ?Sized>(
@@ -300,6 +305,9 @@ impl Vocabulary {
                 "invalid supplied-text audio range",
                 false,
             ));
+        }
+        if matches!(self, Self::Nano) {
+            return nano::align(models, pcm, text, start, language);
         }
         let prepared = self
             .prepare(text, language)
@@ -335,6 +343,9 @@ impl Vocabulary {
     ) -> bool {
         if pcm.is_empty() || pcm.len() > MAX_SAMPLES || pcm.iter().any(|v| !v.is_finite()) {
             return false;
+        }
+        if matches!(self, Self::Nano) {
+            return nano::matches_input(alignment, pcm, text, start, language);
         }
         let Ok(prepared) = self.prepare(text, language) else {
             return false;
@@ -421,6 +432,9 @@ impl Vocabulary {
         if raw.len() > 4096 || !languages::is_supported(language) {
             return Err("unsupported supplied-text timing request".into());
         }
+        let Self::Ctc { lookup, .. } = self else {
+            return Err("not a CTC vocabulary".into());
+        };
         let mut targets: Vec<Target> = Vec::new();
         let mut unsupported = Vec::new();
         let mut aliases = Vec::new();
@@ -461,14 +475,14 @@ impl Vocabulary {
             } else if category == b'P' {
                 continue;
             }
-            if !self.lookup.contains_key(&c) {
+            if !lookup.contains_key(&c) {
                 let lower: Vec<char> = c.to_lowercase().collect();
-                if lower.len() == 1 && lower[0] != c && self.lookup.contains_key(&lower[0]) {
+                if lower.len() == 1 && lower[0] != c && lookup.contains_key(&lower[0]) {
                     c = lower[0];
                     aliases.push(json!({"start_char":a,"end_char":b,"raw_text":slice(&raw,a,b),"acoustic_token":c.to_string(),"kind":"supported_single_character_lowercase_alias"}));
                 }
             }
-            if let Some(&id) = self.lookup.get(&c) {
+            if let Some(&id) = lookup.get(&c) {
                 targets.push(Target {
                     id,
                     character: c,
@@ -500,6 +514,9 @@ impl Vocabulary {
     }
 
     fn materialize(&self, p: &Prepared, scores: &CtcScoresOut, result: &mut Value) {
+        let Self::Ctc { tokens, .. } = self else {
+            return;
+        };
         let frames = scores.valid_frames as usize;
         let width = scores.token_ids.len();
         let n = (result["audio_anchor"]["end_sample"].as_i64().unwrap()
@@ -524,7 +541,7 @@ impl Vocabulary {
             || scores
                 .token_ids
                 .iter()
-                .any(|id| *id < 0 || *id as usize >= self.tokens.len())
+                .any(|id| *id < 0 || *id as usize >= tokens.len())
             || p.targets.iter().any(|t| !columns.contains_key(&t.id))
             || scores.gathered.iter().any(|v| !v.is_finite() || *v > 0.)
             || scores
@@ -559,7 +576,7 @@ impl Vocabulary {
             scores
                 .token_ids
                 .iter()
-                .map(|id| self.tokens[*id as usize].clone())
+                .map(|id| tokens[*id as usize].clone())
                 .collect(),
         );
         config.blank = blank;
@@ -598,7 +615,7 @@ impl Vocabulary {
             };
             let score = matrix[frame][columns[&target.id]];
             let repeated = separators.get(&i).is_none_or(|position| {
-                frame_at(*position, &self.tokens[0]).is_some_and(|b| {
+                frame_at(*position, &tokens[0]).is_some_and(|b| {
                     previous.is_some_and(|last| last < b)
                         && b < frame
                         && matrix[b][blank as usize] >= -20.
@@ -755,7 +772,7 @@ pub(crate) fn descriptor_for_alignment(alignment: &Value) -> Option<&'static Des
         && alignment["provider_identity_sha256"] == descriptor.provider_identity_sha256
         && alignment["frame_calibration_id"] == calibration
         && alignment["score_calibration_id"] == calibration
-        && alignment["normalization_policy_id"] == NORMALIZATION_POLICY_ID
+        && alignment["normalization_policy_id"] == descriptor.normalization
         && alignment["timing_unit_policy_id"] == TIMING_UNIT_POLICY_ID)
         .then_some(descriptor)
 }
@@ -833,7 +850,7 @@ pub(crate) mod tests {
                 (text.chars().count() == 1).then(|| (text.chars().next().unwrap(), *id))
             })
             .collect();
-        let vocabulary = Vocabulary { tokens, lookup };
+        let vocabulary = Vocabulary::Ctc { tokens, lookup };
         let prepared = vocabulary
             .prepare(
                 case["text"].as_str().unwrap(),

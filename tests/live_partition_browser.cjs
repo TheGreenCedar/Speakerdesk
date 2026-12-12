@@ -64,7 +64,18 @@ async function main(){
         Object.assign(row,request.changes);row.machine_revision++;row.refinement_state='edited';job.revision++;send({segment:row,revision:job.revision});return;
       }
       if(url.pathname.endsWith('/identity-suggestions')){send({suggestions:[]});return;}
-      if(url.pathname.endsWith('/audio')){res.setHeader('Content-Type','audio/wav');res.end(pcm);return;}
+      if(url.pathname.endsWith('/audio')){
+        // Serve byte ranges like the desktop host. Without them Chrome can
+        // silently start at zero and eventually play its way to the test time.
+        res.setHeader('Content-Type','audio/wav');
+        res.setHeader('Accept-Ranges','bytes');
+        const bytes=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+        if(!bytes){res.end(pcm);return;}
+        const start=Number(bytes[1]),end=Math.min(Number(bytes[2] || pcm.length-1),pcm.length-1);
+        if(start>end){res.writeHead(416,{'Content-Range':'bytes */'+pcm.length});res.end();return;}
+        res.writeHead(206,{'Content-Range':`bytes ${start}-${end}/${pcm.length}`,'Content-Length':end-start+1});
+        res.end(pcm.subarray(start,end+1));return;
+      }
       if(url.pathname==='/api/setup'){send({models:[],status:'ready',ready:true,core_ready:true,supported:true,total_bytes:0,downloaded_bytes:0,voice:{available:false,enabled:false,status:'ready',message:'Synthetic fixture'}});return;}
       res.statusCode=404;send({error:'Synthetic fixture route unavailable'});
     }catch(error){res.statusCode=500;res.end(JSON.stringify({error:error.message}));}
@@ -134,7 +145,9 @@ async function main(){
       }
       job.status='ready';job.refinement_status='complete';job.revision++;await evaluate(`select('${jid}')`);
       await send('Runtime.evaluate',{expression:"$('segments').children[1].querySelector('.seek').click()",userGesture:true});
-      await wait("!$('player').paused && $('player').currentTime>=10");assert.deepEqual(errors,[]);
+      await wait("!$('player').paused && $('player').readyState>=2 && !$('player').seeking");
+      assert.equal(await evaluate("$('player').currentTime>=10 && $('player').currentTime<12 && $('segments').children[1].classList.contains('playing')"),true,'Jump directly to the second passage and highlight it');
+      assert.deepEqual(errors,[]);
       await writeFile(join(output,'hover-layout-report.json'),JSON.stringify({source,measurements,failures,pageErrors:errors},null,2));
       assert.deepEqual(failures,[]);console.log(JSON.stringify({cases:measurements.length,failures,pageErrors:errors}));return;
     }
@@ -193,8 +206,13 @@ async function main(){
       assert(!String(await evaluate("$('model-status').textContent")).startsWith('Could not'),await evaluate("$('model-error').textContent"));
       for(const width of [1280,760]) {
         await send('Emulation.setDeviceMetricsOverride',{width,height:800,deviceScaleFactor:1,mobile:false});
+        assert.equal(await evaluate("$('model-list').checkVisibility()"),false);
+        assert.match(await evaluate("$('model-status').textContent"),/Voice separation/);
+        await evaluate("$('model-details').click()");
+        assert.equal(await evaluate("$('model-list').checkVisibility()"),true);
         const placement=await evaluate(`(()=>{const b=$('install-models'),view=document.querySelector('.settings-card');return {button:b.textContent,error:$('model-error').textContent,retryVisible:b.getBoundingClientRect().bottom<=view.getBoundingClientRect().bottom,retryBeforeExplanation:b.getBoundingClientRect().bottom<=$('model-list').getBoundingClientRect().top,genericHidden:b.hidden,overflow:document.body.scrollWidth>innerWidth};})()`);
         assert.equal(placement.button,'Retry setup');assert.match(placement.error,/Connection interrupted/);assert.equal(placement.retryVisible,true);assert.equal(placement.retryBeforeExplanation,true);assert.equal(placement.genericHidden,false);assert.equal(placement.overflow,false);
+        await evaluate("$('model-details').click()");
         measurements.push({width,...placement});await screenshot(`overlap-setup-${width}.png`);
       }
       await evaluate("$('install-models').click()");await wait('retryRoutes.length===1');assert.deepEqual(await evaluate('retryRoutes'),['/api/setup']);checks.push('Visible required-model setup retry above explanation at desktop and narrow widths');
