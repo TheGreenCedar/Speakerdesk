@@ -376,7 +376,23 @@ jobs:
               if (!($tree | Where-Object { $_.ParentProcessId -eq $app.Id -and $_.ExecutablePath -eq $exe })) {
                   throw 'Expected installed child host is missing.'
               }
-              if (!$app.CloseMainWindow() -or !$app.WaitForExit(45000) -or $app.ExitCode -ne 0) { throw 'Normal shutdown failed.' }
+              # The automatic restart is discovered by PID, not launched by this observer.
+              # Retain its actual OS handle before requesting shutdown so we can still
+              # query the process after its window and the process table entry disappear.
+              $handle = $app.Handle
+              if ($handle -eq [IntPtr]::Zero) { throw 'No handle for observed app.' }
+              $app.Refresh()
+              Save-Observation "$Phase request normal close"
+              if (!$app.CloseMainWindow()) { throw 'Normal close was not accepted.' }
+              Save-Observation "$Phase wait for exit"
+              if (!$app.WaitForExit(45000)) { throw 'App did not exit within 45 seconds.' }
+              Save-Observation "$Phase read process exit status"
+              [uint32]$code = 0
+              if (![SpeakerdeskQA.ObservedProcess]::GetExitCodeProcess($handle, [ref]$code)) { throw 'Could not query exit code.' }
+              $obs.last_process_exit = @{pid=$app.Id; native_status=$code; managed_status=$app.ExitCode}
+              Save-Observation "$Phase confirm exit status"
+              if ($code -ne 0 -or ($null -ne $app.ExitCode -and $app.ExitCode -ne $code)) { throw 'Nonzero or conflicting exit code.' }
+              Save-Observation "$Phase check child shutdown"
               [void](Wait-Until {
                   $running = Get-CimInstance Win32_Process -Property ProcessId,CreationDate,ExecutablePath
                   foreach ($p in $running) {
@@ -386,7 +402,7 @@ jobs:
                   }
                   return $true
               })
-              Record-Event "$Phase shutdown" @{pid=$app.Id; exit_code=$app.ExitCode; owned_processes=$tree.Count; remaining=0}
+              Record-Event "$Phase shutdown" @{pid=$app.Id; exit_code=$code; owned_processes=$tree.Count; remaining=0}
           }
           '@
           [IO.File]::WriteAllText("$folder\Installed-Checks.ps1", $body, [Text.UTF8Encoding]::new($false))
@@ -454,6 +470,7 @@ jobs:
               $person = 'QA Person ' + $user.Substring(4)
               Add-Type -AssemblyName UIAutomationClient
               Add-Type -AssemblyName UIAutomationTypes
+              Add-Type -Name ObservedProcess -Namespace SpeakerdeskQA -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeProcess(System.IntPtr handle, out uint code);'
               $directory = Install-Candidate 'prior'
               $exe = "$directory\speakerdesk.exe"
               $app = Open-Prior 'save'
