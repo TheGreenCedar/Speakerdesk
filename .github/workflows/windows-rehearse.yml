@@ -80,7 +80,11 @@ jobs:
             }
           }
       - name: Observe all packaging hooks without signing or cloud authentication
+        shell: powershell
         run: |
+          # Tauri invokes powershell.exe. Use its native module path for all hook processes.
+          powershell.exe -NoProfile -Command "Get-Command Get-FileHash,Get-AuthenticodeSignature -ErrorAction Stop | Select-Object Name,Source"
+          if ($LASTEXITCODE -ne 0) { throw 'Required Windows PowerShell commands unavailable' }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'Missing Visual Studio C++ tools' }
           Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
@@ -108,7 +112,7 @@ jobs:
           $signer = "$PWD\scripts\probe.ps1"
           Set-Content $signer $probe -Encoding ascii
           $hook = @{bundle=@{windows=@{signCommand=@{cmd='powershell.exe';args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$signer,'-Action','Sign','-Path','%1')}}}}
-          Set-Content -Path "$scratch\rehearse.json" -Value ($hook | ConvertTo-Json -Depth 12) -Encoding utf8NoBOM
+          [IO.File]::WriteAllText("$scratch\rehearse.json", ($hook | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
           & $signer -Action Sign -Path "$stage\speakerdesk-capture.exe"
           & $signer -Action Sign -Path "$stage\speakerdesk_echo.dll"
           Push-Location desktop
