@@ -1,0 +1,766 @@
+name: Windows production app update
+on:
+  push:
+    branches: [codex/windows-cloud-build-080]
+    paths: [.github/workflows/windows-update.yml]
+permissions: {}
+jobs:
+  verify-update:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Prepare Invoke-HostedUpdate.ps1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
+          New-Item -Path $folder -ItemType Directory | Out-Null
+          $body = @'
+          # Run under 64-bit Windows PowerShell 5.1 on a disposable GitHub-hosted Windows job.
+          [CmdletBinding()]
+          param(
+              [Parameter(Mandatory)][string]$Candidate,
+              [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$ManifestSHA256,
+              [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit,
+              [Parameter(Mandatory)][string]$TargetManifest,
+              [Parameter(Mandatory)][string]$Proof
+          )
+          Set-StrictMode -Version Latest
+          $Version = '0.8.0'
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:SDQA_HOST_TYPE -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:GITHUB_RUN_ID -or
+              ![Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') {
+              throw 'Requires Windows PowerShell in an ephemeral GitHub-hosted Windows x64 job.'
+          }
+          $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Cannot create disposable QA account.' }
+          if (Test-Path -LiteralPath $Proof) { throw 'Proof directory must be new.' }
+          $Proof = (New-Item -ItemType Directory -Path $Proof).FullName
+          $nonce = [guid]::NewGuid().ToString('N').Substring(0,12)
+          $name = 'sdqa' + $nonce
+          $stage = Join-Path $env:ProgramData ('SDQA-' + $nonce)
+          $stageCreated = $false
+          $account = $null
+          $proc = $null
+          $secret = $null
+          $status = [ordered]@{passed=$false; stage='input validation'; version=$Version; run=$env:GITHUB_RUN_ID
+              attempt=$env:GITHUB_RUN_ATTEMPT; image=$env:ImageVersion; account_created=$false; account_removed=$false
+              profile_removed=$false; stage_removed=$false; manifest_sha256=$ManifestSHA256; source_commit=$SourceCommit}
+          function Save-Status {
+              [IO.File]::WriteAllText("$Proof\runner.json", ($status | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+          }
+          function Read-ProfilePath {
+              $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($account.SID.Value)"
+              if (Test-Path -LiteralPath $key) {
+                  $profileDir = (Get-ItemProperty -LiteralPath $key -Name ProfileImagePath).ProfileImagePath
+                  if ($profileDir -ne "$env:SystemDrive\Users\$name") { throw 'Unexpected account profile path.' }
+                  return $profileDir
+              }
+          }
+          function Collect-Report {
+              $profileDir = Read-ProfilePath
+              if (!$profileDir) { return }
+              $file = Join-Path $profileDir 'speakerdesk-observations.json'
+              if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return }
+              $item = Get-Item -LiteralPath $file -Force
+              if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 131072) {
+                  throw 'Unexpected child report.'
+              }
+              $bytes = [IO.File]::ReadAllBytes($file)
+              $observed = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+              [IO.File]::WriteAllBytes("$Proof\app-update.json", $bytes)
+              return $observed
+          }
+          try {
+              $prior = Join-Path $Candidate 'artifact-manifest.json'
+              $installer = Join-Path $Candidate 'Speakerdesk_0.7.9_x64-setup.exe'
+              if ((Get-FileHash -LiteralPath $prior).Hash -ne '872aab7ee1326bfd4d6ac6de4b89bc707300606523ca58c1bb64df82b7a32052' -or
+                  (Get-FileHash -LiteralPath $installer).Hash -ne 'c070a5b03c5a09766ff51c4978995555694b41e99909bf85a9d3c0a82afdc2bd') {
+                  throw 'Official signed 0.7.9 candidate mismatch.'
+              }
+              if ((Get-FileHash -LiteralPath $TargetManifest).Hash -ne $ManifestSHA256) { throw 'Target manifest digest mismatch.' }
+              $m = Get-Content -LiteralPath $TargetManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+              $exeName = 'Speakerdesk_0.8.0_x64-setup.exe'
+              if ($m.version -cne $Version -or $m.source_commit -cne $SourceCommit -or $m.platform -cne 'windows-x86_64' -or
+                  $m.source_dirty -isnot [bool] -or $m.source_dirty -or $m.authenticode_status -cne 'Valid' -or
+                  $m.signing.kind -cne 'azure-artifact-signing' -or $m.signing.payloads_observed_at_hook -ne $true -or
+                  $m.installer.name -cne $exeName -or $m.installer.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                  $m.installer.bytes -le 0 -or $m.installer.bytes -gt 268435456 -or
+                  $m.updater_signature.filename -cne $exeName -or $m.updater_signature.verified -ne $true -or
+                  $m.updater_signature.require_signed_version -ne $true -or !$m.updater_signature.signature -or
+                  ('fixture' -in $m.PSObject.Properties.Name) -or ('qualification_fixture' -in $m.PSObject.Properties.Name)) {
+                  throw 'Expected the finalized signed target manifest.'
+              }
+              $status.stage = 'verify production feed'
+              Save-Status
+              $url = 'https://rootandruntime.com/downloads/speakerdesk/updater/windows-x86_64/latest.json'
+              $feedFile = Join-Path $Proof 'production-feed.json'
+              Invoke-WebRequest -UseBasicParsing -Uri $url -MaximumRedirection 0 -TimeoutSec 30 -OutFile $feedFile
+              $feedBytes = [IO.File]::ReadAllBytes($feedFile)
+              if (!$feedBytes.Length) { throw 'No production Windows feed.' }
+              $feed = [Text.Encoding]::UTF8.GetString($feedBytes) | ConvertFrom-Json
+              $entry = $feed.platforms.'windows-x86_64'
+              if ($feed.version -cne $Version -or $entry.signature -cne $m.updater_signature.signature -or
+                  $entry.url -cne "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.0/$exeName") {
+                  throw 'Live offer differs from approved target.'
+              }
+              $status.feed_url = $url
+              $status.download_url = $entry.url
+              $status.feed_sha256 = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($feedBytes)).Replace('-','').ToLowerInvariant()
+              $status.feed_signature_matches = $true
+              $status.stage = 'stage signed inputs'
+              New-Item -ItemType Directory -Path $stage | Out-Null
+              $stageCreated = $true
+              Copy-Item -LiteralPath $prior,$installer,"$PSScriptRoot\Observe-Update.ps1","$PSScriptRoot\Installed-Checks.ps1" -Destination $stage
+              Copy-Item -LiteralPath $TargetManifest -Destination "$stage\approved-target.json"
+              $status.stage = 'create disposable local user'
+              Save-Status
+              # The random logon secret exists in process memory only. No group additions,
+              # policy changes, scheduled tasks, persistent passwords or remote sessions.
+              $secret = [Security.SecureString]::new()
+              $entropy = [byte[]]::new(40)
+              $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+              try {
+                  $rng.GetBytes($entropy)
+                  $alphabets = @('ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz','0123456789','!#%+-=')
+                  for ($i=0; $i -lt $entropy.Length; $i++) {
+                      $alphabet = $alphabets[$i % 4]
+                      $secret.AppendChar($alphabet[$entropy[$i] % $alphabet.Length])
+                  }
+                  $secret.MakeReadOnly()
+              } finally { $rng.Dispose(); [Array]::Clear($entropy,0,$entropy.Length) }
+              $account = New-LocalUser -Name $name -Password $secret -AccountExpires (Get-Date).AddHours(1)
+              $status.account_created = $true
+              $status.stage = 'launch standard user'
+              Save-Status
+              # Use a new logon/profile. Leave ProcessStartInfo.EnvironmentVariables unset
+              # so Windows builds the child environment for the new user.
+              $start = [Diagnostics.ProcessStartInfo]::new()
+              $start.UseShellExecute = $false
+              $start.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+              $start.Arguments = '-NoLogo -NonInteractive -NoProfile -STA -ExecutionPolicy RemoteSigned -File "' +
+                  "$stage\Observe-Update.ps1" + '" -ExpectedSID ' + $account.SID.Value + ' -ManifestSHA256 ' + $ManifestSHA256
+              $start.WorkingDirectory = $stage
+              $start.Domain = $env:COMPUTERNAME
+              $start.UserName = $name
+              $start.LoadUserProfile = $true
+              $start.Password = $secret
+              $proc = [Diagnostics.Process]::Start($start)
+              $secret.Dispose()
+              $secret = $null
+              $status.stage = 'standard user observation'
+              Save-Status
+              if (!$proc.WaitForExit(720000)) { throw 'Standard user observation exceeded 12 minutes.' }
+              $status.child_exit = $proc.ExitCode
+              $report = Collect-Report
+              if (!$report -or $proc.ExitCode -ne 0 -or $report.passed -ne $true -or $report.standard_user -ne $true -or
+                  $report.artifact_manifest_sha256 -ne $ManifestSHA256 -or $report.installer_sha256 -ne $m.installer.sha256 -or
+                  $report.source_commit -cne $SourceCommit -or $report.version -cne $Version -or
+                  $report.kind -cne 'production-app-driven-update' -or $report.app_driven_update_observed -ne $true) { throw 'Standard user observation did not pass.' }
+              if (!$report.data_preserved -or !$report.save_reopen -or !$report.clean_shutdown -or
+                  !$report.authenticode_verified -or !$report.prior_pid -or !$report.target_pid -or
+                  $report.prior_pid -eq $report.target_pid -or $report.prior_installer_sha256 -cne 'c070a5b03c5a09766ff51c4978995555694b41e99909bf85a9d3c0a82afdc2bd' -or
+                  @($report.installed_payloads.PSObject.Properties).Count -ne @($m.installed_payloads.PSObject.Properties).Count) {
+                  throw 'Incomplete handoff or persistence report.'
+              }
+              foreach ($item in $m.installed_payloads.PSObject.Properties) {
+                  if ($report.installed_payloads.($item.Name) -cne $item.Value) { throw 'Observed target inventory mismatch.' }
+              }
+              $status.stage = 'verified'
+          } catch {
+              $status.error_type = $_.Exception.GetType().Name
+              $status.hresult = $_.Exception.HResult
+              $status.script_line = $_.InvocationInfo.ScriptLineNumber
+              $rootError = $_.Exception.GetBaseException()
+              if ($rootError -is [ComponentModel.Win32Exception]) { $status.native_error = $rootError.NativeErrorCode }
+          } finally {
+              if ($secret) { $secret.Dispose() }
+              if ($account) {
+                  try {
+                      if ($proc -and !$proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) }
+                      if (!(Test-Path "$Proof\app-update.json")) { [void](Collect-Report) }
+                  } catch { $status.collection_failed = $true }
+                  try {
+                      Remove-LocalUser -SID $account.SID
+                      $status.account_removed = !(Get-LocalUser | Where-Object { $_.SID -eq $account.SID })
+                  } catch { $status.removal_failed = $true }
+                  try {
+                      $profileDir = Read-ProfilePath
+                      if ($profileDir) {
+                          $query = "SID='$($account.SID.Value)'"
+                          $limit = (Get-Date).AddSeconds(25)
+                          do {
+                              $local = Get-CimInstance Win32_UserProfile -Filter $query
+                              if (!$local -or !$local.Loaded) { break }
+                              Start-Sleep -Seconds 1
+                          } while ((Get-Date) -lt $limit)
+                          if ($local -and !$local.Loaded -and !$local.Special -and $local.LocalPath -eq $profileDir) {
+                              Remove-CimInstance -InputObject $local
+                          }
+                      }
+                      $status.profile_removed = !(Read-ProfilePath) -and !(Test-Path "$env:SystemDrive\Users\$name")
+                  } catch { $status.profile_cleanup_failed = $true }
+              }
+              if ($stageCreated -and (Test-Path -LiteralPath $stage)) {
+                  try { Remove-Item -LiteralPath $stage -Recurse -Force } catch { $status.stage_cleanup_failed = $true }
+              }
+              $status.stage_removed = !(Test-Path -LiteralPath $stage)
+              $status.passed = $status.stage -eq 'verified' -and $status.account_removed -and $status.profile_removed -and $status.stage_removed
+              Save-Status
+          }
+          if (!$status.passed) { throw "Windows QA incomplete at $($status.stage). See runner.json and any child report." }
+          Write-Output "Official 0.7.9 updated to $Version via the production feed."
+          '@
+          [IO.File]::WriteAllText("$folder\Invoke-HostedUpdate.ps1", $body, [Text.UTF8Encoding]::new($false))
+      - name: Prepare Installed-Checks.ps1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
+          $body = @'
+          # Real installer and UI checks shared with the reviewed 0.7.9 rehearsal.
+          function Save-Observation([string]$Stage) {
+              $obs.stage = $Stage
+              [IO.File]::WriteAllText($output, ($obs | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+          }
+          function Record-Event([string]$Action,$Observation) {
+              $obs.events += [ordered]@{at=[DateTime]::UtcNow.ToString('o'); action=$Action; observation=$Observation}
+              Save-Observation $Action
+          }
+          function Get-Digest([string]$File) {
+              $item = Get-Item -LiteralPath $File -Force
+              if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected regular file.' }
+              return (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          function Confirm-Trust([string]$File,[bool]$Owned) {
+              $trust = Get-AuthenticodeSignature -LiteralPath $File
+              if ($trust.Status -ne 'Valid') { throw 'Invalid Authenticode status.' }
+              $publisher = $trust.SignerCertificate.Subject.Split(',')[0]
+              if ($Owned) {
+                  if ($publisher -cne 'CN=Albert Najjar' -or !$trust.TimeStamperCertificate) { throw 'Wrong publisher or missing timestamp.' }
+              } elseif ($publisher -cnotmatch '^CN=Microsoft (Corporation|Windows|Windows Publisher|Windows Software Compatibility Publisher)$') {
+                  throw 'Wrong Microsoft publisher.'
+              }
+              return @{status='Valid'; publisher=$publisher; timestamped=($null -ne $trust.TimeStamperCertificate)}
+          }
+          function Wait-Until([scriptblock]$Check,[int]$Seconds=30) {
+              $end = [DateTime]::UtcNow.AddSeconds($Seconds)
+              do {
+                  $value = & $Check
+                  if ($value) { return $value }
+                  Start-Sleep -Milliseconds 300
+              } while ([DateTime]::UtcNow -lt $end)
+              throw 'Timed out waiting for native evidence.'
+          }
+          function Confirm-Registration {
+              if (Test-Path $machineKey) { throw 'Machine-wide registration unexpected.' }
+              $reg = Get-ItemProperty -LiteralPath $userKey
+              $dir = $reg.InstallLocation.Trim('"')
+              if (!$dir.StartsWith("$env:LOCALAPPDATA\",[StringComparison]::OrdinalIgnoreCase) -or
+                  $dir -ne [IO.Path]::GetFullPath($dir) -or $reg.UninstallString.Trim('"') -ne "$dir\uninstall.exe" -or
+                  $reg.DisplayVersion -cne $m.version -or $reg.DisplayName -cne 'Speakerdesk' -or
+                  $reg.MainBinaryName -ine 'speakerdesk.exe' -or $reg.CurrentUser -ne '1' -or
+                  (Get-Item -LiteralPath 'HKCU:\Software\speakerdesk\Speakerdesk').GetValue('') -ne $dir) {
+                  throw 'Wrong registration, location or version.'
+              }
+              return $dir
+          }
+          function Install-Candidate([string]$Phase) {
+              if ($m.version -cne '0.7.9' -or $obs.installer_sha256 -cne 'c070a5b03c5a09766ff51c4978995555694b41e99909bf85a9d3c0a82afdc2bd') {
+                  throw 'Only the prior installer may be started by this test.'
+              }
+              Save-Observation "$Phase installer"
+              if ((Test-Path $userKey) -or (Test-Path $machineKey)) { throw 'Not a clean installation.' }
+              if ((Get-Digest $setup) -cne $obs.installer_sha256) { throw 'Installer changed.' }
+              $trust = Confirm-Trust $setup $true
+              $proc = Start-Process -FilePath $setup -ArgumentList '/S','/CurrentUser','/NS' -PassThru
+              if (!$proc.WaitForExit(150000) -or $proc.ExitCode -ne 0) { throw 'NSIS did not complete successfully.' }
+              return Confirm-Installed $Phase $trust $proc.ExitCode
+          }
+          function Confirm-Installed([string]$Phase,$trust,$exitCode) {
+              Save-Observation "$Phase registration"
+              $dir = Confirm-Registration
+              $inventory = [ordered]@{}
+              $signatures = [ordered]@{}
+              $owned = @('speakerdesk.exe','speakerdesk-capture.exe','speakerdesk_echo.dll','uninstall.exe')
+              $items = @(Get-ChildItem -LiteralPath $dir -Recurse -Force)
+              if (@($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0) {
+                  throw 'Unexpected linked file under installation.'
+              }
+              $files = @($items | Where-Object { !$_.PSIsContainer })
+              if ($files.Count -ne @($m.installed_payloads.PSObject.Properties).Count) { throw 'Unexpected installed file count.' }
+              foreach ($file in $files) {
+                  $relative = $file.FullName.Substring($dir.Length + 1).Replace('\','/')
+                  Save-Observation "$Phase verify $relative"
+                  $hash = Get-Digest $file.FullName
+                  if ($relative -cnotin $m.installed_payloads.PSObject.Properties.Name -or
+                      $hash -cne $m.installed_payloads.$relative) { throw 'Installed bytes differ from manifest.' }
+                  $inventory[$relative] = $hash
+                  if ($file.Extension -in @('.exe','.dll')) {
+                      $signatures[$relative] = Confirm-Trust $file.FullName ($relative -in $owned)
+                  }
+              }
+              foreach ($required in $owned) {
+                  if (!$inventory.Contains($required)) { throw 'Missing owned signed file.' }
+              }
+              $cap = Get-Content -LiteralPath "$dir\speakerdesk-capture.exe.capability.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+              if ($cap.helper_sha256 -cne $inventory['speakerdesk-capture.exe']) { throw 'Wrong helper capability binding.' }
+              Save-Observation "$Phase helper self-description"
+              $desc = & "$dir\speakerdesk-capture.exe" --describe | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0 -or $desc.type -cne 'helper_check' -or $desc.capture_started -ne $false -or
+                  $desc.capability_version -cne $cap.capability_version -or $desc.export_contract -cne $cap.export_contract -or
+                  $desc.progress_contract -cne $cap.progress_contract) { throw 'Installed helper self-description failed.' }
+              Record-Event $Phase ([ordered]@{scope='HKCU'; location=$dir.Substring($env:LOCALAPPDATA.Length)
+                  version=$m.version; exit_code=$exitCode; installer=$trust; installed_payloads=$inventory
+                  signatures=$signatures; helper_describe_no_capture=$true})
+              $obs.installed_payloads = $inventory
+              $obs.authenticode_verified = $true
+              return $dir
+          }
+          function Find-Control([string]$Text,[switch]$ByName,[int]$Timeout=45) {
+              Save-Observation "UI $Text"
+              $root = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+              $property = if ($ByName) { [Windows.Automation.AutomationElement]::NameProperty }
+                          else { [Windows.Automation.AutomationElement]::AutomationIdProperty }
+              $scope = [Windows.Automation.TreeScope]::Descendants
+              $condition = [Windows.Automation.PropertyCondition]::new($property,$Text)
+              return Wait-Until {
+                  if ($app.HasExited) { throw 'Application exited unexpectedly.' }
+                  return $root.FindFirst($scope,$condition)
+              } $Timeout
+          }
+          function Invoke-Button($Control) {
+              if (!$Control.Current.IsEnabled) { throw 'Control is disabled.' }
+              $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+          }
+          function Get-ValuePattern($Control) {
+              return $Control.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+          }
+          function Open-Prior([string]$Phase) {
+              if ($m.version -cne '0.7.9') { throw 'Manual target launch forbidden.' }
+              Save-Observation "$Phase launch"
+              if ((Confirm-Registration) -ne $directory -or (Get-Digest $exe) -cne $obs.installed_payloads['speakerdesk.exe']) {
+                  throw 'Running copy differs.'
+              }
+              $app = Start-Process -FilePath $exe -WorkingDirectory $directory -PassThru
+              [void](Wait-Until {
+                  $app.Refresh()
+                  if ($app.HasExited) { throw 'Signed app exited at startup.' }
+                  return $app.MainWindowHandle -ne [IntPtr]::Zero
+              } 60)
+              if ($app.Path -ne $exe -or $app.SessionId -ne $obs.session_id) { throw 'Wrong application instance.' }
+              Record-Event "$Phase launch" @{pid=$app.Id; window=$true}
+              return $app
+          }
+          function Confirm-Person([string]$Phase,[switch]$Create) {
+              Invoke-Button (Find-Control 'people-toggle')
+              if ($Create) {
+                  (Get-ValuePattern (Find-Control 'person-name')).SetValue($person)
+                  Invoke-Button (Find-Control 'Add person' -ByName)
+              }
+              $saved = Get-ValuePattern (Find-Control "Saved name for $person" -ByName)
+              if ($saved.Current.Value -cne $person) { throw 'Saved synthetic person did not match.' }
+              Invoke-Button (Find-Control 'people-close')
+              Record-Event "$Phase person readback" @{name=$person}
+          }
+          function Close-ObservedApp([string]$Phase) {
+              Save-Observation "$Phase clean shutdown"
+              $owned = @($app.Id)
+              $processes = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath)
+              do {
+                  $extra = @($processes | Where-Object { $_.ParentProcessId -in $owned -and $_.ProcessId -notin $owned })
+                  foreach ($descendant in $extra) { $owned += $descendant.ProcessId }
+              } while ($extra.Count -gt 0)
+              $tree = @($processes | Where-Object { $_.ProcessId -in $owned })
+              if (!($tree | Where-Object { $_.ParentProcessId -eq $app.Id -and $_.ExecutablePath -eq $exe })) {
+                  throw 'Expected installed child host is missing.'
+              }
+              if (!$app.CloseMainWindow() -or !$app.WaitForExit(45000) -or $app.ExitCode -ne 0) { throw 'Normal shutdown failed.' }
+              [void](Wait-Until {
+                  $running = Get-CimInstance Win32_Process -Property ProcessId,CreationDate,ExecutablePath
+                  foreach ($p in $running) {
+                      if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith("$directory\",[StringComparison]::OrdinalIgnoreCase)) { return $false }
+                      if ($p.ProcessId -in $owned -and ($tree | Where-Object {
+                          $_.ProcessId -eq $p.ProcessId -and $_.CreationDate -eq $p.CreationDate })) { return $false }
+                  }
+                  return $true
+              })
+              Record-Event "$Phase shutdown" @{pid=$app.Id; exit_code=$app.ExitCode; owned_processes=$tree.Count; remaining=0}
+          }
+          '@
+          [IO.File]::WriteAllText("$folder\Installed-Checks.ps1", $body, [Text.UTF8Encoding]::new($false))
+      - name: Prepare Observe-Update.ps1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
+          $body = @'
+          # Invoked only by Invoke-HostedUpdate.ps1 inside a fresh, disposable Windows user profile.
+          [CmdletBinding()]
+          param(
+              [Parameter(Mandatory)][ValidatePattern('^S-1-5-21-(\d+-){3}\d+$')][string]$ExpectedSID,
+              [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$ManifestSHA256
+          )
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $profileDir = [Environment]::GetFolderPath('UserProfile')
+          $user = [Environment]::UserName
+          if ($identity.User.Value -ne $ExpectedSID -or $user -notmatch '^sdqa[a-f0-9]{12}$' -or
+              $profileDir -ne "$env:SystemDrive\Users\$user" -or $PSScriptRoot -ne "$env:ProgramData\SDQA-$($user.Substring(4))") {
+              throw 'Expected fresh QA identity and profile.'
+          }
+          $output = Join-Path $profileDir 'speakerdesk-observations.json'
+          if (Test-Path $output) { throw 'Refusing to overwrite observations.' }
+          $obs = [ordered]@{
+              kind='production-app-driven-update'; passed=$false; stage='identity'; standard_user=$false
+              session_id=[Diagnostics.Process]::GetCurrentProcess().SessionId; authenticode_verified=$false
+              save_reopen=$false; clean_shutdown=$false; data_preserved=$false
+              app_driven_update_observed=$false; capture_tested=$false; models_tested=$false
+              artifact_manifest_sha256=$ManifestSHA256; events=@()
+          }
+
+          . "$PSScriptRoot\Installed-Checks.ps1"
+
+          try {
+              Save-Observation 'profile isolation'
+              $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+              if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+                  $env:USERPROFILE -ne $profileDir -or $env:APPDATA -ne "$profileDir\AppData\Roaming" -or
+                  $env:LOCALAPPDATA -ne "$profileDir\AppData\Local" -or $env:SPEAKERDESK_HOME -or $env:SPEAKERDESK_NATIVE_MODELS) {
+                  throw 'Not a fresh standard user environment.'
+              }
+              $obs.standard_user = $true
+              $storage = "$env:APPDATA\com.speakerdesk.desktop"
+              $database = "$storage\speakerdesk.sqlite"
+              $userKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Speakerdesk'
+              $machineKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Speakerdesk'
+              if ((Test-Path $storage) -or (Test-Path "$env:LOCALAPPDATA\com.speakerdesk.desktop")) { throw 'Expected fresh app profile.' }
+              Save-Observation 'verify manifest'
+              $manifest = "$PSScriptRoot\artifact-manifest.json"
+              if ((Get-Digest $manifest) -ne '872aab7ee1326bfd4d6ac6de4b89bc707300606523ca58c1bb64df82b7a32052' -or
+                  (Get-Digest "$PSScriptRoot\approved-target.json") -ne $ManifestSHA256) { throw 'Manifest pin mismatch.' }
+              $m = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+              $target = Get-Content -LiteralPath "$PSScriptRoot\approved-target.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+              if ($target.version -cne '0.8.0') { throw 'Wrong approved target.' }
+              $obs.prior_source_commit = $m.source_commit
+              $obs.prior_version = $m.version
+              $obs.prior_installer_sha256 = $m.installer.sha256
+              $obs.source_commit = $m.source_commit
+              $obs.version = $m.version
+              $obs.installer_sha256 = $m.installer.sha256
+              $setup = Join-Path $PSScriptRoot $m.installer.name
+              $person = 'QA Person ' + $user.Substring(4)
+              Add-Type -AssemblyName UIAutomationClient
+              Add-Type -AssemblyName UIAutomationTypes
+              $directory = Install-Candidate 'prior'
+              $exe = "$directory\speakerdesk.exe"
+              $app = Open-Prior 'save'
+              Confirm-Person 'save' -Create
+              Close-ObservedApp 'save'
+              $obs.prior_database_sha256 = Get-Digest $database
+              $app = Open-Prior 'reopen'
+              Confirm-Person 'reopen'
+              $obs.save_reopen = $true
+              $priorPid = $app.Id
+              $obs.prior_pid = $priorPid
+              # The production updater stages this name only when its verified buffer is
+              # released to the installer. No target executable is supplied to the job.
+              $tempDir = [IO.Path]::GetTempPath()
+              $pattern = 'Speakerdesk-0.8.0-updater-*'
+              if (Get-ChildItem -LiteralPath $tempDir -Filter $pattern -Directory -Force) {
+                  throw 'Unexpected existing updater staging directory.'
+              }
+              $download = Find-Control 'update-notice-action'
+              [void](Find-Control 'Speakerdesk 0.8.0 is available.' -ByName)
+              [void](Wait-Until { $download.Current.IsEnabled })
+              Invoke-Button $download
+              Record-Event 'download invoked' @{pid=$app.Id; version='0.8.0'; control='update-notice-action'}
+              $install = Find-Control 'update-install' -Timeout 310
+              [void](Find-Control 'Speakerdesk 0.8.0 is ready to install.' -ByName)
+              [void](Wait-Until { $install.Current.IsEnabled })
+              Record-Event 'download ready to install' @{pid=$app.Id; version='0.8.0'}
+              if ((Confirm-Registration) -ne $directory -or (Get-Digest $exe) -cne $m.installed_payloads.'speakerdesk.exe') {
+                  throw 'Source installation changed before update.'
+              }
+              $started = [DateTime]::UtcNow
+              Invoke-Button $install
+              Record-Event 'install and restart invoked' @{pid=$app.Id; control='update-install'}
+              Save-Observation 'waiting for prior app to exit'
+              if (!$app.WaitForExit(75000) -or $app.ExitCode -ne 0) { throw 'Prior app did not hand off normally.' }
+              Record-Event 'prior exited after installer handoff' @{pid=$app.Id; exit_code=$app.ExitCode}
+              Save-Observation 'authenticate app-staged installer'
+              $folders = @(Get-ChildItem -LiteralPath $tempDir -Filter $pattern -Directory -Force)
+              if ($folders.Count -ne 1 -or ($folders[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                  throw 'Missing or ambiguous production updater staging directory.'
+              }
+              $downloaded = Join-Path $folders[0].FullName 'Speakerdesk-0.8.0-installer.exe'
+              $pin = Get-Digest $downloaded
+              if ($pin -cne $target.installer.sha256 -or (Get-Item -LiteralPath $downloaded).Length -ne $target.installer.bytes) {
+                  throw 'App-staged installer differs from approved signed target.'
+              }
+              $trust = Confirm-Trust $downloaded $true
+              Record-Event 'app-staged installer verified' @{sha256=$pin; bytes=$target.installer.bytes; authenticode=$trust}
+              $m = $target
+              $obs.version = $m.version
+              $obs.source_commit = $m.source_commit
+              $obs.installer_sha256 = $pin
+              $obs.authenticode_verified = $false
+              $obs.installed_payloads = $null
+              Save-Observation 'waiting for target registration'
+              [void](Wait-Until {
+                  $state = Get-ItemProperty -LiteralPath $userKey -Name DisplayVersion -ErrorAction SilentlyContinue
+                  return $state -and $state.DisplayVersion -ceq '0.8.0'
+              } 150)
+              Save-Observation 'waiting for automatic new app window'
+              $app = Wait-Until {
+                  $visible = @(Get-Process -Name speakerdesk -ErrorAction SilentlyContinue | Where-Object {
+                      $_.Id -ne $priorPid -and $_.SessionId -eq $obs.session_id -and $_.MainWindowHandle -ne [IntPtr]::Zero
+                  })
+                  if ($visible.Count -gt 1) { throw 'Unexpected simultaneous app windows.' }
+                  if ($visible.Count -eq 1) { return $visible[0] }
+              } 100
+              Save-Observation 'verify restart identity'
+              if ($app.Path -ne $exe -or $app.StartTime.ToUniversalTime() -lt $started) {
+                  throw 'Restarted process does not match installation or time.'
+              }
+              $restarted = Get-CimInstance Win32_Process -Filter "ProcessId=$($app.Id)"
+              $owner = Invoke-CimMethod -InputObject $restarted -MethodName GetOwnerSid
+              if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $ExpectedSID) { throw 'Restart under different or unverified user.' }
+              $obs.target_pid = $app.Id
+              Record-Event 'automatic restart observed' @{prior_pid=$priorPid; target_pid=$app.Id; same_user=$true
+                  same_session=$true; start_utc=$app.StartTime.ToUniversalTime().ToString('o')}
+              # The app launched NSIS. We do not have its process handle or its exit code.
+              if ((Confirm-Installed 'updated' $trust $null) -ne $directory) { throw 'Install scope or path changed.' }
+              Confirm-Person 'updated'
+              $obs.data_preserved = $true
+              Close-ObservedApp 'updated'
+              $obs.clean_shutdown = $true
+              $obs.app_driven_update_observed = $true
+              $obs.passed = $true
+              Save-Observation 'complete'
+          } catch {
+              $obs.error_type = $_.Exception.GetType().Name
+              $obs.hresult = $_.Exception.HResult
+              $obs.script_line = $_.InvocationInfo.ScriptLineNumber
+              $obs.script_name = [IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
+              $obs.passed = $false
+              $obs.app_driven_update_observed = $false
+              Save-Observation $obs.stage
+              exit 1
+          }
+          '@
+          [IO.File]::WriteAllText("$folder\Observe-Update.ps1", $body, [Text.UTF8Encoding]::new($false))
+      - name: Pin artifact-manifest.json
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
+          $encoded = @'
+          ewogICJwbGF0Zm9ybSI6ICJ3aW5kb3dzLXg4Nl82NCIsCiAgInZlcnNpb24iOiAiMC43LjkiLAog
+          ICJzb3VyY2VfY29tbWl0IjogIjkyMThkNTZiNjI3M2IxMTg4YzJmYjEzZTNjZDhkOWQwNmU0MTgw
+          ZTMiLAogICJzb3VyY2VfZGlydHkiOiBmYWxzZSwKICAicHVibGljX3JlYWR5IjogZmFsc2UsCiAg
+          ImF1dGhlbnRpY29kZV9zdGF0dXMiOiAiVmFsaWQiLAogICJpbnN0YWxsZXIiOiB7CiAgICAibmFt
+          ZSI6ICJTcGVha2VyZGVza18wLjcuOV94NjQtc2V0dXAuZXhlIiwKICAgICJzaGEyNTYiOiAiYzA3
+          MGE1YjAzYzVhMDk3NjZmZjUxYzQ5Nzg5OTU1NTU2OTRiNDFlOTk5MDliZjg1YTlkM2MwYTgyYWZk
+          YzJiZCIsCiAgICAiYnl0ZXMiOiAzMDY0OTk2OAogIH0sCiAgImlucHV0cyI6IHsKICAgICJzcGVh
+          a2VyZGVzay1jYXB0dXJlLmV4ZSI6ICJmOTcyYTJlNGJkNjU0ZWZkYWVlNDM0YzhiZmQwMjgyN2M4
+          YTIyZDMyNjI1NWUwODhjODAxOTBiNTA5ZTBlNDJlIiwKICAgICJzcGVha2VyZGVzay1jYXB0dXJl
+          LmV4ZS5jYXBhYmlsaXR5Lmpzb24iOiAiMjI5MGJhNmZkNGZhYWRmMDBlZmM1OTg5ZGQ5NDUyNzE2
+          MjdhOTlkZTA4MmVlZGY1MmZkOGY4YzcwMTY5MDA2MyIsCiAgICAic3BlYWtlcmRlc2tfZWNoby5k
+          bGwiOiAiZGYxZDhkMDU4MjJhOWY2ZWJiZTIyNWVhMjc5Njk4MTRlMTkwM2RmZmM1MzQ3MjA5ZGI5
+          Y2IzNDVkZDkzZjI4YiIsCiAgICAibG9jYWx2cWUtdjEuMi0xLjNNLWYzMi5nZ3VmIjogIjQ4NTZl
+          Y2Y1ZjUyMmIyM2ZiMmJjNWNhZWFjODFmMzIzYzBlZjFjNGMxNTZhOWM3ZDQwYTZhZGJlMDkyYmE5
+          Y2UiLAogICAgIlRISVJEX1BBUlRZX05PVElDRVMudHh0IjogIjdlZTczZjVmNGZiMjc4NTJiY2Vk
+          NjQwYTgzZmExZjJhOTI4MTY5ODFjNGQ4YzBlZmYwZjk2ODFmYTUwYTI0ZTUiLAogICAgInJ1bnRp
+          bWUvb25ueHJ1bnRpbWUuZGxsIjogIjZjOTE2NjIxYzE4MDdlYmE2MzAzODg4NjhiZmY4ZWI0Y2M5
+          NzE4YjlmYTE3NDY0ZmM5MzY4ZWIxNGFkMGYzM2UiLAogICAgInJ1bnRpbWUvRGlyZWN0TUwuZGxs
+          IjogIjRhMjYzZTg1MWY1MTNmN2M2MGEyYjViYjA4YzNlZDkyMTAyZTMwMDdmMjQxYzZjYTVkNjNh
+          YmYyOWJmMDQzNTgiLAogICAgInJ1bnRpbWUvTWljcm9zb2Z0LldpbmRvd3MuQUkuTWFjaGluZUxl
+          YXJuaW5nLmRsbCI6ICJiNDAxYTQ3NTUyYTc0NTc1NWQ2NTEwMDgyOGZhZWZjZjNkZjM4OTVjNzU5
+          Zjk2YWM2MjVkZGY5OTA3MTFjOGRkIiwKICAgICJydW50aW1lL0xJQ0VOU0UudHh0IjogIjY2Mzk1
+          ZjhjYjIxOTA4N2ZhZTJiZDAyNTAxMGJkOTA3NmI3MzZjMTRmMDNiNDhmMjAyOTU0NzFjMGMzNzY4
+          MTQiLAogICAgInJ1bnRpbWUvVGhpcmRQYXJ0eU5vdGljZXMudHh0IjogImZiMGFmNzc0YjRkN2Nm
+          ZmM1YjlkMDQ2ZjJhYWVhZGUyZjM3ZGYyZjgwYWJmODAzM2M5NWRmZmZjYzc3YTg4NjYiLAogICAg
+          InNwZWFrZXJkZXNrLmV4ZSI6ICI5Y2ExMjhjMmE2ZDIwMzBlYTRkMzg2ZGNjZTU3ZDBjYTM1OWVm
+          Yjk2NjA4YTZiNjE0ZTYzNmM2MjIxYmE2MmFlIgogIH0sCiAgImluc3RhbGxlZF9wYXlsb2FkcyI6
+          IHsKICAgICJzcGVha2VyZGVzay1jYXB0dXJlLmV4ZSI6ICJmOTcyYTJlNGJkNjU0ZWZkYWVlNDM0
+          YzhiZmQwMjgyN2M4YTIyZDMyNjI1NWUwODhjODAxOTBiNTA5ZTBlNDJlIiwKICAgICJzcGVha2Vy
+          ZGVzay1jYXB0dXJlLmV4ZS5jYXBhYmlsaXR5Lmpzb24iOiAiMjI5MGJhNmZkNGZhYWRmMDBlZmM1
+          OTg5ZGQ5NDUyNzE2MjdhOTlkZTA4MmVlZGY1MmZkOGY4YzcwMTY5MDA2MyIsCiAgICAic3BlYWtl
+          cmRlc2tfZWNoby5kbGwiOiAiZGYxZDhkMDU4MjJhOWY2ZWJiZTIyNWVhMjc5Njk4MTRlMTkwM2Rm
+          ZmM1MzQ3MjA5ZGI5Y2IzNDVkZDkzZjI4YiIsCiAgICAibG9jYWx2cWUtdjEuMi0xLjNNLWYzMi5n
+          Z3VmIjogIjQ4NTZlY2Y1ZjUyMmIyM2ZiMmJjNWNhZWFjODFmMzIzYzBlZjFjNGMxNTZhOWM3ZDQw
+          YTZhZGJlMDkyYmE5Y2UiLAogICAgIlRISVJEX1BBUlRZX05PVElDRVMudHh0IjogIjdlZTczZjVm
+          NGZiMjc4NTJiY2VkNjQwYTgzZmExZjJhOTI4MTY5ODFjNGQ4YzBlZmYwZjk2ODFmYTUwYTI0ZTUi
+          LAogICAgInJ1bnRpbWUvb25ueHJ1bnRpbWUuZGxsIjogIjZjOTE2NjIxYzE4MDdlYmE2MzAzODg4
+          NjhiZmY4ZWI0Y2M5NzE4YjlmYTE3NDY0ZmM5MzY4ZWIxNGFkMGYzM2UiLAogICAgInJ1bnRpbWUv
+          RGlyZWN0TUwuZGxsIjogIjRhMjYzZTg1MWY1MTNmN2M2MGEyYjViYjA4YzNlZDkyMTAyZTMwMDdm
+          MjQxYzZjYTVkNjNhYmYyOWJmMDQzNTgiLAogICAgInJ1bnRpbWUvTWljcm9zb2Z0LldpbmRvd3Mu
+          QUkuTWFjaGluZUxlYXJuaW5nLmRsbCI6ICJiNDAxYTQ3NTUyYTc0NTc1NWQ2NTEwMDgyOGZhZWZj
+          ZjNkZjM4OTVjNzU5Zjk2YWM2MjVkZGY5OTA3MTFjOGRkIiwKICAgICJydW50aW1lL0xJQ0VOU0Uu
+          dHh0IjogIjY2Mzk1ZjhjYjIxOTA4N2ZhZTJiZDAyNTAxMGJkOTA3NmI3MzZjMTRmMDNiNDhmMjAy
+          OTU0NzFjMGMzNzY4MTQiLAogICAgInJ1bnRpbWUvVGhpcmRQYXJ0eU5vdGljZXMudHh0IjogImZi
+          MGFmNzc0YjRkN2NmZmM1YjlkMDQ2ZjJhYWVhZGUyZjM3ZGYyZjgwYWJmODAzM2M5NWRmZmZjYzc3
+          YTg4NjYiLAogICAgInNwZWFrZXJkZXNrLmV4ZSI6ICI0MDgzZWNlZWFkNmQzZDQwM2M5MGM3OWUw
+          NDEzYTk5YTU2NWRlMzU3ODhlNGUyN2JhMjUxYTI4NTI1NTI0ZDg5IiwKICAgICJ1bmluc3RhbGwu
+          ZXhlIjogImYyNWYxMjQ0ZmEzZjg5N2YxMThlMGU2YmRjODYzMGMyMzk5MWIzMmI0MTQ1Y2QxODVj
+          NWUyODdlNWUxZDRjZmQiLAogICAgImNvbmNydDE0MC5kbGwiOiAiNTQ3MTZmMDczOGFmODkxZjI4
+          M2QyMTNiNWM4ZDExYjI1ODk2YmI4ZWUzMDk3ZDMwMWVhZTcxODU2MGNmOTc0ZSIsCiAgICAibXN2
+          Y3AxNDAuZGxsIjogIjdjMjY2MTRlMWQ3MzM4OTJjMmRlYWM3ZTI0NWNlMTE1NTA0YjFkODA1OTJk
+          ZDBhMDFiMDhlM2U1YTU1Zjg5Y2EiLAogICAgIm1zdmNwMTQwXzEuZGxsIjogIjIwNmM5MzFiZjkw
+          ZmRhZDg4MTZkZTNiNWUyZWY4MGIyYmNhYTk0MDZjODllY2MwNWZlNmZkZGZmZTI1MWU5ODIiLAog
+          ICAgIm1zdmNwMTQwXzIuZGxsIjogImQ1MGQ3ODgzZjIwZDFkYzYxOTE3NjhkMzc0NmY1MmRkOWNh
+          Yzg5YzM0NmZmYWVkNWJlMWYxMTBjMmYzNGE4MzgiLAogICAgIm1zdmNwMTQwX2F0b21pY193YWl0
+          LmRsbCI6ICIzZDBjYmZhYTFiZjNlZWNmNWEzZjQ0OTFkMjk2MGVlODAzY2I5OTRmMzAyOTJjNmFk
+          YzRhMDdjNDk4ZjYwZTJiIiwKICAgICJtc3ZjcDE0MF9jb2RlY3Z0X2lkcy5kbGwiOiAiOGE2NWM3
+          NTk2ZWYyZTY5Mzg3MzFmNWExMDU4ZTdlNDAxNDViNmQ5Nzk2N2NjNjQ5MjMxYTA3NmI5YTYwOGQ3
+          OCIsCiAgICAidmNjb3JsaWIxNDAuZGxsIjogIjA5ZjkzZDVmZjk2YWUwOTc2N2YzZTFhZjNjZGQ0
+          M2E1YTU4ZjI1OTg2NTRmYzYzMDg5NDI5YmI2ZjlmNDczN2YiLAogICAgInZjcnVudGltZTE0MC5k
+          bGwiOiAiZDFmNDIyNWRmMmNkODc3ZGJmMTMwZDU2NjhhMDIxZGNlM2Y5NDExODQ1NWZmNWVjOTUy
+          MDYxYzMwYWZjOWNlNyIsCiAgICAidmNydW50aW1lMTQwXzEuZGxsIjogImE3MTQ2YzA4Zjg5ZmU1
+          YjA0NTQxYWI1MDdjZGI1OWZmN2I0NDUzNGQ0YmEzYzY2OGE0MjZjNjQ1MGEwMzQzNGUiLAogICAg
+          InZjcnVudGltZTE0MF90aHJlYWRzLmRsbCI6ICI0MGYzOWU4Y2VlNWY1YTUzMWI0MDEwZTE4Yjgw
+          N2U4ZmUyNjViOTA4ZGM1OGY5NTllY2I3ZWJjNmVhNmNiMTFhIgogIH0sCiAgImluc3RhbGxlZF9w
+          YXlsb2Fkc19vYnNlcnZlZCI6IGZhbHNlLAogICJleGVjdXRhYmxlX3BheWxvYWRfZGVyaXZhdGlv
+          biI6IG51bGwsCiAgInNpZ25pbmciOiB7CiAgICAia2luZCI6ICJhenVyZS1hcnRpZmFjdC1zaWdu
+          aW5nIiwKICAgICJwYXlsb2Fkc19vYnNlcnZlZF9hdF9ob29rIjogdHJ1ZSwKICAgICJyZWNlaXB0
+          cyI6ICJzaWduaW5nIgogIH0sCiAgInVwZGF0ZXJfc2lnbmF0dXJlIjogewogICAgImZpbGVuYW1l
+          IjogIlNwZWFrZXJkZXNrXzAuNy45X3g2NC1zZXR1cC5leGUiLAogICAgInNpZ25hdHVyZV9maWxl
+          bmFtZSI6ICJTcGVha2VyZGVza18wLjcuOV94NjQtc2V0dXAuZXhlLnNpZyIsCiAgICAic2lnbmF0
+          dXJlIjogImRXNTBjblZ6ZEdWa0lHTnZiVzFsYm5RNklITnBaMjVoZEhWeVpTQm1jbTl0SUhSaGRY
+          SnBJSE5sWTNKbGRDQnJaWGtLVWxWVFYxVTFLMWRIVEZRMlpsbFZaemd5TUZoUFNHWXpkWFJDU0c1
+          dWNESmxVa1puVG5aUGRsWTVlRk5rT0ZSSlNtODBhbkpOWm5wSWJuUkJVbXR4V25oQmJHSmhMMDFQ
+          TjJOWlNtWktVR2RZVjBaVWVsSmFUSFV4ZFdGak1XVlFVbEZqUFFwMGNuVnpkR1ZrSUdOdmJXMWxi
+          blE2SUhScGJXVnpkR0Z0Y0RveE56a3lPVFkyT0RBMUNXWnBiR1U2VTNCbFlXdGxjbVJsYzJ0Zk1D
+          NDNMamxmZURZMExYTmxkSFZ3TG1WNFpRbDJaWEp6YVc5dU9qQXVOeTQ1Q2pVelltSnBWSFYxZWtK
+          c1FURXdhMDg0TVhsaVVIVjRiMFpMTVVFNWEzbFNabTFZVG5KMFF6WlliV2xMYkRkTWNqVldZMFU1
+          Y2xoMldreHVRMUpqYmpSa1psVnNPV3h2WlhadmJrbE1TQ3RpTml0TmVrUkJQVDBLIiwKICAgICJ2
+          ZXJpZmllZCI6IHRydWUsCiAgICAicmVxdWlyZV9zaWduZWRfdmVyc2lvbiI6IHRydWUsCiAgICAi
+          Y29uZmlndXJhdGlvbl9zaGEyNTYiOiAiYzE1NzAyNjFhMjE0ODc2NGIyNmQyMjYxZTg1ZTQwYWJk
+          YjVjODFlNDFlODQ0NGQ1YTg3ZjJmN2Y5NmFlNTc4NSIsCiAgICAid2luZG93c19jb25maWd1cmF0
+          aW9uX3NoYTI1NiI6ICI0MmYzOWRmYTViMmJlMjk3ZGFlNGM1YjU1M2E5NjEzYmJiMWM3ZWRjY2Uz
+          NGFmODJhYjUwYjAyMDc0ZTM2YzAzIgogIH0KfQo=
+          '@
+          [IO.File]::WriteAllBytes("$folder\artifact-manifest.json", [Convert]::FromBase64String($encoded))
+      - name: Pin approved-target.json
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
+          $encoded = @'
+          ewogICJwbGF0Zm9ybSI6ICJ3aW5kb3dzLXg4Nl82NCIsCiAgInZlcnNpb24iOiAiMC44LjAiLAog
+          ICJzb3VyY2VfY29tbWl0IjogIjY1YzUzOTUzNWRhOWVlYmFiNzczMDRlYTE4NTIwNmIwNzkzNGUx
+          N2YiLAogICJzb3VyY2VfZGlydHkiOiBmYWxzZSwKICAicHVibGljX3JlYWR5IjogZmFsc2UsCiAg
+          ImF1dGhlbnRpY29kZV9zdGF0dXMiOiAiVmFsaWQiLAogICJpbnN0YWxsZXIiOiB7CiAgICAibmFt
+          ZSI6ICJTcGVha2VyZGVza18wLjguMF94NjQtc2V0dXAuZXhlIiwKICAgICJzaGEyNTYiOiAiZWUx
+          ODI5MGVjNDBlNjQyNjcwNjU5ZDVjNTRhZmQ0NjU1ZWY3NGUzZGIxOTY0NTBhZjNhMGFlY2I5Mzgz
+          OTVmYSIsCiAgICAiYnl0ZXMiOiAzMDk2MTA0MAogIH0sCiAgImlucHV0cyI6IHsKICAgICJzcGVh
+          a2VyZGVzay1jYXB0dXJlLmV4ZSI6ICIwMjE4NGE5YTU0NWFmNDlmNTZmMmY0YzhkZTA3ZmFkYzQx
+          N2Y5MzE5NmRiOWU3OTJmMjY4MjM0NzIxMGEwMGI5IiwKICAgICJzcGVha2VyZGVzay1jYXB0dXJl
+          LmV4ZS5jYXBhYmlsaXR5Lmpzb24iOiAiOGQ0NWRjYmVmNjhiNmRjNDIzZWJkNjQxNzA3MDA4MmNm
+          YWY5MDQwMWIyZTFlM2NmYzY3NDRhZmQwMDIwNzJlYSIsCiAgICAic3BlYWtlcmRlc2tfZWNoby5k
+          bGwiOiAiNTBhODVlZjJiM2Y0YWU5NTNiMzM5ZTJhZjJhYzExODEyNDNkNjdlMGExMWIyYzFhMDdj
+          NmI5MmQ0ZWNiZjQxZiIsCiAgICAibG9jYWx2cWUtdjEuMi0xLjNNLWYzMi5nZ3VmIjogIjQ4NTZl
+          Y2Y1ZjUyMmIyM2ZiMmJjNWNhZWFjODFmMzIzYzBlZjFjNGMxNTZhOWM3ZDQwYTZhZGJlMDkyYmE5
+          Y2UiLAogICAgIlRISVJEX1BBUlRZX05PVElDRVMudHh0IjogIjJkMDIxNzg4ZGMyNzc5ZDM2ZDNi
+          ZTEyMGZiMjEzN2I0MzgwMTRhMGNlZThlY2JjOGRiNWIyODA3NDIyMDg2M2MiLAogICAgInJ1bnRp
+          bWUvb25ueHJ1bnRpbWUuZGxsIjogIjZjOTE2NjIxYzE4MDdlYmE2MzAzODg4NjhiZmY4ZWI0Y2M5
+          NzE4YjlmYTE3NDY0ZmM5MzY4ZWIxNGFkMGYzM2UiLAogICAgInJ1bnRpbWUvRGlyZWN0TUwuZGxs
+          IjogIjRhMjYzZTg1MWY1MTNmN2M2MGEyYjViYjA4YzNlZDkyMTAyZTMwMDdmMjQxYzZjYTVkNjNh
+          YmYyOWJmMDQzNTgiLAogICAgInJ1bnRpbWUvTWljcm9zb2Z0LldpbmRvd3MuQUkuTWFjaGluZUxl
+          YXJuaW5nLmRsbCI6ICJiNDAxYTQ3NTUyYTc0NTc1NWQ2NTEwMDgyOGZhZWZjZjNkZjM4OTVjNzU5
+          Zjk2YWM2MjVkZGY5OTA3MTFjOGRkIiwKICAgICJydW50aW1lL0xJQ0VOU0UudHh0IjogIjY2Mzk1
+          ZjhjYjIxOTA4N2ZhZTJiZDAyNTAxMGJkOTA3NmI3MzZjMTRmMDNiNDhmMjAyOTU0NzFjMGMzNzY4
+          MTQiLAogICAgInJ1bnRpbWUvVGhpcmRQYXJ0eU5vdGljZXMudHh0IjogImZiMGFmNzc0YjRkN2Nm
+          ZmM1YjlkMDQ2ZjJhYWVhZGUyZjM3ZGYyZjgwYWJmODAzM2M5NWRmZmZjYzc3YTg4NjYiLAogICAg
+          InNwZWFrZXJkZXNrLmV4ZSI6ICI1OWFhZTFlZTQ0YzYwYzg5M2VmZTg3ZDM2ZjhmOGVkZDBmZDhi
+          MTMwZmJlMWY1OWYzYjQ1OGNjNjgyNzk0MTFmIgogIH0sCiAgImluc3RhbGxlZF9wYXlsb2FkcyI6
+          IHsKICAgICJzcGVha2VyZGVzay1jYXB0dXJlLmV4ZSI6ICIwMjE4NGE5YTU0NWFmNDlmNTZmMmY0
+          YzhkZTA3ZmFkYzQxN2Y5MzE5NmRiOWU3OTJmMjY4MjM0NzIxMGEwMGI5IiwKICAgICJzcGVha2Vy
+          ZGVzay1jYXB0dXJlLmV4ZS5jYXBhYmlsaXR5Lmpzb24iOiAiOGQ0NWRjYmVmNjhiNmRjNDIzZWJk
+          NjQxNzA3MDA4MmNmYWY5MDQwMWIyZTFlM2NmYzY3NDRhZmQwMDIwNzJlYSIsCiAgICAic3BlYWtl
+          cmRlc2tfZWNoby5kbGwiOiAiNTBhODVlZjJiM2Y0YWU5NTNiMzM5ZTJhZjJhYzExODEyNDNkNjdl
+          MGExMWIyYzFhMDdjNmI5MmQ0ZWNiZjQxZiIsCiAgICAibG9jYWx2cWUtdjEuMi0xLjNNLWYzMi5n
+          Z3VmIjogIjQ4NTZlY2Y1ZjUyMmIyM2ZiMmJjNWNhZWFjODFmMzIzYzBlZjFjNGMxNTZhOWM3ZDQw
+          YTZhZGJlMDkyYmE5Y2UiLAogICAgIlRISVJEX1BBUlRZX05PVElDRVMudHh0IjogIjJkMDIxNzg4
+          ZGMyNzc5ZDM2ZDNiZTEyMGZiMjEzN2I0MzgwMTRhMGNlZThlY2JjOGRiNWIyODA3NDIyMDg2M2Mi
+          LAogICAgInJ1bnRpbWUvb25ueHJ1bnRpbWUuZGxsIjogIjZjOTE2NjIxYzE4MDdlYmE2MzAzODg4
+          NjhiZmY4ZWI0Y2M5NzE4YjlmYTE3NDY0ZmM5MzY4ZWIxNGFkMGYzM2UiLAogICAgInJ1bnRpbWUv
+          RGlyZWN0TUwuZGxsIjogIjRhMjYzZTg1MWY1MTNmN2M2MGEyYjViYjA4YzNlZDkyMTAyZTMwMDdm
+          MjQxYzZjYTVkNjNhYmYyOWJmMDQzNTgiLAogICAgInJ1bnRpbWUvTWljcm9zb2Z0LldpbmRvd3Mu
+          QUkuTWFjaGluZUxlYXJuaW5nLmRsbCI6ICJiNDAxYTQ3NTUyYTc0NTc1NWQ2NTEwMDgyOGZhZWZj
+          ZjNkZjM4OTVjNzU5Zjk2YWM2MjVkZGY5OTA3MTFjOGRkIiwKICAgICJydW50aW1lL0xJQ0VOU0Uu
+          dHh0IjogIjY2Mzk1ZjhjYjIxOTA4N2ZhZTJiZDAyNTAxMGJkOTA3NmI3MzZjMTRmMDNiNDhmMjAy
+          OTU0NzFjMGMzNzY4MTQiLAogICAgInJ1bnRpbWUvVGhpcmRQYXJ0eU5vdGljZXMudHh0IjogImZi
+          MGFmNzc0YjRkN2NmZmM1YjlkMDQ2ZjJhYWVhZGUyZjM3ZGYyZjgwYWJmODAzM2M5NWRmZmZjYzc3
+          YTg4NjYiLAogICAgInNwZWFrZXJkZXNrLmV4ZSI6ICJjOTg5N2FhNWU4MTBiODM1NWIwY2RkNTcw
+          ZmJjOWY1MzQ5MTYwMGNjZjgzZjc4MTYzOGI5M2Q5YmI0NmU0ZDI0IiwKICAgICJ1bmluc3RhbGwu
+          ZXhlIjogIjlmMWNlZTVjNDc1ZTBmZWY2Nzk5NTc0MTIyZTlhYzM5YzNhNDY4Yjc4YWVmZjMxNzg4
+          ZjE1ODMzZDkwOGNkZWIiLAogICAgImNvbmNydDE0MC5kbGwiOiAiOGVmZGEwMzc0YTRiNGRmOTc1
+          ZmVlZWZiZWEzZDg2Y2FmZGQzNjgwMmEwMTQ0YzNkMjYxMjk1YmQyNjgwNzFjNyIsCiAgICAibXN2
+          Y3AxNDAuZGxsIjogIjU5ZDMyNTIyNzMyMWQ1MmI5YTUyM2VhNDAxY2U2Nzg3YTVkNTlmNzgyMjlh
+          MGZmM2E2ZjEyNGU1ZDM0NDU2ODUiLAogICAgIm1zdmNwMTQwXzEuZGxsIjogIjFjNjUyMmY0ZDAw
+          NTUzOTEwOWFhMDQwZjA2MzY1OTcwNGJmZGE5NGEyMjQxNDJmNTA5NDI1NzNjZmJjZjdlYzkiLAog
+          ICAgIm1zdmNwMTQwXzIuZGxsIjogIjU2MzE4Yzk4M2FjYzM5MTRmODUyM2JlNjFmNmIxZjFjOTFl
+          NmMxYWU0YjZjNTMxMTY5ODgyYWE1OWJhYWVjNmIiLAogICAgIm1zdmNwMTQwX2F0b21pY193YWl0
+          LmRsbCI6ICI4YjEwYzZiZDRjM2M0MjdjZTdjOGJlOTZlZjBmZWYwZjgxODdiYzIzNjk2MmJlNjJh
+          MDNjYWVmODM0YjM3ZGNkIiwKICAgICJtc3ZjcDE0MF9jb2RlY3Z0X2lkcy5kbGwiOiAiNjk1ZGJi
+          NDkyMWNjMTUzNjQyOWQyMzg0ODhjYmVlNzM1ODEzNTdhMmZhMDViYjVjODdiMGY2YWU0OGVmY2Fj
+          YSIsCiAgICAidmNjb3JsaWIxNDAuZGxsIjogImQyNDdiNjNjZjliOTNhNTc2OWI1YWMyMDVlMTBm
+          ZTI5MDI5YzhkZGNlMWI4MDAxNTlkYzYwNjFhMzZhMWMxNDkiLAogICAgInZjcnVudGltZTE0MC5k
+          bGwiOiAiZWIxZWU5NzliZjAyMzI0NzEyMzQ2ZTViZGJmYzU5Yzc4NTM4OGJjNTBkMThjYzI2ODhh
+          YWU0YjA3MzQ5MTVhMCIsCiAgICAidmNydW50aW1lMTQwXzEuZGxsIjogImExNGI0YTQyYTJjNmRm
+          MDRkNmQ1M2E4MzQwODE2MDIzZDk1MzQwNmY3ZjNkOTQ5OTZjN2NhYjMwYzQxNGZmNjMiLAogICAg
+          InZjcnVudGltZTE0MF90aHJlYWRzLmRsbCI6ICI0NGEwYTBiOTI1MjQyNjk5ZjJiMzFiZjQwYTQz
+          YjU0YWIzNTEzNTg0ZGZlNzg2OTUyMWQxOTgzZTQwZWExZjA2IgogIH0sCiAgImluc3RhbGxlZF9w
+          YXlsb2Fkc19vYnNlcnZlZCI6IGZhbHNlLAogICJleGVjdXRhYmxlX3BheWxvYWRfZGVyaXZhdGlv
+          biI6IG51bGwsCiAgInNpZ25pbmciOiB7CiAgICAia2luZCI6ICJhenVyZS1hcnRpZmFjdC1zaWdu
+          aW5nIiwKICAgICJwYXlsb2Fkc19vYnNlcnZlZF9hdF9ob29rIjogdHJ1ZSwKICAgICJyZWNlaXB0
+          cyI6ICJzaWduaW5nIgogIH0sCiAgInVwZGF0ZXJfc2lnbmF0dXJlIjogewogICAgImZpbGVuYW1l
+          IjogIlNwZWFrZXJkZXNrXzAuOC4wX3g2NC1zZXR1cC5leGUiLAogICAgInNpZ25hdHVyZV9maWxl
+          bmFtZSI6ICJTcGVha2VyZGVza18wLjguMF94NjQtc2V0dXAuZXhlLnNpZyIsCiAgICAic2lnbmF0
+          dXJlIjogImRXNTBjblZ6ZEdWa0lHTnZiVzFsYm5RNklITnBaMjVoZEhWeVpTQm1jbTl0SUhSaGRY
+          SnBJSE5sWTNKbGRDQnJaWGtLVWxWVFYxVTFLMWRIVEZRMlpsVkphbWd6V1hSNFZtVk1kM1JUT0dO
+          aVdHczRaRE5TSzNSbWJqTnZUbTF4WWtsQ2VqQmliMU40UzJwVU9WaHBaalJrTjNrdk5rc3dSRXBa
+          UzFkc1dVNUtVM1U1UTB3dk1HMVVWRnB3TTNWVVkxRkpiWGRWUFFwMGNuVnpkR1ZrSUdOdmJXMWxi
+          blE2SUhScGJXVnpkR0Z0Y0RveE56azNNVEEzTVRNMENXWnBiR1U2VTNCbFlXdGxjbVJsYzJ0Zk1D
+          NDRMakJmZURZMExYTmxkSFZ3TG1WNFpRbDJaWEp6YVc5dU9qQXVPQzR3Q20wNVIzTmFTVzlTWVRo
+          VFZXRnVkSEJDU1VGc1RtTnFSbHAxSzIxMUswODJWblp6TkRGV2NHbElWbTluUm1sVWFWUlFkVmRS
+          ZDNCbFUyWjZkWFpMUVhreFZHeGtkR294UVVWUFZIYzFXRFZhWkZaSFUwUlJQVDBLIiwKICAgICJ2
+          ZXJpZmllZCI6IHRydWUsCiAgICAicmVxdWlyZV9zaWduZWRfdmVyc2lvbiI6IHRydWUsCiAgICAi
+          Y29uZmlndXJhdGlvbl9zaGEyNTYiOiAiM2JhMDhmNTY0ZWY1MDE2N2YwZTkwMzU0YTM2ZTNkZmNm
+          ZWRjMGFlM2NiOTNhY2NmMDIyNDg3M2M1MjZkYzVmMiIsCiAgICAid2luZG93c19jb25maWd1cmF0
+          aW9uX3NoYTI1NiI6ICI0MmYzOWRmYTViMmJlMjk3ZGFlNGM1YjU1M2E5NjEzYmJiMWM3ZWRjY2Uz
+          NGFmODJhYjUwYjAyMDc0ZTM2YzAzIgogIH0KfQo=
+          '@
+          [IO.File]::WriteAllBytes("$folder\approved-target.json", [Convert]::FromBase64String($encoded))
+      - name: Use the installed 0.7.9 production updater
+        shell: powershell
+        env:
+          SDQA_HOST_TYPE: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
+          $file = 'Speakerdesk_0.7.9_x64-setup.exe'
+          $uri = "https://rootandruntime.com/downloads/speakerdesk/releases/0.7.9/$file"
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile "$folder\$file" -TimeoutSec 100
+          $qa = @{
+              Candidate = $folder
+              TargetManifest = "$folder\approved-target.json"
+              ManifestSHA256 = 'd09dcc906fa52abae1efd8c94274d6f6828e636cf37f55b6096dc11f82a8e626'
+              SourceCommit = '65c539535da9eebab77304ea185206b07934e17f'
+              Proof = "$env:RUNNER_TEMP\sd-update-proof"
+          }
+          & "$folder\Invoke-HostedUpdate.ps1" @qa
+      - name: Preserve update observations
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-079-to-080-production-update
+          path: |
+            ${{ runner.temp }}/sd-update-proof/runner.json
+            ${{ runner.temp }}/sd-update-proof/app-update.json
+          retention-days: 1
+          if-no-files-found: warn
