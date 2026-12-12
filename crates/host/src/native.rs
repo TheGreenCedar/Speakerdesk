@@ -48,6 +48,20 @@ pub(crate) struct NativeModels {
     task: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
+const LINUX_VOICE_REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled";
+
+#[cfg(target_os = "linux")]
+fn linux_track_model() -> speakerdesk_core::voice::VoiceModel {
+    speakerdesk_core::voice::VoiceModel::new(
+        "PalabraAI/redimnet2",
+        LINUX_VOICE_REVISION,
+        "89c532e48539bebddc168e773cdcbf014b1941043c50d0a4ff7ccd1139efa5f1",
+        192,
+        16000,
+    )
+    .expect("pinned Linux track model")
+}
+
 impl ApplicationModels for NativeModels {
     fn live_models(
         &self,
@@ -130,6 +144,47 @@ impl ApplicationModels for NativeModels {
                 .as_ref()
                 .is_some_and(|active| active.model == policy.calibration.model))
         .then_some(policy)
+    }
+    #[cfg(target_os = "linux")]
+    fn meeting_track_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
+        // Two independent references per voice, tested on 12 other synthetic
+        // utterances. This policy can never authorize saved voice recognition.
+        speakerdesk_core::voice::Calibration::new(
+            linux_track_model(),
+            "linux-flite-four-voices-solo-holdout-v1",
+            0.80,
+            0.15,
+            12,
+            36,
+            0.,
+            1. / 12.,
+            2,
+        )
+        .ok()
+    }
+    #[cfg(target_os = "linux")]
+    fn automatic_track_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
+        use speakerdesk_core::voice::{Calibration, separation::Policy};
+        if !self.separation_available() {
+            return None;
+        }
+        // Six held-out synthetic mixtures. Counts describe individual channels,
+        // never stored people. Both channels must pass before assigning the pair.
+        Some(Policy {
+            separator_model: speakerdesk_core::separation::MODEL.into(),
+            calibration: Calibration::new(
+                linux_track_model(),
+                "linux-flite-four-voices-mossformer2-holdout-v1",
+                0.80,
+                0.15,
+                12,
+                36,
+                0.,
+                0.25,
+                2,
+            )
+            .ok()?,
+        })
     }
     fn embed_voice(
         &self,
@@ -325,7 +380,7 @@ impl NativeModels {
                 "silero-speech" => format!("{}@{}", artifact.repo, &artifact.revision[..7]),
                 "coarse-alignment" => native_alignment_descriptor().checkpoint.into(),
                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
-                "redimnet2-b6" if linux_onnx => "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled".into(),
+                "redimnet2-b6" if linux_onnx => LINUX_VOICE_REVISION.into(),
                 "redimnet2-b6" => native_voice_policy()
                     .map(|policy| policy.model.revision)
                     .unwrap_or_default(),

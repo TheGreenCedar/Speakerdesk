@@ -4778,7 +4778,7 @@ async fn saved_accuracy_pause_failure_and_late_candidate_matrix() {
 }
 
 #[tokio::test]
-async fn live_words_advance_while_separation_and_generated_decode_are_pending() {
+async fn live_words_and_eof_precede_separation_and_both_generated_decodes() {
     for phase in ["moss", "asr"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -4807,9 +4807,14 @@ async fn live_words_advance_while_separation_and_generated_decode_are_pending() 
         fs::write(root.join(hold), b"auxiliary completion held").unwrap();
         let host = Running::open(root, false).await;
         trigger(root, 1);
-        let id = host.start_live_only(json!(["microphone"])).await;
+        let id = host.start(json!(["microphone"])).await;
         let path = format!("api/jobs/{id}");
-        wait_file(&root.join(marker)).await;
+        host.wait(&path, |j| {
+            j["document"]["segments"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        })
+        .await;
         trigger(root, 2);
         let advanced = host
             .wait(&path, |job| {
@@ -4826,16 +4831,19 @@ async fn live_words_advance_while_separation_and_generated_decode_are_pending() 
             root.join(hold).exists(),
             "{phase}: new words precede auxiliary completion"
         );
-        assert!(advanced["passage_separation"].is_object());
+        assert!(advanced["passage_separation"].is_null());
+        assert!(!root.join(marker).exists());
         assert_eq!(
             host.post(&format!("api/meetings/{id}/stop"), json!({}))
                 .await
                 .status(),
             202
         );
+        wait_file(&root.join(marker)).await;
         let draining = host
             .wait(&path, |job| job["canonical_observed_sample"] == 224513)
             .await;
+        assert_eq!(draining["status"], "ready");
         assert!(draining["passage_separation"].is_object());
         assert!(
             root.join(hold).exists(),
@@ -4865,8 +4873,7 @@ async fn live_words_advance_while_separation_and_generated_decode_are_pending() 
 }
 
 #[tokio::test]
-async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_and_child_recovery()
-{
+async fn saved_overlap_keeps_original_on_child_loss_or_edit_and_supports_comparison() {
     for mode in ["normal", "child_loss", "edit"] {
         let child_loss = mode == "child_loss";
         let temp = tempfile::tempdir().unwrap();
@@ -4899,16 +4906,34 @@ async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_
         }
         let host = Running::open(root, false).await;
         trigger(root, 1);
-        let id = host.start_live_only(json!(["microphone"])).await;
+        let id = host.start(json!(["microphone"])).await;
         let path = format!("api/jobs/{id}");
+        let draft = host
+            .wait(&path, |v| {
+                v["document"]["segments"]
+                    .as_array()
+                    .is_some_and(|r| !r.is_empty())
+            })
+            .await;
+        assert_eq!(draft["status"], "recording");
+        assert!(draft["passage_separation"].is_null());
+        trigger(root, 2);
+        host.wait(&path, |v| v["duration"].as_f64().unwrap_or(0.) >= 13.5)
+            .await;
+        assert_eq!(
+            host.post(&format!("api/meetings/{id}/stop"), json!({}))
+                .await
+                .status(),
+            202
+        );
         if mode == "edit" {
             wait_file(&root.join("edit-asr-started")).await;
             let current = host.get(&path).await;
-            assert_eq!(current["status"], "recording");
+            assert_eq!(current["status"], "ready");
             let row = &current["document"]["segments"][0];
             let edited = host.client.patch(format!("{}{path}/segments/{}", host.url, row["id"].as_str().unwrap()))
                 .header("X-Speakerdesk-Token", &host.token)
-                .json(&json!({"segment_revision":row["machine_revision"],"changes":{"text":"Protected during live separation."}}))
+                .json(&json!({"segment_revision":row["machine_revision"],"changes":{"text":"Protected during separation."}}))
                 .send().await.unwrap();
             assert_eq!(edited.status(), 200);
             fs::remove_file(root.join("hold-live-asr")).unwrap();
@@ -4917,7 +4942,7 @@ async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_
                 .await;
             assert_eq!(
                 retained["document"]["segments"][0]["text"],
-                "Protected during live separation."
+                "Protected during separation."
             );
             assert!(
                 retained["document"]["segments"]
@@ -4926,17 +4951,39 @@ async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_
                     .iter()
                     .all(|s| s["separation"].is_null())
             );
-            let done = host.stop(&id).await;
+            let done = host.wait(&path, |j| j["inference_owned"] == false).await;
             assert_eq!(
                 done["document"]["segments"][0]["text"],
-                "Protected during live separation."
+                "Protected during separation."
             );
             let assets = root.join("data").join(&id).join("separated");
             assert!(!assets.exists() || fs::read_dir(assets).unwrap().count() == 0);
             host.close(root).await;
             continue;
         }
-        let live = host
+        if child_loss {
+            let failed = host
+                .wait(&path, |j| {
+                    j["separation_error"].is_string() && j["inference_owned"] == false
+                })
+                .await;
+            assert_eq!(failed["status"], "ready");
+            assert!(!root.join("exit-separated-asr-once").exists());
+            assert!(
+                failed["document"]["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s["separation"].is_null() && s["text"] != "Separated replay words")
+            );
+            assert_eq!(
+                failed["live_stream_generation"],
+                draft["live_stream_generation"]
+            );
+            host.close(root).await;
+            continue;
+        }
+        let saved = host
             .wait(&path, |v| {
                 v["document"]["segments"].as_array().is_some_and(|rows| {
                     rows.iter()
@@ -4944,11 +4991,8 @@ async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_
                 })
             })
             .await;
-        assert_eq!(
-            live["status"], "recording",
-            "separation must not wait for Stop"
-        );
-        let original = live["document"]["segments"]
+        assert_eq!(saved["status"], "ready");
+        let original = saved["document"]["segments"]
             .as_array()
             .unwrap()
             .iter()
@@ -4980,22 +5024,7 @@ async fn completed_overlap_keeps_original_and_reviewable_estimates_through_stop_
             assert_eq!(response.status(), 200);
             assert!(response.bytes().await.unwrap().len() > 44);
         }
-        if child_loss {
-            assert_eq!(live["live_stream_generation"], 1);
-            assert!(!root.join("exit-separated-asr-once").exists());
-            assert_eq!(
-                fs::read_to_string(root.join("fixture-child-pids"))
-                    .unwrap()
-                    .lines()
-                    .count(),
-                2
-            );
-        }
-        trigger(root, 2);
-        host.wait(&path, |v| v["duration"].as_f64().unwrap_or(0.) >= 13.5)
-            .await;
-        let done = host.stop(&id).await;
-        assert_eq!(done["status"], "ready");
+        let done = host.wait(&path, |j| j["inference_owned"] == false).await;
         let saved = done["document"]["segments"]
             .as_array()
             .unwrap()

@@ -25,7 +25,7 @@ function hasPendingPassageSaves(include=()=>true) {
 function renderPassageSaveState(card) {
   const busy=isPassageSaving(card.dataset.segmentId,card.dataset.meetingId);
   card.classList.toggle('passage-saving',busy);
-  card.querySelector('.save-passage').disabled=busy || !passageDrafts.has(card.dataset.segmentId);
+  card.querySelector('.save-passage').disabled=busy || card.dataset.transcriptSection==='corrections' || !passageDrafts.has(card.dataset.segmentId);
   for(const selector of ['.keep-correction','.use-latest','.recover-correction'])card.querySelector(selector).disabled=busy;
   renderSaveState();
 }
@@ -52,6 +52,7 @@ function renderRefinementStatus() {
   $('refinement-status').textContent=noAudio?'No audio was recorded.':unverified?'Recorded audio could not be verified.':({waiting:'Accuracy pass queued · recent words may still change',refining:'Rechecking sealed passages…',paused:'Accuracy pass paused · audio kept for later',complete:'Accuracy pass complete',complete_with_exceptions:'Accuracy pass finished with passage exceptions · your transcript is saved',unresolved:'Accuracy pass incomplete · your transcript is saved'})[status] || '';
   if(status==='unresolved' && selected?.refinement_error)$('refinement-status').textContent+=` · ${selected.refinement_error}`;
   if(saved && !noAudio && !unverified && status==='refining')$('refinement-status').textContent='Rechecking saved passages…';
+  if(finishingMeeting(selected) && !selected.passage_retry)$('refinement-status').textContent=selected.passage_separation?'Separating voices…':'Checking speakers…';
   const timingAccuracy=hostPlatform==='windows'?'Word times are uncalibrated estimates.':'Non-English word times are uncalibrated estimates.';
   $('refinement-status').title=saved?`Re-decode complete saved passages using their captured Auto or explicit language setting. Saved corrections and speaker identities are retained; incomplete results keep their previous words. Passages blocked by language appear in the transcript with repair controls. Long passages require one supported language and unambiguous context timing. ${timingAccuracy}`:'Speakerdesk rechecks sealed passages while recording continues. Incomplete results retain previous words. Passages blocked by language appear in the transcript with repair controls after recording stops. Pause accuracy independently of recording. Your saved corrections are never overwritten.';
   $('refinement-toggle').hidden=noAudio || unverified || status==='complete';
@@ -155,7 +156,11 @@ function liveCard(segment) {
   latest.addEventListener('click',()=>{
     if(selected?.id!==jid || passageSaveOperations.has(key))return;
     const current=doc.segments.find(s=>s.id===segment.id);
-    if(!current){message.textContent='Passage was rearranged. Your draft is retained here for copying.';return;}
+    if(!current){
+      if(card.dataset.transcriptSection!=='corrections')return;
+      passageDrafts.delete(segment.id);recoverablePassageDrafts.delete(segment.id);
+      latest.blur();renderSegments();renderSaveState();return;
+    }
     const pending=passageDrafts.get(segment.id);
     if(pending)recoverablePassageDrafts.set(segment.id,structuredClone(pending));
     passageDrafts.delete(segment.id);latest.blur();text.blur();card.dataset.signature='';renderLiveSegments();
@@ -263,7 +268,7 @@ function renderLiveSegments() {
     card.dataset.start=segment.start;card.dataset.end=segment.end;
     if(card!==cursor)host.insertBefore(card,cursor);cursor=card.nextSibling;
     const draft=passageDrafts.get(segment.id);
-    const uiSignature=JSON.stringify([signature,draft?.text,draft?.revision,recoverablePassageDrafts.has(segment.id),isPassageSaving(segment.id)]);
+    const uiSignature=JSON.stringify([signature,section,draft?.text,draft?.revision,recoverablePassageDrafts.has(segment.id),isPassageSaving(segment.id)]);
     refreshReadingTurnView(card,segment);
     refreshPassageSeparation(card,segment);
     refreshSpeakerRecognition(card,segment);
@@ -283,7 +288,12 @@ function renderLiveSegments() {
     card.classList.toggle('has-new-words',!!draft && draft.revision!==segment.machine_revision);
     card.classList.toggle('has-recoverable-draft',recoverablePassageDrafts.has(segment.id));
     renderPassageSaveState(card);
-    if(draft && draft.revision!==segment.machine_revision) {
+    const displaced=section==='corrections';
+    card.querySelector('.use-latest').textContent=displaced?'Discard draft':'Use latest words';
+    card.querySelector('.save-passage').hidden=displaced;
+    if(displaced) {
+      card.querySelector('.passage-save-status').textContent='This passage changed. Copy your draft before discarding it.';
+    } else if(draft && draft.revision!==segment.machine_revision) {
       card.querySelector('.passage-save-status').textContent='New words arrived. Compare both versions, then keep your correction or use the latest words.';
       card.querySelector('.local-correction-copy').value=draft.text;
       card.querySelector('.latest-machine-words').textContent=segment.text || 'No machine words returned; audio retained.';

@@ -35,6 +35,32 @@ test('prior words can be compared and explicitly restored through protected pass
   }
 });
 
+test('restore a split passage as a group only while both turns are untouched',async()=>{
+  for(const edited of [false,true]) {
+    const f=frontend(path.resolve(__dirname,'..'));f.seed(2,'ready');
+    f.context.edited=edited;
+    f.run(`doc.segments.forEach(row=>row.refinement_window='original-turns');
+      if(edited)doc.segments[1].protected_fields=['text'];
+      const parent={...doc.segments[0],id:'original',text:'Before the split',end:20};
+      window.requests=[];
+      api=async(path,options={})=>{
+        if(!options.method)return {turns:{r0:'v0',r1:'v1'},segments:[parent]};
+        requests.push([path,options.method]);
+        return {...selected,revision:10,document:{...doc,segments:[parent]}};
+      };renderSegments();`);
+    const details=openPassageDetails(f);
+    const button=label=>details.querySelectorAll('button').find(b=>b.textContent===label);
+    const compare=button('Compare prior words');
+    compare.click();await Promise.all(compare.lastEventResults);
+    assert.equal(details.querySelector('.prior-words').textContent,'Before the split');
+    const restore=button('Restore original passage');
+    if(edited){assert.equal(restore,undefined);continue;}
+    restore.click();await Promise.all(restore.lastEventResults);
+    assert.ok(f.run("requests.length===1 && requests[0][0]==='/api/jobs/'+selected.id+'/refinement/revisions/original-turns/restore' && requests[0][1]==='POST'"));
+    assert.equal(f.run("doc.segments.map(r=>r.id).join()"),'original');
+  }
+});
+
 test('a pending history comparison cannot append one passage\'s words or restore action to another passage\'s inspector',async()=>{
   const f=frontend(path.resolve(__dirname,'..'));f.seed(2);
   f.run(`doc.segments.forEach(row=>row.refinement_window=row.id);window.historyRequests={};

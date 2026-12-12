@@ -147,7 +147,7 @@ main{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--pape
 .rolling-time{font-size:12px;font-variant-numeric:tabular-nums}.rolling-actions{display:none;gap:9px;margin-top:3px}
 .rolling-segment textarea:focus~.rolling-actions,.rolling-actions:focus-within,.rolling-segment.has-draft .rolling-actions{display:flex}
 .rolling-actions button{min-height:25px;padding:2px 7px;font-size:12px}.rolling-actions .text-button{display:none}
-.rolling-segment.has-new-words .rolling-actions .text-button{display:inline-flex}.passage-save-status{font-size:12px}
+.rolling-segment[data-transcript-section="corrections"] .rolling-actions .use-latest,.rolling-segment.has-new-words .rolling-actions .text-button{display:inline-flex}.passage-save-status{font-size:12px}
 .rolling-actions .keep-correction,.rolling-actions .recover-correction,.passage-comparison{display:none}
 .rolling-segment.has-new-words .keep-correction,.rolling-segment.has-recoverable-draft .recover-correction{display:inline-flex}
 .rolling-segment.has-recoverable-draft .rolling-actions{display:flex}

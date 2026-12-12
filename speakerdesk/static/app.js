@@ -23,6 +23,7 @@ let playbackSegments = new Map(), playbackCards = new Map(), playingCards = new 
 const narrowLayout = () => matchMedia('(max-width: 900px)').matches;
 const liveStatuses = ['starting','recording','paused','finishing'];
 const isLive = () => selected && liveStatuses.includes(selected.status);
+const finishingMeeting = job => job?.kind==='meeting' && job.status==='ready' && !!job.inference_owned;
 const isProgressiveImport = () => selected?.kind === 'import' && selected.import_resumable === true;
 // One binding map supplies keyboard dispatch and every UI shortcut hint.
 const actionShortcuts = Object.freeze({settings:',','new-meeting':'n','import-recording':'o',find:'f',save:'s'});
@@ -703,7 +704,7 @@ function savedCard(segment) {
 function renderSegments() {
   renderSpeakerList();
   // Delete and Undo use both editors. They never switch a saved passage to live editing.
-  if(isLive() || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() ||
+  if(isLive() || finishingMeeting(selected) || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() ||
       hasPendingPassageSaves(op=>op.changes?.deleted===undefined) ||
       doc.segments.some(segment=>segment.refinement_state==='provisional') ||
       ['waiting','refining'].includes(selected.refinement_status)){renderLiveSegments();return;}
@@ -878,7 +879,18 @@ function appendPassageHistory(host,segment) {
       const original=history.segments.find(row=>row.id===segment.id);
       const sameRange=compared && !compared.deleted && original?.start===compared.start && original?.end===compared.end;
       host.append(node('p',previous || 'No previous legible words.','prior-words'));
-      if(previous && sameRange) {
+      if(history.turns && previous) {
+        const group=Object.keys(history.turns).map(id=>doc.segments.find(row=>row.id===id));
+        if(group.every(row=>row && !row.deleted && !row.separation_candidate && !row.retry_candidate && !row.protected_fields?.length)) {
+          const restore=node('button','Restore original passage','text-button');restore.type='button';
+          restore.addEventListener('click',async()=>{
+            if(selected?.id!==jid || restore.disabled)return;
+            restore.disabled=true;
+            try {await separationRequest(`/refinement/revisions/${encodeURIComponent(segment.refinement_window)}/restore`);}
+            catch(error){notice(error.message,true);restore.disabled=false;}
+          });host.append(restore);
+        } else host.append(node('p','Resolve voice estimates or copy the original words to keep your edits.','passage-review'));
+      }else if(previous && sameRange) {
         const restore=node('button','Restore prior words','text-button');restore.type='button';
         restore.addEventListener('click',async()=>{
           const current=doc.segments.find(row=>row.id===segment.id);if(!current || selected?.id!==jid)return;
@@ -1699,7 +1711,7 @@ async function poll() {
       // Conditional replies always carry fresh metadata; retain only the server
       // document. Never merge old duration, language, busy or Pause receipts.
       if(next.unchanged===true && next.revision===selected.revision)next.document=selected.document;
-      if (next.revision !== selected.revision) { doc = next.document ? structuredClone(next.document) : null; selected = next; if(isLive() || hasPassageDrafts()){renderSegments();refreshIdentitySuggestions();updateNameControls();}else renderEditor(); }
+      if (next.revision !== selected.revision || finishingMeeting(next)!==finishingMeeting(selected)) { doc = next.document ? structuredClone(next.document) : null; selected = next; if(isLive() || hasPassageDrafts()){renderSegments();refreshIdentitySuggestions();updateNameControls();}else renderEditor(); }
       selected = next; setStatus();
       if (finished) notice('');
       if ((changedAudio || finished) && !isLive() && selected.duration) $('player').src = `/api/jobs/${selected.id}/audio`;

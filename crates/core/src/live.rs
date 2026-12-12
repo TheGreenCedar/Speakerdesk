@@ -5,9 +5,11 @@
 //! reconciliation. Model calls go through [`crate::models::Models`]. This module
 //! reads bounded crops from the retained WAV; it does not load MLX.
 
+pub mod aliases;
 mod context;
 mod finished;
 mod language_context;
+pub mod turns;
 pub use context::Refinement as SavedRefinement;
 pub use finished::{SpeakerTracker, finish_speaker_tracks};
 pub use language_context::{MainLanguageSummary, borrowed_context_current, saved_language_context};
@@ -159,7 +161,7 @@ pub fn utterance_id(job_id: &str, epoch: i64, start_sample: i64) -> String {
     format!("utterance-{}", &sha256_hex(seed.as_bytes())[..24])
 }
 
-fn speaker_label(speaker: &str) -> String {
+pub fn speaker_label(speaker: &str) -> String {
     if let Some(digits) = speaker.strip_prefix("speaker_")
         && let Ok(index) = digits.parse::<i64>()
     {

@@ -691,7 +691,7 @@ impl Vocabulary {
     }
 }
 
-fn pcm_sha256(pcm: &[f32]) -> String {
+pub fn pcm_sha256(pcm: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(pcm.len() * 4);
     bytes.extend(pcm.iter().flat_map(|v| v.to_le_bytes()));
     sha256_hex(&bytes)

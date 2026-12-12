@@ -197,7 +197,7 @@ pub(crate) fn validated_segment(
     Ok(segment_from_map(object.clone(), sid, start, end))
 }
 
-pub(crate) fn sort_segments(segments: &mut [Segment]) {
+pub fn sort_segments(segments: &mut [Segment]) {
     segments.sort_by(|left, right| {
         left.start
             .total_cmp(&right.start)

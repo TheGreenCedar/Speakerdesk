@@ -98,31 +98,6 @@ pub fn eligible(job: &Job, segment: &Segment) -> Result<(), ApiError> {
             "Separate an original passage after the recording is ready.",
         ));
     }
-    eligible_source(job, segment)
-}
-
-/// Capture's serial owner may process a completed original passage under its
-/// existing operation. Manual saved-passage routes keep their ready-only guard.
-pub fn eligible_live(job: &Job, segment: &Segment) -> Result<(), ApiError> {
-    if !matches!(
-        job.status.as_str(),
-        "recording" | "paused" | "finishing" | "ready"
-    ) || segment.canonical_utterance_id.is_none()
-        || segment.rest.get("canonical_state").and_then(Value::as_str) != Some("sealed")
-        || segment
-            .protected_fields
-            .as_ref()
-            .is_some_and(|fields| !fields.is_empty())
-    {
-        return Err(ApiError::new(
-            409,
-            "Live separation needs a completed, unedited passage.",
-        ));
-    }
-    eligible_source(job, segment)
-}
-
-fn eligible_source(job: &Job, segment: &Segment) -> Result<(), ApiError> {
     if segment.separation.is_some() {
         return Err(ApiError::new(409, "Separate an original passage."));
     }
@@ -215,23 +190,6 @@ pub fn accept(
     passage_id: &str,
     candidate_id: &str,
 ) -> Result<[Segment; 2], ApiError> {
-    accept_current(job, passage_id, candidate_id, false)
-}
-
-pub fn accept_live(
-    job: &mut Job,
-    passage_id: &str,
-    candidate_id: &str,
-) -> Result<[Segment; 2], ApiError> {
-    accept_current(job, passage_id, candidate_id, true)
-}
-
-fn accept_current(
-    job: &mut Job,
-    passage_id: &str,
-    candidate_id: &str,
-    live: bool,
-) -> Result<[Segment; 2], ApiError> {
     let candidate = job
         .document
         .as_ref()
@@ -240,17 +198,7 @@ fn accept_current(
         .filter(|c| c.id == candidate_id)
         .cloned()
         .ok_or_else(|| ApiError::new(409, "This separation candidate is no longer available."))?;
-    let current = if live {
-        job.document
-            .as_ref()
-            .and_then(|d| d.segments.iter().find(|s| s.id == passage_id))
-            .is_some_and(|s| {
-                eligible_live(job, s).is_ok() && source_key(job, s) == candidate.source_key
-            })
-    } else {
-        fresh(job, &candidate)
-    };
-    if !current {
+    if !fresh(job, &candidate) {
         return Err(ApiError::new(
             409,
             "The passage changed. Separate its current words and audio again.",
@@ -491,7 +439,7 @@ mod tests {
         serde_json::from_value(json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"mix","status":"ready","language":"en","duration":2.,"created":0.,"updated":0.,"document":{"speakers":{},"segments":[{"id":"p","start":0.,"end":2.,"speaker":"overlap","text":"mixed words","audio_revision":0,"speaker_activity":{"audio_revision":0,"observed_end_sample":32000,"regions":[{"start_sample":0,"end_sample":32000,"speakers":["speaker_0","speaker_1"]}]}}]}})).unwrap()
     }
     #[test]
-    fn completed_capture_overlap_does_not_require_stop() {
+    fn completed_capture_overlap_waits_for_stop() {
         let mut job = job();
         job.status = "recording".into();
         let row = &mut job.document.as_mut().unwrap().segments[0];
@@ -501,7 +449,8 @@ mod tests {
             eligible(&job, &job.document.as_ref().unwrap().segments[0]).is_err(),
             "manual routes remain saved-only"
         );
-        assert!(eligible_live(&job, &job.document.as_ref().unwrap().segments[0]).is_ok());
+        job.status = "ready".into();
+        assert!(eligible(&job, &job.document.as_ref().unwrap().segments[0]).is_ok());
     }
     #[test]
     fn requires_actual_concurrency_and_exactly_two_tracks() {

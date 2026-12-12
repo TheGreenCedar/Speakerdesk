@@ -9,9 +9,11 @@ Open **Speakerdesk** from the application menu. Choose **New meeting**, **Import
 - Select the microphone and output in **System Settings → Sound** before recording. PipeWire with its Pulse server or PulseAudio must be running. Switching defaults interrupts the meeting. **System audio** includes all apps on the default output. Microphone-only meetings use the output privately for echo cancellation.
 - **Auto** can misidentify short speech and live text can lag behind the recording. For a single-language meeting or note, set that language in Settings. After Stop, wait for the saved transcript to finish.
 - In a note, hold **Ctrl+Shift+Space** or the microphone button and wait for **Listening**. **Dictation → Use in other apps** optionally asks the desktop to bind a shortcut until quit. Use a standard accessible text field with no selection. Check the original field if delivery is uncertain.
-- Speaker labels and manual naming are available. Saved voice enrollment and recognition are disabled pending Linux calibration. There is no signed Linux update channel.
+- After Stop, Speakerdesk can match speakers within the same recording using clear solo speech. Manual names remain available. Saved voice enrollment and recognition are disabled pending Linux calibration. There is no signed Linux update channel.
 
 The seven models use ONNX Runtime 1.27.0. Speakerdesk tries hardware Vulkan devices, preferring a discrete GPU. It checks each accelerated model against a known result before processing audio. On the tested Radeon RX 7900 XT, Vulkan ran part of the Cohere speech encoder and the Nemotron speaker-tracking encoder. Decoding, word timing and the other models run on CPU. The app falls back to CPU if a check or GPU operation fails. Launch with `SPEAKERDESK_LINUX_CPU=1` to force CPU execution.
+
+The temporary matching policy is specific to the Linux ReDimNet2-B6 CPU model. It requires two solo references, a score of at least 0.80 and a lead of 0.15. In a small check with four synthetic Flite voices, 11 of 12 solo queries matched and four of six two-voice mixtures matched both speakers. These tests measure matching only. They do not establish real meeting accuracy.
 
 Tests used synthetic speech on virtual devices, isolated KDE Wayland and X11 sessions, and a simulated shortcut portal with a real GTK text field. Real KDE permission approval, physical microphones, room echo and insertion into other kinds of controls remain unverified.
 

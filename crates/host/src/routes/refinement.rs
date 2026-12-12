@@ -1,8 +1,10 @@
 //! Canonical accuracy publication shared by saved work and the owned live worker.
 mod rolling;
+mod turns;
 use super::*;
 pub(crate) use rolling::{Rolling, Runner};
 use speakerdesk_core::{document::Segment, live};
+pub(crate) use turns::finish_turns;
 
 const RETAINED: &str = "Accuracy pass paused. Saved words and audio are retained.";
 
@@ -59,6 +61,39 @@ pub(crate) async fn history(
         })();
         match result {
             Ok(value) => Json(value).into_response(),
+            Err(error) => from_api(error),
+        }
+    })
+    .await
+}
+
+pub(crate) async fn restore_turns(
+    State(app): State<AppState>,
+    AxumPath((jid, window)): AxumPath<(String, String)>,
+) -> Response {
+    blocking(move || {
+        let result = (|| {
+            let id = require_job_id(&jid)?;
+            let mut store = app.store();
+            if app
+                .shared
+                .operations
+                .lock()
+                .expect("operations")
+                .contains_key(&id)
+            {
+                return Err(ApiError::new(
+                    409,
+                    "Wait for this meeting to finish processing.",
+                ));
+            }
+            store
+                .update_job(&id, |job| turns::restore(job, &window))?
+                .map(|(job, ())| job)
+                .ok_or_else(|| ApiError::new(404, NOT_FOUND))
+        })();
+        match result {
+            Ok(job) => Json(stored_job_json(&job)).into_response(),
             Err(error) => from_api(error),
         }
     })
@@ -157,9 +192,16 @@ fn begin_guarded(
     let admission = app.admission.clone();
     let queue = app.worker.queue_handle();
     let generation = operation.generation;
+    let meeting = job.kind == JobKind::Meeting;
     app.worker.enqueue(move || {
         if let Err(error) = execute(&operation, models.as_ref()) {
             tracing::error!(?error, "saved accuracy pass could not publish its state");
+            return;
+        }
+        if meeting {
+            operation.check_saved_voices(models.as_ref());
+            separation::finish_meeting(&operation, models.as_ref());
+            return;
         }
         drop(operation);
         drop(lease);

@@ -143,35 +143,18 @@ pub trait ApplicationModels: Send + Sync {
         self.separate_passage(pcm, language, cancellation)
             .map(|(audio, voices)| (audio, voices, std::array::from_fn(|_| Vec::new())))
     }
-    /// Capture yields to live audio between separation and each bounded decode.
-    fn separate_audio(
-        &self,
-        pcm: &[f32],
-        cancellation: &CancellationToken,
-    ) -> Result<speakerdesk_core::ipc::SeparatedAudio, speakerdesk_core::error::ChildError> {
-        let models = self
-            .live_models(cancellation)
-            .ok_or(speakerdesk_core::error::ChildError::Unimplemented)?;
-        let audio = speakerdesk_core::models::Models::separate(&models, pcm)?;
-        speakerdesk_core::separation::prepare_audio(audio, pcm.len())
-    }
-    fn decode_separated_voice(
-        &self,
-        pcm: &[f32],
-        language: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<speakerdesk_core::separation::CandidateVoice, speakerdesk_core::error::ChildError>
-    {
-        let models = self
-            .live_models(cancellation)
-            .ok_or(speakerdesk_core::error::ChildError::Unimplemented)?;
-        speakerdesk_core::separation::decode_voice(&models, pcm, language)
-    }
     fn voice_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
         None
     }
+    fn meeting_track_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
+        self.voice_policy()
+    }
     fn separated_voice_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
         None
+    }
+    /// Temporary matches against this recording only. Never authorizes enrollment.
+    fn automatic_track_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
+        self.separated_voice_policy()
     }
     fn embed_voice(
         &self,
@@ -329,7 +312,8 @@ impl AppState {
         self.worker.drain();
     }
 
-    pub(crate) fn queue_separation(&self, id: JobId, generation: u64) {
+    #[cfg(test)]
+    fn queue_separation(&self, id: JobId, generation: u64) {
         let shared = self.shared.clone();
         let admission = self.admission.clone();
         self.worker.queue_handle().enqueue(move || {
@@ -473,7 +457,9 @@ impl AppState {
                             job.status = "uploaded".into();
                             job.message = "Transcription interrupted. Saved audio is kept.".into();
                         }
-                        if matches!(operation.activity, Activity::Recording { .. }) {
+                        if matches!(operation.activity, Activity::Recording { .. })
+                            && job.status != "ready"
+                        {
                             job.status = "failed".into();
                             job.message =
                                 "Recording interrupted. Captured audio and edits are retained."
@@ -1156,10 +1142,6 @@ impl OperationGuard {
             parent: Some(self.clone()),
         })
     }
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// Capture's serial owner keeps its recording activity and operation generation.
     /// This does not admit another refinement worker or relax saved/manual routes.
     pub(crate) fn check_live_voice_step(

@@ -27,6 +27,7 @@ pub(crate) fn check_saved_voices(
     // the parent's serial model connection; nothing waits to display the words.
     if published.kind == speakerdesk_core::document::JobKind::Meeting {
         reconcile_finished(database, root, models, operation, published);
+        crate::routes::refinement::finish_turns(operation, models);
     }
     let mut checks = Checks::new(false);
     loop {
@@ -52,9 +53,21 @@ fn reconcile_finished(
     let Some(worker) = models.live_models(&operation.cancellation) else {
         return;
     };
-    let document = match SpeakerTracker::finish(&worker, published, |row| {
-        source_reader(root, published, row)
-    }) {
+    let open = |row: &Segment| source_reader(root, published, row);
+    let mut consent = None;
+    let result = SpeakerTracker::finish(&worker, published, open).and_then(|tracks| {
+        let Some(policy) = models.meeting_track_policy().filter(|_| tracks.is_none()) else {
+            return Ok(tracks);
+        };
+        let store = database.lock().expect("store");
+        let Some(generation) = recognition_generation(&store) else {
+            return Ok(None);
+        };
+        consent = Some(generation);
+        drop(store);
+        speakerdesk_core::live::aliases::reconcile(&worker, published, &policy, open)
+    });
+    let document = match result {
         Ok(Some(document)) => document,
         Ok(None) => return,
         Err(error) => {
@@ -62,14 +75,20 @@ fn reconcile_finished(
             return;
         }
     };
-    if let Err(error) = publish_tracks(
-        &mut database.lock().expect("store"),
-        operation,
-        published,
-        document,
-    ) {
+    let mut store = database.lock().expect("store");
+    if consent.is_some() && recognition_generation(&store) != consent {
+        return;
+    }
+    if let Err(error) = publish_tracks(&mut store, operation, published, document) {
         tracing::warn!(message=%error.message,"retaining current speaker assignments");
     }
+}
+
+fn recognition_generation(store: &SqliteJobStore) -> Option<Option<String>> {
+    if store.preference("voice_recognition").ok()?.as_deref() == Some("false") {
+        return None;
+    }
+    store.preference("voice_recognition_generation").ok()
 }
 
 fn source_reader(root: &Path, job: &Job, row: &Segment) -> Option<RecordingReader> {
@@ -104,6 +123,24 @@ pub(super) fn publish_tracks(
                 return Err(voice_http::conflict(
                     "Meeting changed during speaker analysis.",
                 ));
+            }
+            if current.status == "ready"
+                && let Some(completed) = current
+                    .extra
+                    .get_mut("rolling_refinement")
+                    .and_then(|p| p.get_mut("completed"))
+                    .and_then(serde_json::Value::as_object_mut)
+                && let Some(previous) = &published.document
+            {
+                for (old, new) in previous.segments.iter().zip(&document.segments) {
+                    if old.id == new.id
+                        && old != new
+                        && let Some(version) = completed.get_mut(&old.id)
+                        && version.as_str() == Some(&speakerdesk_core::live::segment_version(old))
+                    {
+                        *version = json!(speakerdesk_core::live::segment_version(new));
+                    }
+                }
             }
             current.document = Some(document);
             let generation = current
