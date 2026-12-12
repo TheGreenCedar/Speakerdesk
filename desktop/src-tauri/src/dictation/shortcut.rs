@@ -1,22 +1,27 @@
 //! One saved key for notes and optional system-wide dictation. Only the
 //! registration is session-scoped. This module never requests capture access.
 use super::{disable, handle_key, local_port, HELD};
-use global_hotkey::{
-    hotkey::{HotKey, Modifiers},
-    GlobalHotKeyEvent, GlobalHotKeyManager,
-};
+use global_hotkey::hotkey::{HotKey, Modifiers};
+#[cfg(not(target_os = "linux"))]
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(target_os = "linux")]
+use portal::Registration;
+#[cfg(not(target_os = "linux"))]
+use std::rc::Rc;
 use std::{
     cell::RefCell,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    rc::Rc,
 };
 use tauri::{menu::CheckMenuItem, App, AppHandle, Manager, WebviewWindow, Wry};
 
 const DEFAULT: &str = "Control+Shift+Space";
 const INVALID: &str = "Use Ctrl, Alt or a system modifier with a letter, number, Space or F1–F12.";
 const RESERVED: &str = "That shortcut is reserved. Choose another combination.";
+#[cfg(any(test, not(target_os = "linux")))]
 const CONFLICT: &str = "This shortcut is unavailable. Choose another or check other apps using it.";
 
 fn parse(value: &str) -> Result<HotKey, &'static str> {
@@ -64,8 +69,18 @@ fn parse(value: &str) -> Result<HotKey, &'static str> {
 }
 
 fn menu_title(value: &str) -> String {
-    let system = if cfg!(windows) { "Win" } else { "Cmd" };
-    let alt = if cfg!(windows) { "Alt" } else { "Option" };
+    let system = if cfg!(windows) {
+        "Win"
+    } else if cfg!(target_os = "linux") {
+        "Super"
+    } else {
+        "Cmd"
+    };
+    let alt = if cfg!(target_os = "macos") {
+        "Option"
+    } else {
+        "Alt"
+    };
     let key = value
         .replace("Control+", "Ctrl+")
         .replace("Alt+", &format!("{alt}+"))
@@ -91,11 +106,13 @@ fn save(path: &Path, value: &str) -> io::Result<()> {
 
 // During a rebind both keys briefly share the same OS event handler. Dropping
 // the uncommitted registration on a save error leaves the previous key live.
+#[cfg(not(target_os = "linux"))]
 struct Registration {
     manager: Rc<GlobalHotKeyManager>,
     key: HotKey,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Registration {
     fn acquire(current: Option<&Self>, key: HotKey) -> Result<Self, &'static str> {
         let manager = match current {
@@ -107,6 +124,7 @@ impl Registration {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = self.manager.unregister(self.key);
@@ -194,7 +212,9 @@ pub fn menu_item(app: &App) -> tauri::Result<CheckMenuItem<Wry>> {
     )?;
     KEYS.set(Some(keys));
     app.manage(Menu(item.clone(), path));
+    #[cfg(not(target_os = "linux"))]
     let handle = app.handle().clone();
+    #[cfg(not(target_os = "linux"))]
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
         let app = handle.clone();
         let _ = handle.run_on_main_thread(move || {
@@ -232,19 +252,43 @@ pub(super) fn request(window: WebviewWindow, action: &str) {
 }
 
 fn update(app: &AppHandle, action: &str) {
+    #[cfg(not(target_os = "linux"))]
+    finish_update(app, action, Registration::acquire, "");
+    #[cfg(target_os = "linux")]
+    portal::update(app, action);
+}
+
+fn finish_update(
+    app: &AppHandle,
+    action: &str,
+    acquire: impl FnOnce(Option<&Registration>, HotKey) -> Result<Registration, &'static str>,
+    problem: &str,
+) {
     let menu = app.state::<Menu>();
     let Some((enabled, value, error)) = KEYS.with_borrow_mut(|slot| {
         let keys = slot.as_mut()?;
         let error = keys
-            .apply(action, &menu.1, Registration::acquire)
+            .apply(action, &menu.1, acquire)
             .err()
             .unwrap_or_default();
         Some((keys.registration.is_some(), keys.value.clone(), error))
     }) else {
         return;
     };
+    let error = if problem.is_empty() { error } else { problem };
+    #[cfg(target_os = "linux")]
+    let assigned = KEYS.with_borrow(|slot| {
+        slot.as_ref()?
+            .registration
+            .as_ref()
+            .map(|r| r.label.clone())
+    });
+    #[cfg(not(target_os = "linux"))]
+    let assigned: Option<String> = None;
     let _ = menu.0.set_checked(enabled);
-    let _ = menu.0.set_text(menu_title(&value));
+    let _ = menu
+        .0
+        .set_text(menu_title(assigned.as_deref().unwrap_or(&value)));
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -253,9 +297,10 @@ fn update(app: &AppHandle, action: &str) {
     }
     if local_port(&window).is_some() {
         let _ = window.eval(format!(
-            "window.speakerdeskGlobal?.shortcut({enabled},{},{})",
+            "window.speakerdeskGlobal?.shortcut({enabled},{},{},{})",
             serde_json::json!(value),
-            serde_json::json!(error)
+            serde_json::json!(error),
+            serde_json::json!(assigned)
         ));
     }
 }

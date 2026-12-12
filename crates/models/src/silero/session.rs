@@ -1,6 +1,6 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::operation::Operation as Cancellation;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool as Cancellation;
 use std::sync::atomic::Ordering;
 
@@ -98,14 +98,14 @@ impl Session {
             let peak = original.iter().map(|s| s.abs()).fold(0.0, f32::max);
             let gain = self.fixed_gain.unwrap_or_else(|| peak_gain(peak));
             self.pending[valid..].fill(0.0);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             let raw_p = network.step(&self.pending, &mut self.raw)?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let raw_p = network.step(&self.pending, &mut self.raw, cancel)?;
             let normalized = self.pending.map(|s| s * gain);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             let norm_p = network.step(&normalized, &mut self.normalized)?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let norm_p = network.step(&normalized, &mut self.normalized, cancel)?;
             frames.push(VadFrame {
                 start: self.observed,

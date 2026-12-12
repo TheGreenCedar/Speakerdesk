@@ -11,7 +11,7 @@ use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
 };
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod dictation;
 mod exports;
 #[cfg(target_os = "macos")]
@@ -29,7 +29,9 @@ const CAPTURE_HELPER: &str = "speakerdesk-capture.exe";
 const CAPTURE_HELPER: &str = "speakerdesk-capture";
 #[cfg(windows)]
 const ECHO_LIBRARY: &str = "speakerdesk_echo.dll";
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+const ECHO_LIBRARY: &str = "libspeakerdesk_echo.so";
+#[cfg(not(any(windows, target_os = "linux")))]
 const ECHO_LIBRARY: &str = "libspeakerdesk_echo.dylib";
 fn runtime_is_current(app: &tauri::AppHandle, generation: u64) -> bool {
     app.state::<RuntimeChild>()
@@ -206,7 +208,12 @@ impl RuntimeSettings {
             (resources.join("runtime/ThirdPartyNotices.txt"), false),
             (resources.join("THIRD_PARTY_NOTICES.txt"), false),
         ]);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        artifacts.extend([
+            (resources.join("runtime/libonnxruntime.so"), false),
+            (resources.join("speakerdesk-dictation"), true),
+        ]);
+        #[cfg(not(any(windows, target_os = "linux")))]
         artifacts.extend([
             (resources.join("mlx/mlx.metallib"), false),
             (contents.join("Frameworks/libmlx.dylib"), false),
@@ -406,7 +413,12 @@ fn recover_runtime(app: &tauri::AppHandle) -> Result<(), String> {
 fn recovery_description(_app: &tauri::AppHandle) -> String {
     "Reinstall the approved Windows installer for this user. Recordings and recovery copies remain in Speakerdesk's separate storage folder.".into()
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn recovery_description(_app: &tauri::AppHandle) -> String {
+    "Reinstall the Linux build. Recordings and recovery copies remain in Speakerdesk’s data folder."
+        .into()
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn recovery_description(app: &tauri::AppHandle) -> String {
     let settings = app.state::<RuntimeSettings>();
     let backup = Some(&settings.executable).and_then(|exe| {
@@ -460,7 +472,7 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             menus::install(app)?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let item = dictation::menu_item(app)?;
                 let edit = tauri::menu::Submenu::with_items(app, "Edit", true, &[&item])?;
@@ -474,14 +486,30 @@ fn main() {
             let port = Arc::new(AtomicU16::new(0));
             let navigation_port = port.clone();
             let download_port = port.clone();
-            let window=WebviewWindowBuilder::new(app,"main",WebviewUrl::App("index.html".into()))
+            let builder=WebviewWindowBuilder::new(app,"main",WebviewUrl::App("index.html".into()));
+            #[cfg(target_os = "linux")]
+            let builder = {
+                let local = port.clone();
+                builder.on_permission_request(move |view, kind| {
+                    use tauri::webview::{PermissionKind, PermissionResponse};
+                    let expected = local.load(Ordering::Relaxed);
+                    if matches!(kind, PermissionKind::Microphone) && expected != 0 &&
+                        view.url().is_ok_and(|url| url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(expected))
+                    {
+                        PermissionResponse::Allow
+                    } else {
+                        PermissionResponse::Deny
+                    }
+                })
+            };
+            let window=builder
                 .title("Speakerdesk").inner_size(1280.0,800.0).min_inner_size(1000.0,680.0)
                 .initialization_script(if cfg!(target_os = "macos") {
                     "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true; window.speakerdeskNativeMenu = true; window.speakerdeskNativeDictation = true;"
                 } else if cfg!(windows) {
                     "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true; window.speakerdeskNativeDictation = true;"
                 } else {
-                    "window.speakerdeskNativeExport = true; window.speakerdeskNativeUpdater = true;"
+                    "window.speakerdeskNativeExport = true; window.speakerdeskNativeDictation = true;"
                 })
                 .on_document_title_changed(|window, title| {
                     #[cfg(any(target_os = "macos", windows))]
@@ -491,9 +519,9 @@ fn main() {
                         }
                         return;
                     }
-                    #[cfg(any(target_os = "macos", windows))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     dictation::title_changed(window, title);
-                    #[cfg(not(any(target_os = "macos", windows)))]
+                    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                     let _ = (window, title);
                 })
                 .on_navigation(move |url| {
@@ -523,14 +551,24 @@ fn main() {
                     }
                     true
                 }).build()?;
+            #[cfg(target_os = "linux")]
+            window.with_webview(|view| {
+                use webkit2gtk::{SettingsExt, WebViewExt};
+                if let Some(settings) = view.inner().settings() {
+                    settings.set_enable_media_stream(true);
+                }
+            })?;
             let close_handle=app.handle().clone();window.on_window_event(move|event|{
                 if let tauri::WindowEvent::CloseRequested{api,..}=event {
                     if close_handle.state::<updates::Updates>().protects_exit() || close_handle.state::<updates::Updates>().replacing_bundle(){api.prevent_close();close_handle.exit(0);}
                     else if !close_handle.state::<recovery::Recovery>().approved(){api.prevent_close();recovery::close(&close_handle);}
                 }
             });
-            let capture_helper=app.path().resource_dir()?.join(CAPTURE_HELPER);
             let executable = std::env::current_exe()?;
+            #[cfg(target_os = "linux")]
+            let capture_helper = executable.with_file_name(CAPTURE_HELPER);
+            #[cfg(not(target_os = "linux"))]
+            let capture_helper = app.path().resource_dir()?.join(CAPTURE_HELPER);
             app.manage(RuntimeSettings::new(storage, models, capture_helper, executable, port));
             app.manage(updates::Updates::start(app.handle().clone()));
             start_runtime(app.handle()).map_err(std::io::Error::other)?;
@@ -593,6 +631,9 @@ mod runtime_tests {
                 "Contents/Resources/speakerdesk-capture",
                 "Contents/Resources/speakerdesk-capture.capability.json",
                 "Contents/Resources/libspeakerdesk_echo.dylib",
+                "Contents/Resources/speakerdesk-dictation",
+                "Contents/Resources/libspeakerdesk_echo.so",
+                "Contents/Resources/runtime/libonnxruntime.so",
                 "Contents/Resources/localvqe-v1.2-1.3M-f32.gguf",
                 "Contents/Resources/mlx/mlx.metallib",
                 "Contents/Frameworks/libmlx.dylib",
@@ -689,7 +730,7 @@ mod runtime_tests {
         for name in [
             "speakerdesk-capture",
             "speakerdesk-capture.capability.json",
-            "libspeakerdesk_echo.dylib",
+            ECHO_LIBRARY,
         ] {
             fs::remove_file(bundle.0.join("Contents/Resources").join(name)).unwrap();
         }
@@ -727,7 +768,7 @@ mod runtime_tests {
                     settings.capture_helper.display().to_string(),
                     settings
                         .capture_helper
-                        .with_file_name("libspeakerdesk_echo.dylib")
+                        .with_file_name(ECHO_LIBRARY)
                         .display()
                         .to_string()
                 ]
@@ -744,9 +785,18 @@ mod runtime_tests {
             "Contents/MacOS/speakerdesk",
             "Contents/Resources/speakerdesk-capture",
             "Contents/Resources/speakerdesk-capture.capability.json",
+            #[cfg(not(target_os = "linux"))]
             "Contents/Resources/libspeakerdesk_echo.dylib",
+            #[cfg(target_os = "linux")]
+            "Contents/Resources/speakerdesk-dictation",
+            #[cfg(target_os = "linux")]
+            "Contents/Resources/libspeakerdesk_echo.so",
+            #[cfg(target_os = "linux")]
+            "Contents/Resources/runtime/libonnxruntime.so",
             "Contents/Resources/localvqe-v1.2-1.3M-f32.gguf",
+            #[cfg(not(target_os = "linux"))]
             "Contents/Resources/mlx/mlx.metallib",
+            #[cfg(not(target_os = "linux"))]
             "Contents/Frameworks/libmlx.dylib",
         ] {
             let file = bundle.0.join(relative);
@@ -766,12 +816,13 @@ mod runtime_tests {
             .contains("differs"));
         fs::write(&settings.capture_helper, b"native boundary fixture").unwrap();
         let outside = Bundle::new();
-        fs::remove_dir_all(bundle.0.join("Contents/Frameworks")).unwrap();
-        std::os::unix::fs::symlink(
-            outside.0.join("Contents/Frameworks"),
-            bundle.0.join("Contents/Frameworks"),
-        )
-        .unwrap();
+        let linked = if cfg!(target_os = "linux") {
+            "Contents/Resources/runtime"
+        } else {
+            "Contents/Frameworks"
+        };
+        fs::remove_dir_all(bundle.0.join(linked)).unwrap();
+        std::os::unix::fs::symlink(outside.0.join(linked), bundle.0.join(linked)).unwrap();
         assert!(settings
             .validate_artifacts()
             .unwrap_err()

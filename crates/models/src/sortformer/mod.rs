@@ -167,10 +167,10 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "network_windows.rs"]
 pub mod network;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "session_windows.rs"]
 pub mod session;

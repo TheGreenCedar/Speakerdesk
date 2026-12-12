@@ -84,7 +84,9 @@ window.speakerdeskDictation=(()=>{
     }catch(e){
       if(session===s){
         const blocked=e.name==='NotAllowedError';
-        cancel(blocked?'Allow microphone access to dictate.':e.message,blocked);
+        if(typeof hostPlatform!=='undefined' && hostPlatform==='linux' && (blocked || ['NotReadableError','NotFoundError'].includes(e.name))){
+          cancel('Choose an available default microphone in System Settings → Sound, unmute it and try again.');
+        }else cancel(blocked?'Allow microphone access to dictate.':e.message,blocked);
       }
       return false;
     }

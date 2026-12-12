@@ -68,7 +68,7 @@ impl CaptureSupervisor {
         config: CaptureConfig,
         stop_bound: Duration,
     ) -> Result<CaptureSession, CaptureError> {
-        let capture_system = config.system || (config.microphone && helper.windows_capture());
+        let capture_system = config.system || (config.microphone && helper.raw_reference());
         let contract = helper
             .start_contract(config.microphone && config.system)
             .map(str::to_owned);

@@ -416,6 +416,7 @@ impl AppState {
                     && [
                         speakerdesk_core::timing_policy::NANO,
                         speakerdesk_core::timing_policy::WINDOWS,
+                        speakerdesk_core::timing_policy::LINUX,
                     ]
                     .iter()
                     .any(|provider| report.model == provider.checkpoint)
@@ -2251,6 +2252,26 @@ mod tests {
         assert_eq!(body["readiness"]["configured"], false);
         let _ = shutdown.send(());
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    #[test]
+    fn word_timing_readiness_accepts_each_initialized_native_checkpoint() {
+        use speakerdesk_core::{ipc::SetupModelReport, timing_policy};
+        let state = AppState::new();
+        for (checkpoint, ok, expected) in [
+            (timing_policy::NANO.checkpoint, true, true),
+            (timing_policy::WINDOWS.checkpoint, true, true),
+            (timing_policy::LINUX.checkpoint, true, true),
+            (timing_policy::LINUX.checkpoint, false, false),
+            ("unknown-checkpoint", true, false),
+        ] {
+            state.set_model_reports(vec![SetupModelReport {
+                model: checkpoint.into(),
+                ok,
+                timing_ms: 0,
+            }]);
+            assert_eq!(state.alignment_ready(), expected, "{checkpoint}");
+        }
     }
 
     #[tokio::test]

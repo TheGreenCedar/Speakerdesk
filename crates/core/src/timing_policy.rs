@@ -55,8 +55,22 @@ pub const WINDOWS: Descriptor = Descriptor {
     accuracy_languages: &[],
 };
 
+/// Linux runs the same graph on CPU. Score identities include the runtime so
+/// persisted Windows timing cannot be attributed to a Linux inference session.
+/// SHA-256 of the ONNX graph digest and runtime identifier, newline joined.
+pub const LINUX: Descriptor = Descriptor {
+    model_sha256: "99b652e42e5787ffb746e57ff045dea45a1f52dcc8289a5232d50705145942a6",
+    checkpoint: "omnilingual-ctc-linux-ort-f32-v1-99b652e42e57",
+    normalization: NORMALIZATION_POLICY_ID,
+    provider_id: "omnilingual-ctc-linux-ort-supplied-text-v1",
+    provider_identity_sha256: "3c5b5307f598f5ce00b20883de0b77123cd3e17247e369a702cca5a3329828fe",
+    candidate_runtime: "rust_ort_1.27.0_cpu_float32",
+    functional_policy_id: "omni-ctc-linux-ort-f32-functional-v1-99b652e42e57",
+    accuracy_languages: &[],
+};
+
 pub fn descriptor_for_model(model: &str) -> Option<&'static Descriptor> {
-    [&NANO, &MAC, &WINDOWS]
+    [&NANO, &MAC, &WINDOWS, &LINUX]
         .into_iter()
         .find(|descriptor| descriptor.model_sha256 == model)
 }

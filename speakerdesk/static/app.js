@@ -2,8 +2,8 @@
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="speakerdesk-token"]').content;
 const hostPlatform = document.body.dataset.platform || 'macos';
-const localDevice = hostPlatform === 'windows' ? 'PC' : 'Mac';
-const systemAudioLabel = hostPlatform === 'windows' ? 'System audio' : 'Mac audio';
+const localDevice = hostPlatform === 'macos' ? 'Mac' : 'PC';
+const systemAudioLabel = hostPlatform === 'macos' ? 'Mac audio' : 'System audio';
 let config, jobs = [], selected = null, doc = null, dirty = false, polling = false, saving = false, editGeneration = 0, selectionGeneration = 0;
 let meeting = null, followingLive = true, passageEnd = null, passageStart = null, retrying = false, separationRequestMessage = '', startingJob = null;
 let changingLiveLanguage = false, changingDefaultLanguage = false, defaultLanguageGeneration = 0;
@@ -1766,6 +1766,7 @@ async function changeModelSetup(path) {
 }
 function modelSetupMessage(state,failed) {
   if(state.setup_available===false)return 'Model setup requires the desktop app.';
+  if(!state.supported && hostPlatform==='linux')return 'Local models require Linux x86-64.';
   if(!state.supported)return hostPlatform==='windows'?'Local transcription is not available in this Windows build. Model setup is disabled.':'This Mac can’t run the local models. Speakerdesk needs Apple Silicon and macOS 15 or later.';
   if(failed && state.operation?.target==='separation' && !state.separation?.ready)return 'Voice separation isn’t ready.';
   if(failed)return 'Model setup did not finish.';
@@ -1870,9 +1871,10 @@ function renderSetup(state) {
   $('model-error').textContent=[state.status!=='missing' && (state.error || (failed && state.core_ready===false && state.message)),
     operation?.error && operation.error!==state.error?`Previous setup attempt: ${operation.error}`:null].filter(Boolean).join('\n');
   if(!changingVoice){
-    $('recognize-voices').checked=voice.enabled;
-    $('recognize-voices').disabled=false;
-    $('settings-voice-note').textContent=!voice.enabled || voice.available?'':busy?'Setting up…':
+    const unqualified=hostPlatform==='linux' && !voice.available;
+    $('recognize-voices').checked=!unqualified && voice.enabled;
+    $('recognize-voices').disabled=unqualified;
+    $('settings-voice-note').textContent=unqualified?voice.message:!voice.enabled || voice.available?'':busy?'Setting up…':
       canSetup?'Needs model setup':state.setup_available===false?'Requires the desktop app':'Unavailable on this device';
   }
 }
@@ -2204,7 +2206,7 @@ async function refreshUpdates(force=false) {
   } finally { if(pending===updatePoll)updatePoll=null; }
 }
 function renderPlatformCopy() {
-  if(hostPlatform!=='windows')return;
+  if(hostPlatform!=='windows' && hostPlatform!=='linux')return;
   const copy={
     'recovery-location-note':'Copies are kept on this PC for review. They never replace saved transcript words automatically.',
     'start-description':'Audio and live transcript save on this PC.',
@@ -2214,6 +2216,11 @@ function renderPlatformCopy() {
     'privacy-copy':'Audio and transcripts stay on this PC',
     'system-meter-label':'System audio',
   };
+  if(hostPlatform==='linux'){
+    copy['capture-note']='System audio includes all apps playing on your default output. With microphone only, the output is used privately to reduce echo.';
+    copy['recording-access-windows']='Choose the default microphone and output in Sound settings. Speakerdesk uses PipeWire or PulseAudio.';
+    copy['shortcut-duration']='Your desktop asks to bind the shortcut. Use an accessible text field with no selection. Active until you quit.';
+  }
   for(const [id,text] of Object.entries(copy))$(id).textContent=text;
   $('recording-access-macos').hidden=true;
   $('recording-access-windows').hidden=false;

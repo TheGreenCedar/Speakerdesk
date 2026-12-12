@@ -1,8 +1,8 @@
 //! Raw full-window MossFormer2 execution, yielding between the 50 admitted graph stages.
 //! Native waveform qualification remains an artifact admission prerequisite.
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{
     session::SessionOutputs,
@@ -101,7 +101,7 @@ impl Program {
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        let admission = Rc::new(crate::windows_runtime::admit_model(
+        let admission = Rc::new(crate::onnx_runtime::admit_model(
             directory,
             "mossformer2-16k",
         )?);

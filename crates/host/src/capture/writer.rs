@@ -123,7 +123,7 @@ impl SourceWriter {
         {
             return Err(invalid("Invalid capture recording or source selection."));
         }
-        let reference_only = config.microphone && !config.system && helper.windows_capture();
+        let reference_only = config.microphone && !config.system && helper.raw_reference();
         let echo = if config.microphone
             && (config.system || reference_only)
             && !helper.processed_microphone()

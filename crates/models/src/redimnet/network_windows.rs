@@ -1,8 +1,8 @@
-//! Pinned ReDimNet2 B6 through Windows ML with the qualified optimizer policy.
+//! Pinned ReDimNet2 B6 through ONNX Runtime with separate provider identities.
 use super::{INPUT_SAMPLES, RATE, is_clipped, is_silent, prepared_audio};
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{session::Session, value::Tensor};
 use speakerdesk_core::{
@@ -12,6 +12,9 @@ use speakerdesk_core::{
 use std::path::Path;
 
 pub const MODEL_ID: &str = "PalabraAI/redimnet2";
+#[cfg(target_os = "linux")]
+pub const REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled";
+#[cfg(windows)]
 pub const REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:windowsml-2.4.89-directml-v1:ort-opt-disabled";
 /// Exact ONNX graph. Its external weights are separately admitted by verify_model.
 pub const ARTIFACT_SHA256: &str =
@@ -21,7 +24,7 @@ pub const DIMENSION: usize = 192;
 /// This backend has its own identity; legacy/Core ML profile labels are never rewritten.
 pub fn identity() -> VoiceModel {
     VoiceModel::new(MODEL_ID, REVISION, ARTIFACT_SHA256, DIMENSION, RATE)
-        .expect("pinned Windows voice identity")
+        .expect("pinned ONNX voice identity")
 }
 
 pub struct Network {
@@ -31,7 +34,7 @@ pub struct Network {
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        let admission = crate::windows_runtime::admit_model(directory, "redimnet2-b6")?;
+        let admission = crate::onnx_runtime::admit_model(directory, "redimnet2-b6")?;
         let directory = admission.directory();
         Ok(Self {
             // The original graph passes both independent identity fixtures only

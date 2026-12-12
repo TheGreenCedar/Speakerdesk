@@ -1,8 +1,8 @@
-//! Explicit-state Nemotron graphs. Artifact admission belongs to the Windows backend owner.
+//! Explicit-state Nemotron graphs. The platform backend admits all artifacts.
 use super::session::{Request, Runner, Session, Step};
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{session::SessionOutputs, value::Tensor};
 use speakerdesk_core::{error::ChildError, ipc::DiarPreset};
@@ -11,13 +11,15 @@ use std::{fs, path::Path};
 pub struct Network {
     frontend: ort::session::Session,
     neural: ort::session::Session,
+    #[cfg(target_os = "linux")]
+    cpu_fallback: Option<Backend>,
     silence: [f32; 512],
     _admission: ModelAdmission,
 }
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        let admission = crate::windows_runtime::admit_model(directory, "nemotron")?;
+        let admission = crate::onnx_runtime::admit_model(directory, "nemotron")?;
         let directory = admission.directory();
         let bytes = fs::read(directory.join("silence.f32")).map_err(error)?;
         if bytes.len() != 512 * 4 {
@@ -34,12 +36,26 @@ impl Network {
                 "Nemotron silence embedding contains nonfinite values",
             ));
         }
+        #[cfg(target_os = "linux")]
+        let (neural, cpu_fallback) = match backend.accelerated_speakers(&admission) {
+            Some(neural) => (neural, Some(backend.clone())),
+            None => (backend.load(&directory.join("nemotron.onnx"))?, None),
+        };
+        #[cfg(windows)]
+        let neural = backend.load(&directory.join("nemotron.onnx"))?;
         Ok(Self {
             frontend: backend.load(&directory.join("frontend.onnx"))?,
-            neural: backend.load(&directory.join("nemotron.onnx"))?,
+            neural,
+            #[cfg(target_os = "linux")]
+            cpu_fallback,
             silence,
             _admission: admission,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uses_vulkan(&self) -> bool {
+        self.cpu_fallback.is_some()
     }
 
     pub fn probabilities(
@@ -89,29 +105,48 @@ impl Runner for Network {
         let fifo = tensor(request.fifo)?;
         let valid = Tensor::from_array(([1usize], vec![request.valid as i64])).map_err(error)?;
         cancel.check()?;
-        let result = self.neural.run_with_options(
-            ort::inputs!["features" => features, "cache" => cache, "fifo" => fifo, "valid_frames" => valid],
-            cancel.run_options()?,
-        );
-        cancel.check()?;
-        let result = result.map_err(error)?;
-        let chunk_frames = request.count / 8;
-        let total = request.cache.len() + request.fifo.len() + chunk_frames;
-        let step = Step {
-            chunk: output::<512>(&result, "chunk", chunk_frames)?,
-            high: output::<8>(&result, "high", total * 8)?,
-            low: output::<8>(&result, "low", total)?,
+        let run = |neural: &mut ort::session::Session| {
+            let result = neural.run_with_options(
+                ort::inputs![
+                    "features" => &features, "cache" => &cache,
+                    "fifo" => &fifo, "valid_frames" => &valid
+                ],
+                cancel.run_options()?,
+            );
+            cancel.check()?;
+            let result = result.map_err(error)?;
+            let chunk_frames = request.count / 8;
+            let total = request.cache.len() + request.fifo.len() + chunk_frames;
+            let step = Step {
+                chunk: output::<512>(&result, "chunk", chunk_frames)?,
+                high: output::<8>(&result, "high", total * 8)?,
+                low: output::<8>(&result, "low", total)?,
+            };
+            if step
+                .high
+                .iter()
+                .chain(&step.low)
+                .flatten()
+                .any(|p| !(0.0..=1.0).contains(p))
+            {
+                return Err(error("invalid Nemotron probabilities"));
+            }
+            Ok(step)
         };
-        if step
-            .high
-            .iter()
-            .chain(&step.low)
-            .flatten()
-            .any(|p| !(0.0..=1.0).contains(p))
+        let result = run(&mut self.neural);
+        #[cfg(target_os = "linux")]
+        if let Err(cause) = &result
+            && let Some(backend) = self.cpu_fallback.as_ref()
         {
-            return Err(error("invalid Nemotron probabilities"));
+            // The owner advances its cache only after a successful Step. Retry
+            // this exact block with the same immutable inputs on device loss.
+            cancel.check()?;
+            eprintln!("Vulkan speaker tracking failed, retrying on CPU: {cause}");
+            self.neural = backend.load(&self._admission.directory().join("nemotron.onnx"))?;
+            self.cpu_fallback = None;
+            return run(&mut self.neural);
         }
-        Ok(step)
+        result
     }
 }
 
@@ -195,5 +230,35 @@ mod tests {
             frame_windows(&pcm, 0, pcm.len(), 0, 8, &operation),
             Err(ChildError::Cancelled)
         ));
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+#[ignore = "requires SPEAKERDESK_TEST_LINUX_MODELS, a Vulkan GPU and private Linux runtime"]
+fn vulkan_speaker_scores_preserve_cpu_decisions() {
+    let root = std::path::PathBuf::from(std::env::var_os("SPEAKERDESK_TEST_LINUX_MODELS").unwrap());
+    let backend = Backend::new().unwrap();
+    let mut network = Network::load(&root.join("nemotron"), &backend).unwrap();
+    assert!(network.uses_vulkan());
+    let pcm: Vec<_> = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
+        "../../tests/data/two-voice.wav"
+    )))
+    .unwrap()
+    .samples::<i16>()
+    .map(|v| f32::from(v.unwrap()) / 32768.)
+    .collect();
+    let operation = Operation::native().unwrap();
+    let actual = network.probabilities(&pcm, &operation).unwrap();
+    assert!(network.uses_vulkan());
+    network.neural = backend
+        .load(&network._admission.directory().join("nemotron.onnx"))
+        .unwrap();
+    network.cpu_fallback = None;
+    let expected = network.probabilities(&pcm, &operation).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (&a, &b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+        assert!((a - b).abs() < 1e-5);
+        assert_eq!(a > super::ACTIVITY_THRESHOLD, b > super::ACTIVITY_THRESHOLD);
     }
 }

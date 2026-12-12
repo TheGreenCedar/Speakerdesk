@@ -1,0 +1,44 @@
+# Speakerdesk for Fedora
+
+This experimental desktop build runs locally on Fedora x86-64. It was tested on Fedora 45 with KDE Plasma, a Ryzen 7 5700X3D and a Radeon RX 7900 XT.
+
+Open **Speakerdesk** from the application menu. Choose **New meeting**, **Import audio** or **New note**. If models are missing, open **Settings → Transcription models** and complete setup. Allow about 3.2 GB of downloads, 4.3 GiB for prepared models and extra space for recordings and temporary model copies. Models and the library live under `~/.local/share/com.speakerdesk.desktop` by default. Removing the app folder leaves them intact.
+
+## Recording and dictation
+
+- Select the microphone and output in **System Settings → Sound** before recording. PipeWire with its Pulse server or PulseAudio must be running. Switching defaults interrupts the meeting. **System audio** includes all apps on the default output. Microphone-only meetings use the output privately for echo cancellation.
+- **Auto** can misidentify short speech and live text can lag behind the recording. For a single-language meeting or note, set that language in Settings. After Stop, wait for the saved transcript to finish.
+- In a note, hold **Ctrl+Shift+Space** or the microphone button and wait for **Listening**. **Dictation → Use in other apps** optionally asks the desktop to bind a shortcut until quit. Use a standard accessible text field with no selection. Check the original field if delivery is uncertain.
+- Speaker labels and manual naming are available. Saved voice enrollment and recognition are disabled pending Linux calibration. There is no signed Linux update channel.
+
+The seven models use ONNX Runtime 1.27.0. Speakerdesk tries hardware Vulkan devices, preferring a discrete GPU. It checks each accelerated model against a known result before processing audio. On the tested Radeon RX 7900 XT, Vulkan ran part of the Cohere speech encoder and the Nemotron speaker-tracking encoder. Decoding, word timing and the other models run on CPU. The app falls back to CPU if a check or GPU operation fails. Launch with `SPEAKERDESK_LINUX_CPU=1` to force CPU execution.
+
+Tests used synthetic speech on virtual devices, isolated KDE Wayland and X11 sessions, and a simulated shortcut portal with a real GTK text field. Real KDE permission approval, physical microphones, room echo and insertion into other kinds of controls remain unverified.
+
+## Build and install for one user
+
+Use the repository's pinned Rust toolchain, Python 3.13+, GCC with C++20, CMake, Ninja, pkg-config, curl, tar and desktop-file-utils. Fedora development packages include `gtk3-devel`, `webkit2gtk4.1-devel`, `pulseaudio-libs-devel`, `json-glib-devel`, `at-spi2-core-devel` and `libappindicator-gtk3-devel`. Optional global dictation needs a desktop portal supporting GlobalShortcuts and applications with AT-SPI editing support.
+
+From the checkout root, use a new app folder without spaces. Both staging and launcher registration refuse to replace existing installations.
+
+```bash
+bash scripts/build_linux.sh
+app="$HOME/.local/opt/speakerdesk-fedora-0.8.0"
+mkdir -p "$HOME/.local/opt"
+bash scripts/stage_linux.sh "$app"
+bash scripts/register_linux.sh "$app"
+"$app/launch"
+```
+
+If WebKit is unavailable system-wide, staging also accepts a second argument pointing to a private tree extracted from matching, signature-verified Fedora RPMs for WebKitGTK 4.1, JavaScriptCoreGTK 4.1 and libmanette. This variant needs Bubblewrap with read-only overlay support. Use `launch` so WebKit can find its helpers without changing system directories.
+
+After building, `bash scripts/test_linux_capture.sh` checks the AVX2 audio cleanup calculations and tests paired audio and device changes on a private PipeWire graph. `bash scripts/test_linux_dictation.sh` checks field safety in a private GTK session. These checks use Bubblewrap, D-Bus, PipeWire, WirePlumber, pactl, Xvfb, xauth, xdotool and Python GObject bindings.
+
+To exercise the model suite after setup, close the app first. Omit `SPEAKERDESK_TEST_LINUX_DEVICE` to allow either backend.
+
+```bash
+bash scripts/fetch_linux_runtime.sh target/release/deps/runtime
+SPEAKERDESK_TEST_LINUX_MODELS="$HOME/.local/share/com.speakerdesk.desktop/models" \
+SPEAKERDESK_TEST_LINUX_DEVICE=vulkan+cpu \
+cargo test --locked --release -p speakerdesk-models --test linux_inference -- --ignored --nocapture
+```

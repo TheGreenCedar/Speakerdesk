@@ -1,8 +1,8 @@
-//! Request-local greedy decoding through the qualified Windows Cohere graphs.
+//! Request-local greedy decoding through the pinned Cohere ONNX graphs.
 use super::features::Features;
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{
     session::{Session as Graph, SessionInputValue, SessionOutputs},
@@ -20,6 +20,8 @@ const VOCABULARY: usize = 16384;
 
 pub struct Network {
     encoder: Graph,
+    #[cfg(target_os = "linux")]
+    cpu_fallback: Option<Backend>,
     decoder_init: Graph,
     decoder_step: Graph,
     features: Features,
@@ -41,21 +43,35 @@ pub struct Session {
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        let admission = crate::windows_runtime::admit_model(directory, "cohere-speech")?;
+        let admission = crate::onnx_runtime::admit_model(directory, "cohere-speech")?;
         let directory = admission.directory();
         let tokenizer =
             tokenizers::Tokenizer::from_file(directory.join("tokenizer.json")).map_err(error)?;
         for language in LANGUAGES {
             prompt(&tokenizer, language)?;
         }
+        #[cfg(target_os = "linux")]
+        let (encoder, cpu_fallback) = match backend.accelerated_encoder(&admission) {
+            Some(encoder) => (encoder, Some(backend.clone())),
+            None => (backend.load_cohere(&admission, "encoder")?, None),
+        };
+        #[cfg(windows)]
+        let encoder = backend.load_cohere(&admission, "encoder")?;
         Ok(Self {
-            encoder: backend.load_cohere(&admission, "encoder")?,
+            encoder,
+            #[cfg(target_os = "linux")]
+            cpu_fallback,
             decoder_init: backend.load_cohere(&admission, "decoder-init")?,
             decoder_step: backend.load_cohere(&admission, "decoder-step")?,
             features: Features::new(),
             tokenizer,
             _admission: admission,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uses_vulkan(&self) -> bool {
+        self.cpu_fallback.is_some()
     }
 
     pub fn begin(
@@ -96,16 +112,36 @@ impl Network {
                 .collect::<Vec<_>>(),
         ))
         .map_err(error)?;
-        let mut outputs = run(
-            &mut self.encoder,
-            vec![
-                ("features".into(), features.into()),
-                ("attention_mask".into(), mask.into()),
-            ],
-            operation,
-        )?;
-        let encoded = take(&mut outputs, "encoded")?;
-        let mask = take(&mut outputs, "encoder_mask")?;
+        let encode = |encoder: &mut Graph| {
+            let mut outputs = run(
+                encoder,
+                vec![
+                    ("features".into(), (&features).into()),
+                    ("attention_mask".into(), (&mask).into()),
+                ],
+                operation,
+            )?;
+            Ok::<_, ChildError>((
+                take(&mut outputs, "encoded")?,
+                take(&mut outputs, "encoder_mask")?,
+            ))
+        };
+        let result = encode(&mut self.encoder);
+        #[cfg(target_os = "linux")]
+        let result = match result {
+            Err(cause) if self.cpu_fallback.is_some() => {
+                // Retry only this encoding on the same samples, before any tokens
+                // are published. Cancellation never changes the selected backend.
+                operation.check()?;
+                eprintln!("Vulkan speech encoding failed, retrying on CPU: {cause}");
+                let backend = self.cpu_fallback.as_ref().expect("checked above");
+                self.encoder = backend.load_cohere(&self._admission, "encoder")?;
+                self.cpu_fallback = None;
+                encode(&mut self.encoder)
+            }
+            other => other,
+        };
+        let (encoded, mask) = result?;
         session.encoded_frames = frames.div_ceil(8);
         session.valid_frames = valid.div_ceil(8);
         expect_tensor(
@@ -413,6 +449,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     #[ignore = "requires pinned SPEAKERDESK_TEST_COHERE, SPEAKERDESK_TEST_WINDOWS_RUNTIME and DirectML"]
     fn pinned_windows_reference_preserves_tokens_across_resident_requests() {
         let model = std::env::var_os("SPEAKERDESK_TEST_COHERE").expect("model directory");

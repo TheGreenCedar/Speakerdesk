@@ -1723,8 +1723,8 @@ mod tests {
 
     #[test]
     fn timing_rejects_crossed_backend_tuples_and_retains_legacy_mac() {
-        use crate::timing_policy::{MAC, NANO, WINDOWS};
-        for descriptor in [&MAC, &NANO, &WINDOWS] {
+        use crate::timing_policy::{LINUX, MAC, NANO, WINDOWS};
+        for descriptor in [&MAC, &NANO, &WINDOWS, &LINUX] {
             let mut row = english_row();
             let evidence = row.reading_word_evidence.as_mut().unwrap();
             evidence.model_sha256 = descriptor.model_sha256.into();

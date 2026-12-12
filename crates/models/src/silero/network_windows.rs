@@ -1,8 +1,8 @@
 //! The pinned Float32 Silero v6 graph; only context and recurrent state are stream-local.
 use super::{CONTEXT_SAMPLES, FRAME_SAMPLES, MODEL_SAMPLES};
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{
     session::{Session as Graph, SessionOutputs},
@@ -34,7 +34,7 @@ impl Default for State {
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        let admission = crate::windows_runtime::admit_model(directory, "silero-speech")?;
+        let admission = crate::onnx_runtime::admit_model(directory, "silero-speech")?;
         let directory = admission.directory();
         Ok(Self {
             graph: backend.load(&directory.join("silero.onnx"))?,

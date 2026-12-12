@@ -4,7 +4,7 @@
 mod features;
 #[cfg(target_os = "macos")]
 pub mod network;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "network_windows.rs"]
 pub mod network;
 mod select;

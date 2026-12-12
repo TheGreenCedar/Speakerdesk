@@ -3,6 +3,7 @@
 //! Raw full-window forward; the upstream window/RMS wrapper is deliberately absent.
 #[cfg(target_os = "macos")]
 mod layers;
+#[cfg(any(target_os = "macos", test))]
 mod manifest;
 #[cfg(target_os = "macos")]
 pub mod network;
@@ -14,6 +15,6 @@ pub const SOURCE_FILE: &str = "last_best_checkpoint.pt";
 pub const DERIVED_FILE: &str = "model.safetensors";
 pub const DERIVED_SHA256: &str = "f7fc8ec3cdb3200c17c3bf52fa5f836b8d6ec203bd58897f16ffe25e71e74473";
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "network_windows.rs"]
 pub mod network;

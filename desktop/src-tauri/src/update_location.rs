@@ -1,6 +1,9 @@
 //! Read-only installation preflight. No probe file is written into the app.
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, not(target_os = "linux")))]
+use std::path::{Component, PathBuf};
 
+#[cfg(any(test, not(target_os = "linux")))]
 pub fn bundle(executable: &Path) -> Result<PathBuf, &'static str> {
     let executable = executable
         .canonicalize()

@@ -24,7 +24,7 @@ pub use preemphasis::PREEMPHASIS;
 
 #[cfg(target_os = "macos")]
 pub const MODEL_ID: &str = "cohere-nano";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub const MODEL_ID: &str = "cohere-speech";
 
 #[cfg(target_os = "macos")]
@@ -41,10 +41,10 @@ pub fn transcribe(
     Err(ChildError::Unimplemented)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "network_windows.rs"]
 pub mod network;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "features_windows.rs"]
 mod features;

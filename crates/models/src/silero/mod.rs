@@ -5,10 +5,10 @@ use speakerdesk_core::limits::{VAD_CONTEXT_SAMPLES, VAD_FRAME_SAMPLES};
 
 #[cfg(target_os = "macos")]
 pub mod network;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "network_windows.rs"]
 pub mod network;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod session;
 
 /// New samples in one Silero 16 kHz frame (`chunk_size` in the pinned branch).

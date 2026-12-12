@@ -13,8 +13,10 @@ pub mod silero;
 pub mod sortformer;
 pub mod whisper_lid;
 
+#[cfg(any(windows, target_os = "linux"))]
+pub mod onnx_runtime;
 #[cfg(windows)]
-pub mod windows_runtime;
+pub use onnx_runtime as windows_runtime;
 
 #[cfg(target_os = "macos")]
 mod weights;

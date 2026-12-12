@@ -7,12 +7,13 @@ window.speakerdeskGlobal=(()=>{
   let current, draftId;
   const guide=$('dictation-guide'), open=$('dictation-guide-open'), toggle=$('dictation-enable');
   const change=$('change-shortcut'), reset=$('reset-shortcut'), keys=$('shortcut-keys');
-  const hint=$('dictation-hint'), directions=hint.textContent;
+  const hint=$('dictation-hint'), directions=hint.textContent+
+    (hostPlatform==='linux'?' Choose your default microphone in System Settings → Sound.':'');
   const error=$('shortcut-error'), micButton=$('allow-microphone'), recordingMic=$('recording-mic');
   const native=()=>window.speakerdeskNativeDictation===true;
   const mac=hostPlatform==='macos', defaultKey='Control+Shift+Space';
-  const names={Control:'Ctrl',Alt:mac?'Option':'Alt',Super:mac?'Cmd':'Win'};
-  let binding, editing=false, waiting;
+  const names={Control:'Ctrl',Alt:mac?'Option':'Alt',Super:mac?'Cmd':hostPlatform==='linux'?'Super':'Win'};
+  let binding, assigned, editing=false, waiting;
 
   function chord(e){
     return [e.ctrlKey && 'Control',e.altKey && 'Alt',e.shiftKey && 'Shift',e.metaKey && 'Super',e.code].filter(Boolean).join('+');
@@ -20,7 +21,7 @@ window.speakerdeskGlobal=(()=>{
   function matches(event){return !toggle.checked && binding===chord(event);}
   function showKeys(){
     const parts=binding.split('+').map(key=>key.replace(/^(Key|Digit)/,''));
-    const labels=parts.map(key=>names[key] || key);
+    const labels=assigned?assigned.split('+'):parts.map(key=>names[key] || key);
     keys.replaceChildren(...labels.map(label=>node('kbd',label)));
     change.title='Change shortcut ('+labels.join('+')+')';
     hint.textContent=directions;
@@ -82,6 +83,11 @@ window.speakerdeskGlobal=(()=>{
   }
   function request(action){
     if(!native() || waiting || current)return;
+    if(hostPlatform==='linux' && action.startsWith('Permissions ')){
+      $('mic-access').hidden=recordingMic.hidden=$('typing-access').hidden=true;
+      if(!editing)hint.textContent=directions;
+      return;
+    }
     if(action.startsWith('Shortcut '))error.textContent='';
     pending(true);
     const title='Speakerdesk · '+action;
@@ -90,9 +96,10 @@ window.speakerdeskGlobal=(()=>{
       pending(false);
       if(document.title===title)document.title='Speakerdesk';
       (guide.open?error:$('recording-access-error')).textContent='Could not check settings. Reopen to try again.';
-    },action==='Permissions microphone'?60000:4000);
+    },hostPlatform==='linux'?95000:action==='Permissions microphone'?60000:4000);
   }
-  function shortcut(enabled,key,problem=''){
+  function shortcut(enabled,key,problem='',portalLabel=null){
+    assigned=enabled?portalLabel:null;
     binding=key;
     toggle.checked=enabled;
     open.classList.toggle('enabled',enabled);

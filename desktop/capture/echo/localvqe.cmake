@@ -27,3 +27,13 @@ else()
   set_source_files_properties("${LOCALVQE_SOURCE}/daf_frontend.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 target_link_libraries(speakerdesk_echo PRIVATE speakerdesk_localvqe)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  # Use only the SGEMM dispatch point in pinned GGML. No upstream SIMD kernels.
+  set(cpu_dir "${LOCALVQE_SOURCE}/vendor/ggml/src/ggml-cpu")
+  set(ordered_sgemm "${CMAKE_CURRENT_LIST_DIR}/../linux/ordered_sgemm.c")
+  target_sources(ggml-cpu PRIVATE "${ordered_sgemm}")
+  set_source_files_properties("${cpu_dir}/ggml-cpu.c" TARGET_DIRECTORY ggml-cpu
+    PROPERTIES COMPILE_DEFINITIONS GGML_USE_LLAMAFILE=1)
+  set_source_files_properties("${ordered_sgemm}" TARGET_DIRECTORY ggml-cpu
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()

@@ -19,7 +19,11 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("--native-host") {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
-        if let Err(error) = speakerdesk_host::native::run(
+        #[cfg(not(target_os = "linux"))]
+        use speakerdesk_host::native::run;
+        #[cfg(target_os = "linux")]
+        use speakerdesk_host::native::run_fixture as run;
+        if let Err(error) = run(
             args[0].clone().into(),
             args[1].clone().into(),
             std::env::current_exe().unwrap(),

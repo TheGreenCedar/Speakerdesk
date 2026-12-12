@@ -4,7 +4,7 @@ mod waveform;
 #[cfg(target_os = "macos")]
 pub mod coreml;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod network_windows;
 
 use speakerdesk_core::error::ChildError;

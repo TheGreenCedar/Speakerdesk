@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": false,
+    "targets": [],
+    "macOS": null,
+    "resources": {
+      "../capture/speakerdesk-capture": null,
+      "../capture/speakerdesk-capture.capability.json": null,
+      "../capture/echo/libspeakerdesk_echo.dylib": null,
+      "../capture/echo/localvqe-v1.2-1.3M-f32.gguf": null,
+      "../../.cache/native/mlx-0.32.2/lib/mlx.metallib": null,
+      "../../target/native/THIRD_PARTY_NOTICES.txt": null
+    }
+  }
+}

@@ -36,6 +36,7 @@ use crate::{
 struct Assets;
 
 pub(crate) struct NativeModels {
+    catalog: Vec<crate::setup::ModelArtifact>,
     supervisor: Arc<InferenceSupervisor>,
     root: PathBuf,
     alignment: RwLock<Option<Arc<speakerdesk_core::alignment::Vocabulary>>>,
@@ -98,7 +99,10 @@ impl ApplicationModels for NativeModels {
             .read()
             .expect("separation capability")
             .is_none()
-            && crate::setup::separation_artifact().present(&self.model_root)
+            && self
+                .catalog
+                .iter()
+                .any(|model| model.id == "mossformer2-16k" && model.present(&self.model_root))
     }
     fn separate_passage_with_evidence(
         &self,
@@ -147,6 +151,8 @@ impl ApplicationModels for NativeModels {
         let mut hash = Sha256::new();
         hash.update(env!("CARGO_PKG_VERSION"));
         hash.update(crate::setup::import_artifact_identity());
+        #[cfg(target_os = "linux")]
+        hash.update(native_alignment_descriptor().candidate_runtime);
         Some(format!("bounded-import-v1:{:x}", hash.finalize()))
     }
     fn infer_progress(
@@ -195,7 +201,7 @@ impl NativeModels {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let native = self.clone();
-        native.setup.begin(&crate::setup::artifacts(), download);
+        native.setup.begin(&native.catalog, download);
         if !download {
             app.set_issues(vec!["Initializing native speech models…".into()]);
         }
@@ -296,7 +302,7 @@ impl NativeModels {
         cancel: &CancellationToken,
         all: bool,
     ) -> Result<(), String> {
-        let artifacts = crate::setup::artifacts();
+        let artifacts = self.catalog.clone();
         *self
             .separation_error
             .write()
@@ -309,6 +315,8 @@ impl NativeModels {
         let mut ordinary_errors = true;
         let mut alignment = None;
         let mut voice = None;
+        let linux_onnx = cfg!(target_os = "linux")
+            && artifacts.iter().any(|model| model.id == "coarse-alignment");
         for artifact in &artifacts {
             if cancel.is_cancelled() {
                 return Err("Model setup cancelled".into());
@@ -317,6 +325,7 @@ impl NativeModels {
                 "silero-speech" => format!("{}@{}", artifact.repo, &artifact.revision[..7]),
                 "coarse-alignment" => native_alignment_descriptor().checkpoint.into(),
                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
+                "redimnet2-b6" if linux_onnx => "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled".into(),
                 "redimnet2-b6" => native_voice_policy()
                     .map(|policy| policy.model.revision)
                     .unwrap_or_default(),
@@ -343,7 +352,9 @@ impl NativeModels {
                         &tokens,
                     )?));
                 }
-                if artifact.id == "redimnet2-b6" {
+                // Model activation and calibrated recognition are separate. The
+                // Linux embedding runtime has no approved matching policy yet.
+                if artifact.id == "redimnet2-b6" && !linux_onnx {
                     voice = Some(native_voice_policy().ok_or_else(|| {
                         "Model initialization returned an unexpected identity".to_owned()
                     })?);
@@ -407,7 +418,7 @@ impl NativeModels {
         let mut completed = 0;
         #[cfg(windows)]
         let mut released_models = false;
-        for model in crate::setup::artifacts() {
+        for model in self.catalog.iter().cloned() {
             if !installer
                 .installed(&model, cancel)
                 .await
@@ -481,7 +492,11 @@ fn native_alignment_descriptor() -> &'static speakerdesk_core::timing_policy::De
     {
         &speakerdesk_core::timing_policy::WINDOWS
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        &speakerdesk_core::timing_policy::LINUX
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         &speakerdesk_core::timing_policy::NANO
     }
@@ -953,14 +968,40 @@ pub fn run(
     model_root: PathBuf,
     executable: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_catalog(storage, model_root, executable, crate::setup::artifacts())
+}
+
+// The fixture implements the Nano protocol and recorded Core ML identities
+// on Linux CI. Only the fixture executable selects this catalog.
+#[cfg(all(feature = "fixtures", target_os = "linux"))]
+pub fn run_fixture(
+    storage: PathBuf,
+    model_root: PathBuf,
+    executable: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_catalog(
+        storage,
+        model_root,
+        executable,
+        crate::setup::nano_artifacts(),
+    )
+}
+
+fn run_with_catalog(
+    storage: PathBuf,
+    model_root: PathBuf,
+    executable: PathBuf,
+    catalog: Vec<crate::setup::ModelArtifact>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(serve(storage, model_root, executable))
+    runtime.block_on(serve(storage, catalog, model_root, executable))
 }
 
 async fn serve(
     storage: PathBuf,
+    catalog: Vec<crate::setup::ModelArtifact>,
     model_root: PathBuf,
     executable: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -973,7 +1014,7 @@ async fn serve(
     let notices = executable
         .parent()
         .ok_or("native executable has no parent directory")?
-        .join(if cfg!(windows) {
+        .join(if cfg!(any(windows, target_os = "linux")) {
             "THIRD_PARTY_NOTICES.txt"
         } else {
             "../Resources/THIRD_PARTY_NOTICES.txt"
@@ -981,6 +1022,7 @@ async fn serve(
     let supervisor =
         InferenceSupervisor::new(executable, env!("CARGO_PKG_VERSION"), model_root.clone())?;
     let native = Arc::new(NativeModels {
+        catalog,
         supervisor: supervisor.clone(),
         root: app.data_dir().to_path_buf(),
         model_root,
@@ -1244,7 +1286,11 @@ async fn setup(State(app): State<AppState>) -> Response {
         let voice = app.models().voice_policy().is_some();
         let automatic = core_ready && app.automatic_language_ready();
         let timing = core_ready && app.alignment_ready();
-        let ready = core_ready && automatic && timing && voice && app.models().separation_available();
+        let catalog = app.native.get().map(|native|native.catalog.clone()).unwrap_or_else(crate::setup::artifacts);
+        let voice_loaded = if cfg!(target_os = "linux") {
+            catalog.iter().zip(&reports).any(|(model, report)| model.id == "redimnet2-b6" && report.ok)
+        } else { voice };
+        let ready = core_ready && automatic && timing && voice_loaded && app.models().separation_available();
         let progress = app.native.get().map(|native| native.setup.progress()).unwrap_or_default();
         let history: Vec<Value> = app.store().preference("model_setup_history").ok().flatten()
             .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
@@ -1260,16 +1306,15 @@ async fn setup(State(app): State<AppState>) -> Response {
             })
         };
         let busy = matches!(progress.status,"downloading" | "loading");
-        let supported = cfg!(any(all(target_os="macos",target_arch="aarch64"),all(windows,target_arch="x86_64")));
+        let supported = cfg!(any(all(target_os="macos",target_arch="aarch64"),all(any(windows,target_os="linux"),target_arch="x86_64")));
         let can_download = supported && app.native.get().is_some() && !app.admission.busy() && !app.admission.closed() && !app.admission.reserved();
-        let catalog = crate::setup::artifacts();
         let models: Vec<_> = catalog.iter().enumerate().map(|(index, model)| json!({"id":model.id,"name":model.name,"installed":reports.get(index).is_some_and(|r| r.ok),"bytes":model.download_bytes(),"checkpoint":reports.get(index).map(|r| &r.model)})).collect();
         let remaining = catalog.iter().zip(&models).filter(|(_,row)| row["installed"] != true).map(|(model,_)| model);
         let alignment = catalog.iter().find(|m| m.id == "coarse-alignment");
         let timing_bytes = alignment.map_or(0, crate::setup::ModelArtifact::stored_bytes);
         let timing_languages = native_alignment_descriptor().accuracy_languages;
         let timing_accuracy = if timing_languages.is_empty() { "Word times are uncalibrated estimates." } else { "Non-English word times are uncalibrated estimates." };
-        let separation = crate::setup::separation_artifact();
+        let separation = catalog.iter().find(|model|model.id == "mossformer2-16k").expect("separation in model catalog");
         let separation_setup = progress.models.iter().any(|id|id==&separation.id);
         let separation_installed = app.native.get().is_some_and(|native|separation.present(&native.model_root));
         let status = if busy || progress.status == "missing" {progress.status} else if progress.error.is_some() {"failed"} else if ready {"ready"} else {"idle"};
@@ -1287,7 +1332,7 @@ async fn setup(State(app): State<AppState>) -> Response {
                 "supported_languages":languages::LANGUAGES.iter().map(|(code,_)| *code).collect::<Vec<_>>(),"timing_accuracy_calibrated_languages":timing_languages,"total_bytes":alignment.map_or(0, crate::setup::ModelArtifact::download_bytes),"stored_bytes":timing_bytes,"required_free_bytes":timing_bytes,
                 "message":"Supplied-text timing preserves authoritative transcript words. Use Download models below to finish setup for all local models.","phase":progress.phase,"downloaded_bytes":0},
             "voice":{"status":if voice {"ready"}else if busy {progress.status}else {"unavailable"},"enabled":enabled,"available":voice,"released":false,
-                "message":if voice {"Native voice enrollment and manual and automatic checks are available."}else if busy {crate::people_routes::VOICE_SETUP_PENDING}else {"The native voice model did not initialize. Saved voices and names are kept."}},
+                "message":if cfg!(target_os="linux") {"Saved voice matching is unavailable on Linux."}else if voice {"Native voice enrollment and manual and automatic checks are available."}else if busy {crate::people_routes::VOICE_SETUP_PENDING}else {"The native voice model did not initialize. Saved voices and names are kept."}},
             "message": if busy {String::new()} else if !core_ready {issues.join(" ")} else {format!("Native preview. Automatic language: {}. Supplied-text timing for imports and supported sealed live passages: {}. Live and saved accuracy passes recheck sealed, unedited canonical passages using their captured Auto or explicit language. Long passages require one confidently routed language and unambiguous context timing. {timing_accuracy} Uncertain, mixed-language or unsupported passages retain their previous words. Live recording continues during accuracy work; pause it independently when needed.",if automatic {"available"}else {"unavailable"},if timing {"available"}else {"unavailable"})}
         })).into_response()
     }).await
@@ -1500,6 +1545,7 @@ mod setup_tests {
             InferenceSupervisor::new(std::env::current_exe().unwrap(), "test", &invalid_root)
                 .unwrap();
         let native = Arc::new(NativeModels {
+            catalog: crate::setup::artifacts(),
             supervisor: supervisor.clone(),
             root: app.data_dir().into(),
             model_root: invalid_root,

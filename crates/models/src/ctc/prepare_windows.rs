@@ -48,7 +48,7 @@ fn checked(cancel: &AtomicBool) -> Result<(), ChildError> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn convert_cancellable(directory: &Path, cancel: &AtomicBool) -> Result<(), ChildError> {
     checked(cancel)?;
     let recipe: Recipe = serde_json::from_str(RECIPE).map_err(error)?;
@@ -61,7 +61,7 @@ pub fn convert_cancellable(directory: &Path, cancel: &AtomicBool) -> Result<(), 
         ));
     }
     let manifest = super::manifest::parse_manifest(MANIFEST).map_err(error)?;
-    let admission = crate::windows_runtime::admit_source_files(directory, "coarse-alignment")?;
+    let admission = crate::onnx_runtime::admit_source_files(directory, "coarse-alignment")?;
     let mut source = admission.file("model.int8.onnx")?;
     let part = directory.join("ctc.weights.part");
     match fs::symlink_metadata(&part) {
@@ -457,8 +457,7 @@ mod tests {
             Response::Ack
         );
         // Independent readback admits and locks both downloaded and prepared files.
-        let admission =
-            crate::windows_runtime::admit_model(&directory, "coarse-alignment").unwrap();
+        let admission = crate::onnx_runtime::admit_model(&directory, "coarse-alignment").unwrap();
         assert!(
             File::options()
                 .write(true)

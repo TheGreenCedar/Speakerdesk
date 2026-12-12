@@ -69,44 +69,38 @@ impl ModelArtifact {
     }
 }
 pub(crate) fn artifacts() -> Vec<ModelArtifact> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        windows_artifacts()
+        onnx_artifacts()
     }
-    #[cfg(not(windows))]
-    {
-        let mut models: Vec<ModelArtifact> =
-            serde_json::from_str(include_str!("model-artifacts.json")).expect("bundled model pins");
-        models.push(separation_artifact());
-        models
-    }
-}
-pub(crate) fn separation_artifact() -> ModelArtifact {
-    #[cfg(windows)]
-    {
-        windows_artifacts()
-            .into_iter()
-            .find(|model| model.id == "mossformer2-16k")
-            .expect("bundled Windows separation pins")
-    }
-    #[cfg(not(windows))]
-    serde_json::from_str(include_str!("separation-artifact.json")).expect("bundled separation pins")
+    #[cfg(not(any(windows, target_os = "linux")))]
+    nano_artifacts()
 }
 
-#[cfg(any(windows, test))]
-fn windows_artifacts() -> Vec<ModelArtifact> {
+#[cfg(all(not(windows), any(feature = "fixtures", not(target_os = "linux"))))]
+pub(crate) fn nano_artifacts() -> Vec<ModelArtifact> {
+    let mut models: Vec<ModelArtifact> =
+        serde_json::from_str(include_str!("model-artifacts.json")).expect("bundled model pins");
+    models.push(
+        serde_json::from_str(include_str!("separation-artifact.json"))
+            .expect("bundled separation pins"),
+    );
+    models
+}
+#[cfg(any(windows, target_os = "linux", test))]
+fn onnx_artifacts() -> Vec<ModelArtifact> {
     serde_json::from_str(include_str!(
         "../../models/src/windows-model-artifacts.json"
     ))
-    .expect("bundled Windows model pins")
+    .expect("bundled ONNX model pins")
 }
 
 pub(crate) fn import_artifact_identity() -> &'static [u8] {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         include_bytes!("../../models/src/windows-model-artifacts.json")
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         include_bytes!("model-artifacts.json")
     }
@@ -756,7 +750,7 @@ fn inventory(root: &Path, model: &ModelArtifact, partials: bool) -> io::Result<b
 }
 #[cfg(not(windows))]
 fn exchange_directories(source: &Path, target: &Path) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let source =
@@ -764,12 +758,25 @@ fn exchange_directories(source: &Path, target: &Path) -> io::Result<()> {
         let target =
             CString::new(target.as_os_str().as_bytes()).map_err(|e| error(e.to_string()))?;
         // RENAME_SWAP atomically retains the previous directory at the staging path.
-        if unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        #[cfg(target_os = "macos")]
+        let result =
+            unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_SWAP) };
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if result == 0 {
             return Ok(());
         }
         Err(io::Error::last_os_error())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (source, target);
         Err(error(
@@ -1097,7 +1104,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             directory(&staging).await.unwrap();
             fs::write(staging.join("weights"), b"abcdef").await.unwrap();
@@ -1330,7 +1337,7 @@ mod tests {
     }
     #[test]
     fn windows_setup_uses_pinned_models_in_host_load_order() {
-        let catalog = windows_artifacts();
+        let catalog = onnx_artifacts();
         assert_eq!(
             catalog
                 .iter()
@@ -1391,7 +1398,7 @@ mod tests {
     #[test]
     fn separation_presence_requires_the_platform_artifact_set() {
         let temp = tempfile::tempdir().unwrap();
-        let model = windows_artifacts().pop().unwrap();
+        let model = onnx_artifacts().pop().unwrap();
         let root = temp.path().join(&model.id);
         std::fs::create_dir(&root).unwrap();
         // A legacy Mac weight file cannot offer an unusable Windows separation action.
@@ -1414,8 +1421,15 @@ mod tests {
     #[test]
     fn catalog_is_pinned_and_paths_are_relative() {
         let catalog = artifacts();
-        assert_eq!(catalog.len(), if cfg!(windows) { 7 } else { 6 });
-        if !cfg!(windows) {
+        assert_eq!(
+            catalog.len(),
+            if cfg!(any(windows, target_os = "linux")) {
+                7
+            } else {
+                6
+            }
+        );
+        if !cfg!(any(windows, target_os = "linux")) {
             let nano = catalog.iter().find(|m| m.id == "cohere-nano").unwrap();
             assert_eq!(nano.download_bytes(), 468_401_231);
             assert_eq!(

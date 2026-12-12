@@ -4,6 +4,8 @@ Speakerdesk records meetings, labels speakers and lets you write or dictate note
 
 [Download Speakerdesk for Windows x64 or macOS on Apple Silicon](https://rootandruntime.com/software/speakerdesk)
 
+[Build and run the experimental Linux desktop app on Fedora x86-64](docs/linux.md)
+
 ## Meetings and notes in 0.8.0
 
 Choose **New meeting** to record or **Import audio** to transcribe a file. Click a timestamp to hear that passage. Open the speaker count under the title to name someone. **Remember voice** is optional and needs your approval before Speakerdesk saves a voice for future meetings.

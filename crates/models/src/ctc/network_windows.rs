@@ -1,7 +1,7 @@
 //! Execution boundary for the frozen Windows CTC graph.
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{session::Session, value::Tensor};
 use speakerdesk_core::{error::ChildError, ipc::CtcScoresOut};
@@ -20,7 +20,7 @@ pub struct Network {
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
         // Qualification and production use the same immutable artifact admission.
-        let admission = crate::windows_runtime::admit_model(directory, "coarse-alignment")?;
+        let admission = crate::onnx_runtime::admit_model(directory, "coarse-alignment")?;
         let directory = admission.directory();
         Ok(Self {
             graph: backend.load(&directory.join("ctc-mha.onnx"))?,
@@ -77,7 +77,10 @@ impl Network {
             frame_hop_samples: 320,
             frame_origin_samples: 0,
             token_ids: token_ids.to_vec(),
-            // Core resolves this exact Windows identity without borrowing Mac calibration.
+            // Both providers use the same graph. Timing receipts identify the runtime too.
+            #[cfg(target_os = "linux")]
+            model: speakerdesk_core::timing_policy::LINUX.model_sha256.into(),
+            #[cfg(windows)]
             model: ARTIFACT_SHA256.into(),
             vocabulary_sha256: super::TOKENS_SHA256.into(),
             gathered,

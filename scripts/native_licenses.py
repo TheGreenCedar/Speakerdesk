@@ -86,7 +86,7 @@ def collect(metadata, destination, pins=None, extra=None, components=()):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--platform', choices=('macos', 'windows'), default='macos')
+    parser.add_argument('--platform', choices=('macos', 'windows', 'linux'), default='macos')
     parser.add_argument('--capture-manifest', type=Path)
     parser.add_argument('--runtime-directory', type=Path)
     parser.add_argument('--destination', type=Path, default=ROOT / 'target/native/THIRD_PARTY_NOTICES.txt')
@@ -95,7 +95,8 @@ def main(argv=None):
     sources()
     import setup_localvqe
     learned_source = setup_localvqe.sources()
-    target = 'x86_64-pc-windows-msvc' if args.platform == 'windows' else 'aarch64-apple-darwin'
+    target = {'windows': 'x86_64-pc-windows-msvc', 'macos': 'aarch64-apple-darwin',
+              'linux': 'x86_64-unknown-linux-gnu'}[args.platform]
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target], cwd=ROOT))
     pins = json.loads((ROOT / 'packaging/native-license-sources.json').read_text(encoding='utf-8'))
@@ -118,6 +119,11 @@ def main(argv=None):
             'Apple MLX 0.32.2': '.cache/native/mlx-0.32.2/LICENSE',
             'Apple MLX C binding': 'vendor/mlx-sys/src/mlx-c/LICENSE',
         })
+    elif args.platform == 'linux':
+        runtime = args.runtime_directory or ROOT / 'target/release/runtime'
+        subprocess.run(['bash', str(ROOT / 'scripts/fetch_linux_runtime.sh'), str(runtime)], check=True)
+        for name in ('LICENSE', 'ThirdPartyNotices.txt'):
+            extra[f"Microsoft ONNX Runtime / {name}"] = (runtime / name).read_text(encoding='utf-8')
     else:
         from fetch_windows_runtime import verify
         runtime_pin = json.loads((ROOT / 'crates/models/src/windows-runtime.json').read_text(encoding='utf-8'))

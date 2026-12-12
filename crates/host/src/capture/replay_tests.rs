@@ -70,7 +70,7 @@ fn windows_raw_capability_requires_echo_and_fenced_progress_without_apple_receip
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[ignore = "Requires the pinned native echo component built by scripts/setup_echo.py"]
 fn raw_dual_capture_opens_and_preserves_partial_pause_tail() {
     let folder = TempDir::new().unwrap();
@@ -104,13 +104,18 @@ fn raw_dual_capture_opens_and_preserves_partial_pause_tail() {
     assert_eq!(pcm(&folder.path().join("audio.wav")), clean);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_echo_library() -> PathBuf {
     std::env::var_os("SPEAKERDESK_TEST_ECHO_LIBRARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../desktop/capture/echo/libspeakerdesk_echo.dylib")
+                .join("../../desktop/capture/echo")
+                .join(if cfg!(target_os = "linux") {
+                    "libspeakerdesk_echo.so"
+                } else {
+                    "libspeakerdesk_echo.dylib"
+                })
         })
 }
 
@@ -1060,14 +1065,14 @@ async fn real_wav_write_failure_reaps_helper_and_retains_last_commit() {
     assert_reaped(pid);
 }
 
-fn windows_helper(folder: &Path, script: &str) -> PathBuf {
+fn raw_reference_helper(folder: &Path, script: &str) -> PathBuf {
     let path = helper(folder, false, script);
     fs::write(
         folder.join("capture-helper.capability.json"),
         serde_json::to_vec(&json!({
             "helper_sha256":format!("{:x}",Sha256::digest(fs::read(&path).unwrap())),
             "export_contract":"raw_dual_mono_stereo16k_v1",
-            "capability_version":"windows_wasapi_shared_v1",
+            "capability_version":if cfg!(target_os = "linux") { "linux_pulse_v1" } else { "windows_wasapi_shared_v1" },
             "progress_contract":"audio_queue_fence_v1",
         }))
         .unwrap(),
@@ -1077,7 +1082,7 @@ fn windows_helper(folder: &Path, script: &str) -> PathBuf {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[ignore = "Requires SPEAKERDESK_TEST_ECHO_LIBRARY pointing to the actual ABI6 native component"]
 fn windows_microphone_reference_stays_private_through_pause_late_repair_failure_and_drop() {
     let library = native_echo_library();
@@ -1090,7 +1095,7 @@ fn windows_microphone_reference_stays_private_through_pause_late_repair_failure_
         "drop",
     ] {
         let folder = TempDir::new().unwrap();
-        let path = windows_helper(
+        let path = raw_reference_helper(
             folder.path(),
             "Windows protocol identity; native host DSP replay, no devices",
         );
@@ -1235,7 +1240,7 @@ fn windows_microphone_reference_stays_private_through_pause_late_repair_failure_
 }
 
 #[tokio::test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[ignore = "Requires SPEAKERDESK_TEST_ECHO_LIBRARY pointing to the actual ABI6 native component"]
 async fn windows_microphone_only_requests_a_private_system_reference_from_the_helper() {
     let folder = TempDir::new().unwrap();
@@ -1253,7 +1258,7 @@ async fn windows_microphone_only_requests_a_private_system_reference_from_the_he
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let path = windows_helper(folder.path(), &script);
+    let path = raw_reference_helper(folder.path(), &script);
     let mut cfg = config(folder.path(), false);
     cfg.echo_library = Some(native_echo_library());
     let session = CaptureSupervisor::spawn(&path, cfg).await.unwrap();

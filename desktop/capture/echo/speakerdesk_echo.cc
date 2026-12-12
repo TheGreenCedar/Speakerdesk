@@ -80,10 +80,17 @@ struct State {
   explicit State(const char* model) {
     auto options=localvqe_options_new();
     if (!options) throw std::runtime_error("enhancement options unavailable");
+#if defined(__linux__) && defined(__x86_64__)
+    const unsigned limit = __builtin_cpu_supports("avx2") ? 2u : 4u;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    constexpr unsigned limit = 2;
+#else
+    constexpr unsigned limit = 4;
+#endif
     const bool valid=localvqe_options_set_model_path(options, model) == 0 &&
         localvqe_options_set_backend(options, "CPU") == 0 &&
         localvqe_options_set_threads(options,
-            std::max(1u, std::min(4u, std::thread::hardware_concurrency()))) == 0;
+            std::max(1u, std::min(limit, std::thread::hardware_concurrency()))) == 0;
     if (valid) learned.value=localvqe_new_with_options(options);
     localvqe_options_free(options);
     if (!learned.value || localvqe_sample_rate(learned.value) != 16000 ||

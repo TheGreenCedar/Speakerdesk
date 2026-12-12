@@ -1,8 +1,8 @@
 //! Request-local execution of the frozen Windows Whisper graph.
 use super::{LANGUAGE_COUNT, parse_language_tokens};
 use crate::{
+    onnx_runtime::{Backend, ModelAdmission, error},
     operation::Operation,
-    windows_runtime::{Backend, ModelAdmission, error},
 };
 use ort::{session::Session, value::Tensor};
 use serde::Deserialize;
@@ -26,7 +26,7 @@ pub struct Network {
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
         // Admission precedes metadata reads and session creation for both qualification and production.
-        let admission = crate::windows_runtime::admit_model(directory, "whisper-language")?;
+        let admission = crate::onnx_runtime::admit_model(directory, "whisper-language")?;
         let directory = admission.directory();
         let codes = language_codes(&fs::read(directory.join("languages.json")).map_err(error)?)?;
         Ok(Self {

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Native model child: Metal/Core ML on macOS, DirectML on Windows x64, protocol stub on Linux."
+description = "Native model child: Metal/Core ML on macOS, DirectML on Windows x64 and ONNX Runtime with Vulkan or CPU on Linux x64."
 
 [dependencies]
 postcard = { version = "1.1.3", features = ["use-std"] }
@@ -21,6 +21,17 @@ tempfile = "3"
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "load-dynamic", "directml", "api-27"] }
 windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "load-dynamic", "api-27"] }
+wgpu = { version = "27", default-features = false, features = ["std", "vulkan", "wgsl"] }
+bytemuck = "1"
+pollster = "0.4"
+onnx-rs = "0.1.3"
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
 realfft = "3.5"
 rand = "0.9.5"

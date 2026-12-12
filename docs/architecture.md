@@ -1,6 +1,6 @@
 # Architecture
 
-Speakerdesk is one executable that runs in three modes, plus a platform capture helper. The application is released for Apple Silicon macOS and [Windows x64](https://rootandruntime.com/software/speakerdesk). Windows qualification covers the available AMD PC; see [Windows qualification](../experiments/windows/README.md) for evidence and remaining limits. See [ADR-0001](adr/0001-rust-core-inference-child.md) for why inference lives in a separate process.
+Speakerdesk is one executable that runs in three modes, plus native helpers. [Linux on Fedora](linux.md) is a local development build. The application is released for Apple Silicon macOS and [Windows x64](https://rootandruntime.com/software/speakerdesk). Windows qualification covers the available AMD PC; see [Windows qualification](../experiments/windows/README.md) for evidence and remaining limits. See [ADR-0001](adr/0001-rust-core-inference-child.md) for why inference lives in a separate process.
 
 For feature entry points, targeted checks and debugging paths, start with
 [Maintaining Speakerdesk](maintaining.md).
@@ -10,7 +10,8 @@ For feature entry points, targeted checks and debugging paths, start with
 | Tauri shell (default) | `desktop/src-tauri/src/main.rs` | Window, native menus, exports, updater. Starts the host. |
 | `--native-host <storage> <models>` | `speakerdesk_host::native::run` | axum HTTP API and the embedded editor, persistence, capture coordination, setup, scheduling. |
 | `--inference <models>` | `speakerdesk_models::serve` | All neural inference, in one resident child process. |
-| `speakerdesk-capture` | `desktop/capture/*.swift`, `desktop/capture/windows/` | macOS: AVAudioEngine and ScreenCaptureKit. Windows: WASAPI microphone and loopback capture. |
+| `speakerdesk-capture` | `desktop/capture/*.swift`, `desktop/capture/windows/` | macOS: AVAudioEngine and ScreenCaptureKit. Windows: WASAPI microphone and loopback capture. Linux uses the PulseAudio protocol in `desktop/capture/linux/main.cc`. |
+| `speakerdesk-dictation` (Linux) | `desktop/capture/linux/dictation.cc` | Session shortcut via the desktop portal, or a single editable field via AT-SPI. |
 
 Storage defaults to the app data directory (`SPEAKERDESK_HOME` overrides); `SPEAKERDESK_NATIVE_MODELS` overrides the model directory.
 
@@ -18,7 +19,7 @@ Storage defaults to the app data directory (`SPEAKERDESK_HOME` overrides); `SPEA
 
 - `speakerdesk-core`: domain types and product rules, with no I/O to models or Metal. Holds the document, edit, import, live, language, speech, timing/alignment, review, export, people and voice rules, plus the store, IPC payloads, `messages` and `security`.
 - `speakerdesk-host`: the axum process. It runs routes, the inference supervisor (`inference.rs`), capture transport/writer/processing, admission, setup and workers. The `fixtures` feature builds `speakerdesk-dev` and `inference-fixture` for tests.
-- `speakerdesk-models`: the inference child. On macOS it runs Silero, Nemotron (Sortformer), Cohere Transcribe 2 Nano with word timing, Whisper language scoring and MossFormer separation with mlx-rs, and ReDimNet through Core ML. Windows native model adapters sit beside their Mac counterparts and use the pinned Windows ML/ONNX Runtime distribution with DirectML through the same dispatcher and IPC server. Linux remains a protocol stub. [Windows qualification](../experiments/windows/README.md) records platform evidence and remaining limits.
+- `speakerdesk-models`: the inference child. On macOS it runs Silero, Nemotron (Sortformer), Cohere Transcribe 2 Nano with word timing, Whisper language scoring and MossFormer separation with mlx-rs, and ReDimNet through Core ML. Windows native model adapters sit beside their Mac counterparts and use the pinned Windows ML/ONNX Runtime distribution with DirectML through the same dispatcher and IPC server. Linux x86-64 uses the same seven ONNX models as Windows, with a distinct ONNX Runtime 1.27.0 CPU backend and optional Vulkan acceleration. [Windows qualification](../experiments/windows/README.md) records platform evidence and remaining limits.
 - `speakerdesk-echo`: buffering and reference clock for the pinned native WebRTC AEC3 + LocalVQE CPU library (`desktop/capture/echo`, built by `scripts/setup_echo.py`).
 - `xtask`: bundle verification, Python-sidecar checks and the native model comparison probe (`cargo xtask --help`).
 
@@ -32,8 +33,8 @@ The editor frontend lives in `speakerdesk/static/` and `speakerdesk/templates/` 
 - Offline diarization uses the same open/feed/close sessions as live capture. The child never reads files and has no whole-recording request.
 - Diarization turns use absolute sample coordinates.
 - On macOS the child owns both Nano tokenizers. `AlignText` supplies the original transcript and crop. `TimedText` returns only UTF-16 and sample ranges. Core validates every range against the original text and crop, leaves missing evidence unresolved and matches adjacent windows by exact shared words and time. Setup verifies one Nano checkpoint for both operations.
-- On Windows, CTC scores carry audio length, valid frame count, frame hop/origin, explicit column IDs, model identity and vocabulary digest. Core owns the supplied-text alignment; model output never replaces Cohere's transcript text.
-- `timing_policy.rs` binds each known score model to its provider and qualification. Alignment, continuation and export validate that same tuple. Neither current provider inherits the older English calibration. Existing recordings keep their original timing identities.
+- On Windows and Linux, CTC scores carry audio length, valid frame count, frame hop/origin, explicit column IDs, model identity and vocabulary digest. Core owns the supplied-text alignment; model output never replaces Cohere's transcript text.
+- `timing_policy.rs` binds each known score model to its provider and qualification. Alignment, continuation and export validate that same tuple. No current provider inherits the older English calibration. Existing recordings keep their original timing identities.
 - Numerical comparisons must identify the native MLX runtime and Metal library, not just the MLX version. The build pins the macOS 15 MLX 0.32.2 archive in `scripts/fetch_mlx_runtime.sh`, and `vendor/mlx-sys` patches the build to link it (see `vendor/mlx-sys/SPEAKERDESK.md`).
 
 Windows native loading is owned by `models/src/windows_runtime.rs`. Runtime DLL
@@ -45,7 +46,32 @@ cancellation for either backend; the parent still owns bounded termination and
 reaping. MossFormer opens and drops one stage session at a time because retaining
 all stage sessions exhausted device memory on the qualification machine.
 
+On Linux, `models/src/linux_runtime.rs` loads the pinned runtime through the
+verified file descriptor. Model sessions use private, verified snapshots
+beside the model folders. The loader prefers reflinks, falls back to copies
+and reclaims known abandoned snapshots after acquiring their locks. Linux
+has its own CTC identity. ReDimNet initializes without enabling saved-voice
+matching, which requires an approved calibration for the runtime.
+
 ### Inference performance
+
+On Linux, the Cohere speech encoder can send 433 matrix multiplications to
+Vulkan. The Nemotron speaker tracker can run its 31 encoder blocks in one
+Vulkan submission. Its frontend, masks, final layers and cache updates stay
+on CPU, along with Cohere decoding and the other models.
+
+For each graph independently, the loader tries hardware Vulkan adapters with
+compute support, preferring discrete GPUs. It checks output length, finite
+values and reference points from synthetic input against known CPU results.
+If no device passes or execution fails, that model falls back to CPU.
+Nemotron retries the same block before advancing the streaming cache.
+`SPEAKERDESK_LINUX_CPU=1` forces CPU execution. The CPU uses up to eight
+threads for Whisper and Nemotron.
+
+The Linux loader replaces the pinned Whisper graph's 172 emulated half-precision
+rounding blocks with native casts in memory. It checks the graph digest and
+block count and falls back to the original graph if conversion or initialization
+fails. A faster individual decode does not establish live throughput.
 
 For sustained inference-performance claims, evaluate live meetings with primary transcription and auxiliary work active. Observe publication progress for both, accumulated backlog and Stop completion; measure memory, energy and thermal behavior as required by the accepted comparison. Compare completed equivalent work, including final outputs and failures; elapsed time alone can hide deferred or omitted work.
 
@@ -99,6 +125,14 @@ The desktop stores one physical key combination in `dictation-shortcut` in the a
 A focused local editor can request registration or a fixed permission action through title events. Permission checks read OS status without starting capture. Only a user action requests microphone access or opens the corresponding settings.
 
 Only an OS shortcut captures a destination outside the editor. The native shell keeps the OS field identity and selection, checks the local page and session, and consumes the destination once. The page signals readiness through a fixed title without any words in it. The shell rechecks focus, selection and length before writing directly. Another app can change state between the last check and the write. See [product behavior](product-behavior.md#notes-and-dictation) for supported controls and recovery.
+
+On Linux, the user enables the XDG GlobalShortcuts portal for this session.
+The shell validates the helper at each launch and executes the checked file
+descriptor. A separate helper keeps a reference to a focused, editable
+AT-SPI text field. It rejects selections and password roles and rechecks
+focus, field identity, caret and character count before one insertion.
+No synthetic keystroke or clipboard operation is involved. An ambiguous
+write is never retried.
 
 ## Imports
 
@@ -184,7 +218,20 @@ Recognition checks observed solo crops without waiting for an ongoing passage to
 
 ## Capture
 
-The helper streams PCM and events to the host (`host/src/capture/`). Apple voice-processing input is used when the route qualifies. Raw dual-source capture and Windows microphone-only capture run the bundled multichannel AEC3 linear stage and LocalVQE v1.2 AEC/noise model on one writer thread. Original selected tracks flush before DSP, and only completed clean/mixed output advances the inference endpoint. The required 5,173,088-byte GGUF ships beside the one native library on both platforms; it is verified before parsing, has no runtime download, and is not a user setting. The default CPU policy caps threads at four, with AGC and the optional hard gate off. Noise suppression also runs without detected echo. ABI 6 owns both native histories: the mixer removes the fixed 64-sample linear prefix, pairs its output with the original mono projection of the same clock-corrected stereo reference, frames 256-sample enhancement calls, then removes the learned 256-sample prefix (320 samples / 20 ms total coordinate delay). On Pause/Stop it supplies zero microphone and reference beyond EOF, passes continued linear drain through enhancement, publishes exactly the original sample count paired with system audio, and resets both histories. Framing adds bounded scheduling delay beyond that fixed coordinate delay. Resume requires a fresh producer observation that matches the original route and formats. Physical device restart is a hardware test gate; replay tests cover the protocol.
+The helper streams PCM and events to the host (`host/src/capture/`). Apple voice-processing input is used when the route qualifies. Raw dual-source capture and Windows microphone-only capture run the bundled multichannel AEC3 linear stage and LocalVQE v1.2 AEC/noise model on one writer thread. Original selected tracks flush before DSP, and only completed clean/mixed output advances the inference endpoint. The required 5,173,088-byte GGUF ships beside the one native library on both platforms; it is verified before parsing, has no runtime download, and is not a user setting. This development branch caps LocalVQE at two workers on Apple Silicon and Linux CPUs with AVX2, four elsewhere. AGC and the optional hard gate remain off. Noise suppression also runs without detected echo. ABI 6 owns both native histories: the mixer removes the fixed 64-sample linear prefix, pairs its output with the original mono projection of the same clock-corrected stereo reference, frames 256-sample enhancement calls, then removes the learned 256-sample prefix (320 samples / 20 ms total coordinate delay). On Pause/Stop it supplies zero microphone and reference beyond EOF, passes continued linear drain through enhancement, publishes exactly the original sample count paired with system audio, and resets both histories. Framing adds bounded scheduling delay beyond that fixed coordinate delay. Resume requires a fresh producer observation that matches the original route and formats. Physical device restart is a hardware test gate; replay tests cover the protocol.
+
+On Linux x86-64, LocalVQE checks AVX2 support at runtime. On capable CPUs
+it uses two workers and supplies an ordered float32 matrix product through
+GGML's optional SGEMM hook. Each SIMD lane computes an independent output,
+with scalar-order float products summed in double precision. Unsupported
+shapes and CPUs fall back to GGML. Without AVX2 the four-worker cap remains.
+
+The Linux helper reads the default mono microphone and stereo output
+monitor at 16 kHz via PulseAudio or PipeWire's Pulse server. Both streams
+start on one monotonic timeline. It drains buffered samples before each
+250 ms progress fence and reports only their common prefix. A microphone-only
+meeting still takes a private echo reference. A default route change interrupts
+the recording. Pause releases the devices and resume checks their identities.
 
 The Windows helper owns WASAPI devices on one STA thread and stamps microphone
 and loopback samples on the QPC clock. Its raw capture capability qualifies
@@ -204,9 +251,9 @@ the interruption even when playback repair succeeds.
 
 ## Model installation
 
-The parent owns installation (`host/src/setup.rs`, Mac pins in `host/src/model-artifacts.json` and `host/src/separation-artifact.json`, Windows pins shared with native loading in `models/src/windows-model-artifacts.json`). It holds an fs4 installer lock and an exclusive setup admission lease. Downloads are pinned and hash-checked. On macOS, Nano supplies timing directly and only the separation weights need local preparation. Windows uses a separate timing model. The child prepares weights only in each model's fixed private staging path. Publication is atomic and is followed by a parent-controlled child restart. Readiness comes from initializing the activated model identities. The installer never enrolls voices and never holds a SQLite transaction during I/O.
+The parent owns installation (`host/src/setup.rs`, Mac pins in `host/src/model-artifacts.json` and `host/src/separation-artifact.json`, Windows and Linux pins shared with native loading in `models/src/windows-model-artifacts.json`). It holds an fs4 installer lock and an exclusive setup admission lease. Downloads are pinned and hash-checked. On macOS, Nano supplies timing directly and only the separation weights need local preparation. Windows and Linux use a separate timing model. Linux replaces model directories using renameat2 with RENAME_EXCHANGE. The child prepares weights only in each model's fixed private staging path. Publication is atomic and is followed by a parent-controlled child restart. Readiness comes from initializing the activated model identities. The installer never enrolls voices and never holds a SQLite transaction during I/O.
 
-One required catalog includes overlapping voice separation on both platforms.
+One required catalog includes overlapping voice separation on all platforms.
 The explicit model setup operation installs missing or invalid artifacts, reuses
 verified models and refreshes every capability after a worker restart. Startup
 only initializes installed models; missing separation makes setup actionable

@@ -33,14 +33,16 @@ Silero v6 runs on two views of the original audio: raw, and a peak-conditioned v
 - In a note, hold the shortcut or the microphone button. Wait for **Listening** and release to insert a single undoable edit. Escape cancels. Setup, permission failure and early release must leave the note untouched. Speech is limited to 24 seconds. Incomplete words or a changed destination leave a draft to insert, copy or dismiss.
 - **Settings → Dictation spellings** accepts a preferred spelling or a pair such as `speaker desk = Speakerdesk`. The editor offers exact word or phrase matches after insertion. Each change needs a click. Transcripts and previous writing keep their original spelling.
 - Turn on **Use in other apps** in Dictation or choose **Edit → Dictate in Other Apps**. Click a supported field, hold the same shortcut to speak and release to insert. Quitting stops the system shortcut. The chosen keys persist. Notes work with the switch off. A browser preview can change the shortcut for its own notes only.
-- Opening Dictation and changing shortcuts never start capture. Only missing permissions appear. The microphone button requests access or opens its settings. On macOS, Accessibility appears only when other apps are enabled and need access. Speakerdesk checks again when you return.
+- Opening Dictation and changing shortcuts never start capture. Only missing permissions appear. On macOS and Windows the microphone button requests access or opens its settings. On macOS, Accessibility appears only when other apps are enabled and need access. Speakerdesk checks again when you return.
 - Windows accepts standard Unicode Edit controls. Password fields are refused before capture. If the destination changes or delivery is uncertain, check the field before copying the draft. Speakerdesk never sends the message or pastes through the clipboard.
+- On [Linux](linux.md), choose the default microphone under **System Settings → Sound**. The desktop portal assigns the global shortcut. Its displayed combination may differ from the requested one. Other apps must expose a focused editable AT-SPI field with no selected text. Password fields are refused. A changed field, caret, selection or text length leaves a draft. If an insertion is unconfirmed, check the target before copying.
 
 ## Live text and refinement
 
 Owner: `core/src/live.rs`, `host/src/routes/refinement.rs`.
 
-- Windows microphone recording includes echo cancellation and noise suppression using a small model bundled with the app; it needs no separate download or setup choice. Its playback reference follows the default speaker endpoint even when **System audio** is unchecked. That checkbox controls what is retained and transcribed; a private cancellation reference never becomes a saved system track. Capture fails visibly if required processing is unavailable instead of silently substituting unprocessed audio.
+- Linux uses the default input and output from PipeWire or PulseAudio. A default device change interrupts capture. Choose the intended devices in Sound settings before recording again.
+- Windows and Linux microphone recording includes echo cancellation and noise suppression using a small model bundled with the app; it needs no separate download or setup choice. Its playback reference follows the default speaker endpoint even when **System audio** is unchecked. That checkbox controls what is retained and transcribed; a private cancellation reference never becomes a saved system track. Capture fails visibly if required processing is unavailable instead of silently substituting unprocessed audio.
 - Live meetings show provisional text, which becomes canonical utterances as speech settles. Rolling refinement improves canonical text during the meeting. Stop runs a bounded larger-context pass before the meeting is finalized.
 - Accuracy keeps each short saved passage's complete original audio anchor for decoding. Fresh speech admission and language routing still apply; a new speech boundary does not trim away that passage's opening context.
 - A result with no letters or numbers, a Unicode replacement character or a non-whitespace control character keeps the previous words and flags the affected passage. This check cannot judge the meaning of a readable rewrite.
@@ -131,7 +133,7 @@ Owner: `speakerdesk/templates/index.html`, `speakerdesk/static/app.js`, `host/sr
 
 Owner: `host/src/setup.rs`, `host/src/native.rs`, `speakerdesk/static/app.js`.
 
-- Both platforms require local speech detection, speaker labels, transcription, language detection, voice recognition and overlapping voice separation. Windows downloads the timing model separately within the same setup. Upgrading to Nano leaves the older files intact. Setup only downloads after **Download models** or **Retry setup**.
+- All platforms require local speech detection, speaker labels, transcription, language detection, voice recognition and overlapping voice separation. Windows downloads the timing model separately within the same setup. Upgrading to Nano leaves the older files intact. Setup only downloads after **Download models** or **Retry setup**.
 - A setup attempt succeeds when all required models have activated and initialized with the expected identities. A prepared file alone does not establish separation readiness. Already verified models are reused when finishing or retrying setup.
 - Meeting start and Settings share one download, progress indicator and **Retry setup** action for the required models, including transcript timing. Meeting start and the transcript show separation readiness. Saved recordings and corrections remain accessible during repair. Successful setup restores transcription and recording readiness.
 - The last eight explicit setup attempts retain their target, start time, activation state and final error on this device. Retrying does not erase the first failure. An interrupted attempt remains identifiable after restart.
@@ -140,6 +142,7 @@ Owner: `host/src/setup.rs`, `host/src/native.rs`, `speakerdesk/static/app.js`.
 
 Owner: `core/src/people.rs`, `core/src/voice.rs`, `host/src/people_routes/`.
 
+- On Linux, speaker labels and current-meeting names work without voice enrollment. Saved voice matching and enrollment are unavailable until the Linux voice model has an approved calibration.
 - Speakerdesk can recognize returning voices beyond the eight labels available in a single window. It compares short sections separately for each input during imports, while recording has spare time and after Stop. It requires repeated evidence for 9–32 distinct tracks. Otherwise it keeps the original labels. Edited, named, restarted or repaired meetings and pending corrections are protected. Shared speech without word timing keeps the group. These temporary comparisons cannot save a voice or assign a name.
 - Changing the speaker in a passage selector affects that passage only. It does not approve the words, rename a person or enroll a voice. A later confident conflict in the same operation can withdraw an automatic name until confirmed. Manual choices take precedence.
 - People stores reusable names. Naming a speaker track applies to the current meeting only, and never renames a person or changes a saved voice.
@@ -155,7 +158,8 @@ Owner: `core/src/people.rs`, `core/src/voice.rs`, `host/src/people_routes/`.
 
 Owner: `desktop/src-tauri/src/updates.rs`, `menus.rs`, `host/src/native_updates.rs`.
 
-- The app checks for an update once when it opens. A notice offers **Download update…**, and installing needs a separate **Install and restart**. Dismissing a notice hides that version across restarts, and a newer version shows a new notice. **Speakerdesk → Check for Updates…** checks manually.
+- The Linux development build has no signed updater.
+- On Windows and macOS the app checks for an update once when it opens. A notice offers **Download update…**, and installing needs a separate **Install and restart**. Dismissing a notice hides that version across restarts, and a newer version shows a new notice. **Speakerdesk → Check for Updates…** checks manually.
 - Download and install are refused while recording, processing, model setup or saves are active. Downgrades are disabled.
 - Windows setup offers a per-user installation or an all-users installation in Program Files. All-users setup requires administrator authorization. Updates retain the running installation's scope and registered folder; an all-users update can request elevation while Speakerdesk itself restarts as the desktop user. An unwritable destination is refused before copying the app or recording a new installation. Meetings and models remain in the user's existing data directory in either scope.
 
