@@ -1,0 +1,173 @@
+name: Verify and install Speakerdesk 0.8.1
+on:
+  push:
+    branches: [codex/windows-cloud-build-081]
+    paths: [.github/workflows/windows-finalize.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  install:
+    if: github.actor == 'TheGreenCedar' && github.repository_id == '1406057260' && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ab64f2d892d13a3e44e9824a157621bb0142200e
+    steps:
+      - name: Read endpoint registration and capacity metadata only
+        shell: powershell
+        env:
+          SDQA_HOST_TYPE: ${{ runner.environment }}
+        run: |
+          # Metadata only. No audio API, stream, session, device activation, GPU test,
+          # settings changes, software installation, model downloads or device IDs.
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:SDQA_HOST_TYPE -ne 'github-hosted' -or $env:RUNNER_ARCH -ne 'X64') {
+              throw 'Requires a disposable GitHub-hosted Windows x64 job.'
+          }
+          $result = [ordered]@{
+              image=$env:ImageVersion; os=$env:ImageOS; arch=$env:RUNNER_ARCH
+              logical_cpus=[Environment]::ProcessorCount
+              audio_services=@{}; render_registry='unknown'; render_registrations=$null
+              render_marked_active=$null; render_marked_virtual=$null; render_remote=$null
+              video_classes=@(); display_inventory='unknown'; ram_bytes=$null
+              free_ram_bytes=$null; commit_limit_bytes=$null; committed_bytes=$null
+              system_disk_free_bytes=$null; device_access_requested=$false
+              native_meeting_tested=$false; directml_tested=$false
+          }
+          foreach ($name in 'Audiosrv','AudioEndpointBuilder') {
+              $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+              $result.audio_services[$name] = if ($service) { [string]$service.Status } else { 'not observed' }
+          }
+          try {
+              $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+              if (Test-Path -LiteralPath $key) {
+                  $entries = @(Get-ChildItem -LiteralPath $key)
+                  $active = 0; $virtual = 0; $remote = 0
+                  foreach ($entry in $entries) {
+                      if ($entry.GetValue('DeviceState',0) -ne 1) { continue }
+                      $active++
+                      $details = $entry.OpenSubKey('Properties',$false)
+                      if (!$details) { continue }
+                      try {
+                          # Classify locally. No names, GUIDs, instance paths or IDs leave this process.
+                          $label = [string]$details.GetValue('{a45c254e-df1c-4efd-8020-67d146a850e0},14','')
+                          if ($label -match 'Remote Audio|Remote Desktop|RDP') { $remote++ }
+                          elseif ($label -match 'virtual|audio cable|loopback|VB-Audio|software audio') { $virtual++ }
+                      } finally { $details.Dispose() }
+                  }
+                  $result.render_registry='read'
+                  $result.render_registrations=$entries.Count
+                  $result.render_marked_active=$active
+                  $result.render_marked_virtual=$virtual
+                  $result.render_remote=$remote
+              } else { $result.render_registry='missing' }
+          } catch { $result.render_registry='unreadable' }
+          try {
+              $controllers = @(Get-CimInstance Win32_VideoController -Property Name,Status)
+              foreach ($controller in $controllers) {
+                  $kind = switch -Regex ([string]$controller.Name) {
+                      'Basic (Render|Display)|Remote Display|Hyper-V|Virtual|VMware|QXL' { 'virtual-basic-or-remote'; break }
+                      'NVIDIA|GeForce|Tesla' { 'NVIDIA'; break }
+                      'AMD|Radeon' { 'AMD'; break }
+                      'Intel' { 'Intel'; break }
+                      default { 'unclassified' }
+                  }
+                  $result.video_classes += @{class=$kind; status=[string]$controller.Status}
+              }
+              $result.display_inventory='read'
+          } catch { $result.display_inventory='unreadable' }
+          try {
+              $os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory
+              $result.ram_bytes=[int64]$os.TotalVisibleMemorySize * 1024
+              $result.free_ram_bytes=[int64]$os.FreePhysicalMemory * 1024
+              $result.system_disk_free_bytes=[IO.DriveInfo]::new($env:SystemDrive).AvailableFreeSpace
+              $memory = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -Property CommitLimit,CommittedBytes
+              $result.commit_limit_bytes=[int64]$memory.CommitLimit
+              $result.committed_bytes=[int64]$memory.CommittedBytes
+          } catch { $result.memory_inventory='partial' }
+          $result | ConvertTo-Json -Depth 5 -Compress
+      - name: Preserve the signed configuration
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: qa
+          sparse-checkout: .github/installed-qa
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.99.0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: Speakerdesk-Windows-${{ env.SOURCE_SHA }}-encrypted
+          run-id: '49040511046'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/transfer
+      - name: Open only the approved archive
+        env:
+          FILE_ACCESS: ${{ secrets.SD_081_TRANSFER }}
+        run: |
+          $payload = "$env:RUNNER_TEMP\payload.tar"
+          @'
+          const fs = require('node:fs'), crypto = require('node:crypto');
+          const metadata = {"sha": "cfb727b84864386e87dd81dd344360b50718b9aca0bdea70c9e4410a78f01452", "offset": 574, "length": 104503808, "iv": "8bfe62f2a813813466cdb4f0", "tag": "647795ed7a716fd602234a3af446868e"};
+          const input = fs.readFileSync(process.argv[2]);
+          if (crypto.createHash('sha256').update(input).digest('hex') !== metadata.sha) throw new Error('Wrong archive');
+          const decrypt = crypto.createDecipheriv('aes-256-gcm', Buffer.from(process.env.FILE_ACCESS, 'hex'), Buffer.from(metadata.iv, 'hex'));
+          decrypt.setAuthTag(Buffer.from(metadata.tag, 'hex'));
+          const payload = Buffer.concat([decrypt.update(input.subarray(metadata.offset, metadata.offset + metadata.length)), decrypt.final()]);
+          fs.writeFileSync(process.argv[3], payload, {flag:'wx'});
+          '@ | node - "$env:RUNNER_TEMP\transfer\candidate.cms" $payload
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $payload).Hash -ne 'f7d65091cb57f2062281f664bfbf655b49265e656cf592d540ac42ad5ee05670') { throw 'Archive mismatch' }
+      - name: Check installer's publisher, timestamp and update signature
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Source mismatch' }
+          $folder = "$env:RUNNER_TEMP\candidate"
+          New-Item -Path $folder -ItemType Directory | Out-Null
+          tar.exe -xf "$env:RUNNER_TEMP\payload.tar" -C $folder
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$folder\artifact-manifest.json").Hash -ne 'cf438e2977eca9e1c287a201515a38645e1385e352a9c829d41ba60002ec2dd0') { throw 'Manifest mismatch' }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\returned.sig", [Convert]::FromBase64String('ZFc1MGNuVnpkR1ZrSUdOdmJXMWxiblE2SUhOcFoyNWhkSFZ5WlNCbWNtOXRJSFJoZFhKcElITmxZM0psZENCclpYa0tVbFZUVjFVMUsxZEhURlEyWmxkNmJXSnpRbWdyYkRCVFNrTkpjbEEzU2tJNE9GQjNaakpEY21ST2NtbzJkV05rTm1GVmFGTjNWMGwyVkhKaVdFTXdlblZ5VkRGaVdFMUhTVTFyY0VkUldGZHhjMWd3TlZKVFRraExkM1J1VERGT2VWRk5QUXAwY25WemRHVmtJR052YlcxbGJuUTZJSFJwYldWemRHRnRjRG94TnprM01URTVOelF6Q1dacGJHVTZVM0JsWVd0bGNtUmxjMnRmTUM0NExqRmZlRFkwTFhObGRIVndMbVY0WlFsMlpYSnphVzl1T2pBdU9DNHhDa0V3WW01RGRUa3hUMWx4UkRrelNESnpaVEZWZFdvd2RHOTNXREJ1TjBoNlFqWTVhelJtVUhCaVMzRjNkekZ0Vm1kMVFrSmxlRzFGU0dSaWRsSTRiRVJST0ZGbFR6UnpORlphY2xKSU9UUTFZMVZyTDBOQlBUMEs='))
+          [IO.File]::WriteAllBytes("$PWD\scripts\windows-updater-verifier\Cargo.lock", [Convert]::FromBase64String('IyBUaGlzIGZpbGUgaXMgYXV0b21hdGljYWxseSBAZ2VuZXJhdGVkIGJ5IENhcmdvLgojIEl0IGlzIG5vdCBpbnRlbmRlZCBmb3IgbWFudWFsIGVkaXRpbmcuCnZlcnNpb24gPSA0CgpbW3BhY2thZ2VdXQpuYW1lID0gImJhc2U2NCIKdmVyc2lvbiA9ICIwLjIyLjEiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiNzJiMzI1NGYxNjI1MWE4MzgxYWExMmU0MGUzYzRkMmYwMTk5ZjhjNjUwOGZiZWNiOWQ5MWY1NzVlMGZiYjhjNiIKCltbcGFja2FnZV1dCm5hbWUgPSAiaXRvYSIKdmVyc2lvbiA9ICIxLjAuMTgiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiOGY0MmE2MGNiZGY5YTk3ZjVkMjMwNWYwOGE4N2RjNGUwOTMwOGQxMjc2ZDI4Yzg2OWM2ODRkNzc3NzY4NTY4MiIKCltbcGFja2FnZV1dCm5hbWUgPSAibWVtY2hyIgp2ZXJzaW9uID0gIjIuOC4zIgpzb3VyY2UgPSAicmVnaXN0cnkraHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9jcmF0ZXMuaW8taW5kZXgiCmNoZWNrc3VtID0gImNmOGJhZjFjNTVlNjJmZmNhY2U3YTlmMDZmNGJkOWNkM2YwYzRiZWIwMjJkM2IzNjcyNTZiOTFiODc1MTNkOTgiCgpbW3BhY2thZ2VdXQpuYW1lID0gIm1pbmlzaWduLXZlcmlmeSIKdmVyc2lvbiA9ICIwLjIuNSIKc291cmNlID0gInJlZ2lzdHJ5K2h0dHBzOi8vZ2l0aHViLmNvbS9ydXN0LWxhbmcvY3JhdGVzLmlvLWluZGV4IgpjaGVja3N1bSA9ICIyMmY5NjQ1Y2I3NjVlYTcyYjgxMTFmMzZjNTIyNDc1ZDJkYWEwZDIyYzk1N2E5ODI2NDM3ZTk3NTM0YmM0ZTllIgoKW1twYWNrYWdlXV0KbmFtZSA9ICJwcm9jLW1hY3JvMiIKdmVyc2lvbiA9ICIxLjAuMTA3Igpzb3VyY2UgPSAicmVnaXN0cnkraHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9jcmF0ZXMuaW8taW5kZXgiCmNoZWNrc3VtID0gIjk4NWU3ZWM5YmI3NDVlNmNlNjUzNWI1NDRkODRkNmNkNmY3YWQ4YmQ3MTFjMzk4OTM4YWU5ODNiOTFhNzY2ZDkiCmRlcGVuZGVuY2llcyA9IFsKICJ1bmljb2RlLWlkZW50IiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJxdW90ZSIKdmVyc2lvbiA9ICIxLjAuNDciCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiMWZiZjRkYjE0MmE0NzNhOGQ4MGMyNmJiZjE4NDU0ZWQ0NThiZjhkMjZjODIxOWMzMzFkYWVjZmRiZDA3OTAwMSIKZGVwZW5kZW5jaWVzID0gWwogInByb2MtbWFjcm8yIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzZXJkZSIKdmVyc2lvbiA9ICIxLjAuMjI5Igpzb3VyY2UgPSAicmVnaXN0cnkraHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9jcmF0ZXMuaW8taW5kZXgiCmNoZWNrc3VtID0gIjQxNDg1OTBhZmViYWRhMzg2Njg4ZjE4NzczZGE2MTc3OTJiZjJlZjAzZmZjMWU0Y2JkMmIxZDQ1YjAyM2UwYmEiCmRlcGVuZGVuY2llcyA9IFsKICJzZXJkZV9jb3JlIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzZXJkZV9jb3JlIgp2ZXJzaW9uID0gIjEuMC4yMjkiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiNjdkY2EyYzljNTFlNThhNDc5MWE0YjFlZDU4MzA4YjM5YzY0MjI0ZDM0OWE5MzVhYjUwMzlhYTM2MDk0MmE0OCIKZGVwZW5kZW5jaWVzID0gWwogInNlcmRlX2Rlcml2ZSIsCl0KCltbcGFja2FnZV1dCm5hbWUgPSAic2VyZGVfZGVyaXZlIgp2ZXJzaW9uID0gIjEuMC4yMjkiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiZTdhNWQ3MTI2M2E1YTdkNDdiNDFmNmIzZjA2YmEyNzZmMTBjYzE4YjA5MzFmMTc5OWY3MTA1NzhlMjMwOTM0OCIKZGVwZW5kZW5jaWVzID0gWwogInByb2MtbWFjcm8yIiwKICJxdW90ZSIsCiAic3luIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzZXJkZV9qc29uIgp2ZXJzaW9uID0gIjEuMC4xNTMiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiYWE2MjA3OWQyMzI0MTZlY2Y3YjJmOTM4ZDM4OWUyOGJiY2QzNjc3YmNkYjY3YjQyZTJmMjljMjQzMzU1MjE3NiIKZGVwZW5kZW5jaWVzID0gWwogIml0b2EiLAogIm1lbWNociIsCiAic2VyZGUiLAogInNlcmRlX2NvcmUiLAogInptaWoiLApdCgpbW3BhY2thZ2VdXQpuYW1lID0gInNwZWFrZXJkZXNrLXdpbmRvd3MtdXBkYXRlci12ZXJpZmllciIKdmVyc2lvbiA9ICIwLjAuMCIKZGVwZW5kZW5jaWVzID0gWwogImJhc2U2NCIsCiAibWluaXNpZ24tdmVyaWZ5IiwKICJzZXJkZV9qc29uIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzeW4iCnZlcnNpb24gPSAiMy4wLjkiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiZDc4YzhkZWU0YzdiZjBlMTQ2NzMwOTcyNTZmZWQ2MTQyY2U5ZDNiODVhNDA4MTg5ZDA3NDgyNDQyMTQ1ODIzYiIKZGVwZW5kZW5jaWVzID0gWwogInByb2MtbWFjcm8yIiwKICJxdW90ZSIsCiAidW5pY29kZS1pZGVudCIsCl0KCltbcGFja2FnZV1dCm5hbWUgPSAidW5pY29kZS1pZGVudCIKdmVyc2lvbiA9ICIxLjAuMjciCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiYTJjNzU0ZDZjMzM3OTVhMWMzMjQ3Mjc0MjhlNWE3ZGVkYjViMDYxOTVmOTg5MGJkYmNiYTc2MGQzZTI0NjU2MyIKCltbcGFja2FnZV1dCm5hbWUgPSAiem1paiIKdmVyc2lvbiA9ICIxLjAuMjMiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiMjk2NjZkMGFiYmZhZDFlM2RjNGRjZjYxNDQ3MzBkZDNhM2FiMjI1YmJiZGFjODMzMTkzNDViMWI0NGNjZmMxYiIK'))
+          cargo build --release --locked --manifest-path scripts/windows-updater-verifier/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Verifier build failed' }
+          ./scripts/windows_signing.ps1 -Action PrepareTools -Tools "$env:RUNNER_TEMP\tools-sd"
+          ./scripts/windows_signing.ps1 -Action FinalizeUpdater -Path $folder -Signature "$env:RUNNER_TEMP\returned.sig" -Tools "$env:RUNNER_TEMP\tools-sd"
+          Write-Output "Finalized manifest $((Get-FileHash "$folder\artifact-manifest.json").Hash)"
+      - name: Install, save, restart, uninstall and reinstall as a standard user
+        shell: powershell
+        env:
+          SDQA_HOST_TYPE: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = "$env:RUNNER_TEMP\candidate"
+          $qa = @{
+              Candidate = $folder
+              ManifestSHA256 = (Get-FileHash "$folder\artifact-manifest.json").Hash.ToLowerInvariant()
+              SourceCommit = $env:SOURCE_SHA
+              Version = '0.8.1'
+              Proof = "$env:RUNNER_TEMP\sd-proof"
+          }
+          & ".\qa\.github\installed-qa\Invoke-HostedQA.ps1" @qa
+      - name: Preserve metadata and observations only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-081-installation
+          path: |
+            ${{ runner.temp }}/candidate/artifact-manifest.json
+            ${{ runner.temp }}/candidate/*.exe.sig
+            ${{ runner.temp }}/sd-proof/runner.json
+            ${{ runner.temp }}/sd-proof/verification.json
+          retention-days: 1
+          if-no-files-found: warn
