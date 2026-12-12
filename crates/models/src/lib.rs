@@ -14,7 +14,9 @@ pub mod sortformer;
 pub mod whisper_lid;
 
 #[cfg(windows)]
-pub mod windows_runtime;
+pub mod onnx_runtime;
+#[cfg(windows)]
+pub use onnx_runtime as windows_runtime;
 
 #[cfg(target_os = "macos")]
 mod weights;

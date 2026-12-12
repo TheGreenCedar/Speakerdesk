@@ -1,16 +1,7 @@
 //! The inference child owns one private Windows ML runtime and serial DirectML sessions.
-use ort::{environment::Environment, session::Session};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use speakerdesk_core::error::ChildError;
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Read,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use super::*;
+use std::rc::Rc;
+
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -24,7 +15,12 @@ use windows_sys::Win32::System::LibraryLoader::{
 mod placement;
 use placement::{PlacementPolicy, admit_placement, placement_assignments};
 
-static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
+pub(super) type DirectoryGuard = fs::File;
+
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
 
 #[derive(Clone)]
 pub struct Backend {
@@ -33,15 +29,6 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn new() -> Result<Self, ChildError> {
-        let executable = std::env::current_exe().map_err(error)?;
-        let directory = executable
-            .parent()
-            .ok_or_else(|| error("Missing executable directory"))?
-            .join("runtime");
-        Self::from_directory(&directory)
-    }
-
     pub fn from_directory(directory: &Path) -> Result<Self, ChildError> {
         verify_runtime(directory)?;
         let directory = Rc::new(DllDirectory::open(directory)?);
@@ -135,161 +122,120 @@ impl Backend {
         if !fs::symlink_metadata(path).map_err(error)?.is_file() || path.is_symlink() {
             return Err(error("Model graph must be a regular file"));
         }
-        // DirectML requires serial execution and disabled memory-pattern optimization.
-        let mut builder = Session::builder(&self.environment)
-            .map_err(error)?
-            .with_optimization_level(optimization)
-            .map_err(error)?
-            .with_parallel_execution(false)
-            .map_err(error)?
-            .with_memory_pattern(false)
-            .map_err(error)?
-            .with_intra_threads(4)
-            .map_err(error)?
-            // The DML factory reads this before registration; staged models must not retain every stage's scratch space.
-            .with_config_entry(
-                "ep.dml.disable_memory_arena",
-                if memory_arena { "0" } else { "1" },
-            )
-            .map_err(error)?
-            .with_config_entry(
-                "ep.dml.disable_graph_fusion",
-                if graph_fusion { "0" } else { "1" },
-            )
-            .map_err(error)?;
-        if placement.is_some() {
-            builder = builder
-                .with_config_entry("session.record_ep_graph_assignment_info", "1")
-                .map_err(error)?;
-        }
-        let session = builder
-            .with_execution_providers([
-                ort::ep::DirectML::default()
-                    .with_performance_preference(
+        try_adapters(
+            hardware_adapters,
+            || reject_foreign_runtime(&self.directory.path),
+            |device| {
+                let gpu = match device {
+                    None => ort::ep::DirectML::default().with_performance_preference(
                         ort::ep::directml::PerformancePreference::HighPerformance,
+                    ),
+                    Some(index) => ort::ep::DirectML::default().with_device_id(index),
+                };
+                // DirectML requires serial execution and disabled memory-pattern optimization.
+                let mut builder = Session::builder(&self.environment)
+                    .map_err(error)?
+                    .with_optimization_level(optimization)
+                    .map_err(error)?
+                    .with_parallel_execution(false)
+                    .map_err(error)?
+                    .with_memory_pattern(false)
+                    .map_err(error)?
+                    .with_intra_threads(4)
+                    .map_err(error)?
+                    // CPU workers should sleep while DirectML handles the graph.
+                    .with_config_entry("session.intra_op.allow_spinning", "0")
+                    .map_err(error)?
+                    // The DML factory reads this before registration; staged models must not retain every stage's scratch space.
+                    .with_config_entry(
+                        "ep.dml.disable_memory_arena",
+                        if memory_arena { "0" } else { "1" },
                     )
-                    .build()
-                    .error_on_failure(),
-                ort::ep::CPU::default()
-                    .with_arena_allocator(cpu_arena)
-                    .build(),
-            ])
-            .map_err(error)?
-            .commit_from_file(path)
-            .map_err(error)?;
-        reject_foreign_runtime(&self.directory.path)?;
-        if let Some((policy, model_sha256)) = placement {
-            let assignments = placement_assignments(&session).map_err(error)?;
-            admit_placement(policy, model_sha256, &assignments).map_err(error)?;
-        }
-        Ok(session)
+                    .map_err(error)?
+                    .with_config_entry(
+                        "ep.dml.disable_graph_fusion",
+                        if graph_fusion { "0" } else { "1" },
+                    )
+                    .map_err(error)?;
+                if placement.is_some() {
+                    builder = builder
+                        .with_config_entry("session.record_ep_graph_assignment_info", "1")
+                        .map_err(error)?;
+                }
+                let session = builder
+                    .with_execution_providers([
+                        gpu.build().error_on_failure(),
+                        ort::ep::CPU::default()
+                            .with_arena_allocator(cpu_arena)
+                            .build(),
+                    ])
+                    .map_err(error)?
+                    .commit_from_file(path)
+                    .map_err(error)?;
+                reject_foreign_runtime(&self.directory.path)?;
+                if let Some((policy, model_sha256)) = placement {
+                    let assignments = placement_assignments(&session).map_err(error)?;
+                    admit_placement(policy, model_sha256, &assignments).map_err(error)?;
+                }
+                Ok(session)
+            },
+        )
     }
+}
+
+// DirectML device IDs use the original DXGI indices, including any gaps
+// left by software adapters. Only enumerate when the normal GPU policy fails.
+fn hardware_adapters() -> Vec<i32> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    // SAFETY: the generated COM bindings own the returned interfaces. All
+    // calls and releases happen on this thread within the factory lifetime.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    (0..=i32::MAX)
+        .map_while(|index| {
+            unsafe { factory.EnumAdapters1(index as u32) }
+                .ok()
+                .map(|a| (index, a))
+        })
+        .filter_map(|(index, adapter)| {
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0).then_some(index)
+        })
+        .collect()
+}
+
+fn try_adapters<T>(
+    adapters: impl FnOnce() -> Vec<i32>,
+    verify_runtime: impl Fn() -> Result<(), ChildError>,
+    mut open: impl FnMut(Option<i32>) -> Result<T, ChildError>,
+) -> Result<T, ChildError> {
+    let preferred = open(None);
+    if preferred.is_err() {
+        // Even a failed session can have loaded a DLL. Never retry with a foreign runtime.
+        verify_runtime()?;
+        for index in adapters() {
+            let candidate = open(Some(index));
+            if candidate.is_ok() {
+                return candidate;
+            }
+            verify_runtime()?;
+        }
+    }
+    preferred
 }
 
 pub fn error(cause: impl std::fmt::Display) -> ChildError {
     ChildError::failed(format!("Windows inference: {cause}"), false)
 }
 
-pub(crate) fn run_options() -> Result<ort::session::RunOptions, ChildError> {
-    // ORT otherwise implicitly loads a DLL from the environment or default search path.
-    if !RUNTIME_READY.load(Ordering::Acquire) {
-        return Err(error(
-            "Private runtime must be initialized before native operations",
-        ));
-    }
-    ort::session::RunOptions::new().map_err(error)
-}
-
 #[derive(Deserialize)]
 struct RuntimePin {
     files: BTreeMap<String, FilePin>,
 }
-#[derive(Deserialize)]
-struct ModelPin {
-    id: String,
-    files: BTreeMap<String, FilePin>,
-    #[serde(default)]
-    prepared: BTreeMap<String, FilePin>,
-}
-impl ModelPin {
-    fn all_files(mut self) -> Result<BTreeMap<String, FilePin>, ChildError> {
-        if self
-            .files
-            .keys()
-            .any(|name| self.prepared.contains_key(name))
-        {
-            return Err(error("Downloaded and prepared artifact names overlap"));
-        }
-        self.files.extend(self.prepared);
-        Ok(self.files)
-    }
-}
-#[derive(Deserialize)]
-struct FilePin {
-    sha256: String,
-    size: Option<u64>,
-}
-
-fn model_pin(id: &str) -> Result<ModelPin, ChildError> {
-    let pins: Vec<ModelPin> =
-        serde_json::from_str(include_str!("windows-model-artifacts.json")).map_err(error)?;
-    let pin = pins
-        .into_iter()
-        .find(|pin| pin.id == id)
-        .ok_or_else(|| error(format!("No admitted Windows artifact for {id}")))?;
-    if pin.files.keys().any(|name| pin.prepared.contains_key(name)) {
-        return Err(error("Downloaded and prepared artifact names overlap"));
-    }
-    Ok(pin)
-}
-
-pub fn verify_model(directory: &Path, id: &str) -> Result<(), ChildError> {
-    verify_files(directory, &model_pin(id)?.all_files()?)
-}
-
-/// Hold verified file identities until their native model objects are dropped.
-pub(crate) struct ModelAdmission {
-    directory: PathBuf,
-    files: BTreeMap<String, fs::File>,
-    // Drop this last so the directory cannot move before its file guards close.
-    _directory: fs::File,
-}
-
-impl ModelAdmission {
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
-    }
-
-    fn read(&self, name: &str) -> Result<Vec<u8>, ChildError> {
-        let mut file = self.file(name)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(error)?;
-        Ok(bytes)
-    }
-
-    pub(crate) fn file(&self, name: &str) -> Result<fs::File, ChildError> {
-        use std::io::Seek;
-        let mut file = self
-            .files
-            .get(name)
-            .ok_or_else(|| error(format!("Artifact was not admitted: {name}")))?
-            .try_clone()
-            .map_err(error)?;
-        file.rewind().map_err(error)?;
-        Ok(file)
-    }
-}
-
-pub(crate) fn admit_model(directory: &Path, id: &str) -> Result<ModelAdmission, ChildError> {
-    admit_files(directory, &model_pin(id)?.all_files()?)
-}
-
-// Preparation needs pinned source handles before the prepared output exists.
-pub(crate) fn admit_source_files(directory: &Path, id: &str) -> Result<ModelAdmission, ChildError> {
-    admit_files(directory, &model_pin(id)?.files)
-}
-
-fn admit_files(
+pub(super) fn admit_files(
     directory: &Path,
     files: &BTreeMap<String, FilePin>,
 ) -> Result<ModelAdmission, ChildError> {
@@ -356,18 +302,7 @@ fn verify_runtime_files(
     Ok(())
 }
 
-fn verify_files(directory: &Path, files: &BTreeMap<String, FilePin>) -> Result<(), ChildError> {
-    verify_directory(directory)?;
-    for (name, pin) in files {
-        verify_filename(name)?;
-        let path = directory.join(name);
-        verify_file_metadata(&fs::symlink_metadata(&path).map_err(error)?, name, pin)?;
-        verify_open_file(fs::File::open(path).map_err(error)?, name, pin)?;
-    }
-    Ok(())
-}
-
-fn verify_directory(directory: &Path) -> Result<(), ChildError> {
+pub(super) fn verify_directory(directory: &Path) -> Result<(), ChildError> {
     use std::os::windows::fs::MetadataExt;
     for parent in directory
         .ancestors()
@@ -381,51 +316,43 @@ fn verify_directory(directory: &Path) -> Result<(), ChildError> {
     Ok(())
 }
 
-fn verify_filename(name: &str) -> Result<(), ChildError> {
-    if Path::new(name).components().count() != 1
-        || !matches!(
-            Path::new(name).components().next(),
-            Some(std::path::Component::Normal(_))
-        )
-    {
-        return Err(error("Invalid bundled artifact filename"));
-    }
-    Ok(())
-}
-
-fn verify_file_metadata(meta: &fs::Metadata, name: &str, pin: &FilePin) -> Result<(), ChildError> {
-    use std::os::windows::fs::MetadataExt;
-    if !meta.is_file()
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || pin.size.is_some_and(|size| size != meta.len())
-    {
-        return Err(error(format!(
-            "Artifact file is missing, linked or has the wrong size: {name}"
-        )));
-    }
-    Ok(())
-}
-
-fn verify_open_file(mut file: fs::File, name: &str, pin: &FilePin) -> Result<fs::File, ChildError> {
-    verify_file_metadata(&file.metadata().map_err(error)?, name, pin)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 65536];
-    loop {
-        let count = file.read(&mut buffer).map_err(error)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    if format!("{:x}", digest.finalize()) != pin.sha256 {
-        return Err(error(format!("Artifact file failed verification: {name}")));
-    }
-    Ok(file)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_recovery_requires_a_trusted_runtime_and_a_passing_graph() {
+        let mut attempts = Vec::new();
+        let result = try_adapters(
+            || vec![0, 2, 3],
+            || Ok(()),
+            |device| {
+                attempts.push(device);
+                if device == Some(2) {
+                    Ok(2)
+                } else {
+                    Err(error("placement rejected"))
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(attempts, [None, Some(0), Some(2)]);
+        assert_eq!(
+            try_adapters(|| panic!("unneeded"), || Ok(()), |_| Ok(1)).unwrap(),
+            1
+        );
+        assert!(
+            try_adapters(
+                || panic!("untrusted runtime"),
+                || Err(error("wrong DLL")),
+                |_| Err::<i32, _>(error("failed registration"))
+            )
+            .is_err()
+        );
+        assert!(
+            try_adapters::<i32>(|| vec![0, 1], || Ok(()), |_| Err(error("no usable GPU"))).is_err()
+        );
+    }
 
     #[test]
     fn prepared_files_are_required_verified_and_locked_without_overriding_sources() {
