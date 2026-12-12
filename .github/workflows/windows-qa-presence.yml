@@ -1,0 +1,86 @@
+name: Windows runner metadata
+on:
+  push:
+    branches: [codex/windows-cloud-build-080]
+    paths: [.github/workflows/windows-qa-presence.yml]
+permissions: {}
+jobs:
+  metadata:
+    runs-on: windows-2025
+    timeout-minutes: 3
+    steps:
+      - name: Read endpoint registration and capacity metadata only
+        shell: powershell
+        env:
+          SDQA_HOST_TYPE: ${{ runner.environment }}
+        run: |
+          # Metadata only. No audio API, stream, session, device activation, GPU test,
+          # settings changes, software installation, model downloads or device IDs.
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:SDQA_HOST_TYPE -ne 'github-hosted' -or $env:RUNNER_ARCH -ne 'X64') {
+              throw 'Requires a disposable GitHub-hosted Windows x64 job.'
+          }
+          $result = [ordered]@{
+              image=$env:ImageVersion; os=$env:ImageOS; arch=$env:RUNNER_ARCH
+              logical_cpus=[Environment]::ProcessorCount
+              audio_services=@{}; render_registry='unknown'; render_registrations=$null
+              render_marked_active=$null; render_marked_virtual=$null; render_remote=$null
+              video_classes=@(); display_inventory='unknown'; ram_bytes=$null
+              free_ram_bytes=$null; commit_limit_bytes=$null; committed_bytes=$null
+              system_disk_free_bytes=$null; device_access_requested=$false
+              native_meeting_tested=$false; directml_tested=$false
+          }
+          foreach ($name in 'Audiosrv','AudioEndpointBuilder') {
+              $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+              $result.audio_services[$name] = if ($service) { [string]$service.Status } else { 'not observed' }
+          }
+          try {
+              $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+              if (Test-Path -LiteralPath $key) {
+                  $entries = @(Get-ChildItem -LiteralPath $key)
+                  $active = 0; $virtual = 0; $remote = 0
+                  foreach ($entry in $entries) {
+                      if ($entry.GetValue('DeviceState',0) -ne 1) { continue }
+                      $active++
+                      $details = $entry.OpenSubKey('Properties',$false)
+                      if (!$details) { continue }
+                      try {
+                          # Classify locally. No names, GUIDs, instance paths or IDs leave this process.
+                          $label = [string]$details.GetValue('{a45c254e-df1c-4efd-8020-67d146a850e0},14','')
+                          if ($label -match 'Remote Audio|Remote Desktop|RDP') { $remote++ }
+                          elseif ($label -match 'virtual|audio cable|loopback|VB-Audio|software audio') { $virtual++ }
+                      } finally { $details.Dispose() }
+                  }
+                  $result.render_registry='read'
+                  $result.render_registrations=$entries.Count
+                  $result.render_marked_active=$active
+                  $result.render_marked_virtual=$virtual
+                  $result.render_remote=$remote
+              } else { $result.render_registry='missing' }
+          } catch { $result.render_registry='unreadable' }
+          try {
+              $controllers = @(Get-CimInstance Win32_VideoController -Property Name,Status)
+              foreach ($controller in $controllers) {
+                  $kind = switch -Regex ([string]$controller.Name) {
+                      'Basic (Render|Display)|Remote Display|Hyper-V|Virtual|VMware|QXL' { 'virtual-basic-or-remote'; break }
+                      'NVIDIA|GeForce|Tesla' { 'NVIDIA'; break }
+                      'AMD|Radeon' { 'AMD'; break }
+                      'Intel' { 'Intel'; break }
+                      default { 'unclassified' }
+                  }
+                  $result.video_classes += @{class=$kind; status=[string]$controller.Status}
+              }
+              $result.display_inventory='read'
+          } catch { $result.display_inventory='unreadable' }
+          try {
+              $os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory
+              $result.ram_bytes=[int64]$os.TotalVisibleMemorySize * 1024
+              $result.free_ram_bytes=[int64]$os.FreePhysicalMemory * 1024
+              $result.system_disk_free_bytes=[IO.DriveInfo]::new($env:SystemDrive).AvailableFreeSpace
+              $memory = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -Property CommitLimit,CommittedBytes
+              $result.commit_limit_bytes=[int64]$memory.CommitLimit
+              $result.committed_bytes=[int64]$memory.CommittedBytes
+          } catch { $result.memory_inventory='partial' }
+          $result | ConvertTo-Json -Depth 5 -Compress
