@@ -1,0 +1,16 @@
+name: Speakerdesk 0.8.0 Windows signing
+on:
+  push:
+    branches: [codex/windows-cloud-build-080]
+    paths: [.github/workflows/windows-080.yml]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  release:
+    if: github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
+    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@fdb7f882f7d389ad787df2d4668dc3fdde65e6ca
+    secrets:
+      SD_CLIENT: ${{ secrets.SD_CLIENT }}
+      SD_TENANT: ${{ secrets.SD_TENANT }}
+      SD_SUBSCRIPTION: ${{ secrets.SD_SUBSCRIPTION }}
