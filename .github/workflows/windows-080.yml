@@ -14,3 +14,4 @@ jobs:
       SD_CLIENT: ${{ secrets.SD_CLIENT }}
       SD_TENANT: ${{ secrets.SD_TENANT }}
       SD_SUBSCRIPTION: ${{ secrets.SD_SUBSCRIPTION }}
+# Match the immutable repository and owner IDs in the GitHub subject.
