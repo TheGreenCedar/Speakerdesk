@@ -10,6 +10,10 @@
 #include "api/environment/environment_factory.h"
 #include "modules/audio_processing/aec3/echo_canceller3.h"
 
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+extern "C" int speakerdesk_has_avx2(void);
+#endif
+
 namespace {
 constexpr size_t kFrame = 160;
 webrtc::EchoCanceller3Config Configuration(bool stereo) {
@@ -80,10 +84,17 @@ struct State {
   explicit State(const char* model) {
     auto options=localvqe_options_new();
     if (!options) throw std::runtime_error("enhancement options unavailable");
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+    const unsigned limit = speakerdesk_has_avx2() ? 2u : 4u;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    constexpr unsigned limit = 2;
+#else
+    constexpr unsigned limit = 4;
+#endif
     const bool valid=localvqe_options_set_model_path(options, model) == 0 &&
         localvqe_options_set_backend(options, "CPU") == 0 &&
         localvqe_options_set_threads(options,
-            std::max(1u, std::min(4u, std::thread::hardware_concurrency()))) == 0;
+            std::max(1u, std::min(limit, std::thread::hardware_concurrency()))) == 0;
     if (valid) learned.value=localvqe_new_with_options(options);
     localvqe_options_free(options);
     if (!learned.value || localvqe_sample_rate(learned.value) != 16000 ||

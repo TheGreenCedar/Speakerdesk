@@ -1,0 +1,45 @@
+name: Compare Windows echo processing on synthetic audio
+on:
+  push:
+    branches: [codex/windows-echo-080]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    if: github.repository_id == '1406057260' && github.actor == 'TheGreenCedar'
+    runs-on: windows-2025
+    timeout-minutes: 19
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: Speakerdesk-Windows-65c539535da9eebab77304ea185206b07934e17f-unsigned-test-only
+          run-id: '49016924081'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/unsigned
+      - name: Compare the verified baseline against the optimized capture library
+        run: |
+          $folder = "$env:RUNNER_TEMP\unsigned"
+          $m = Get-Content "$folder\artifact-manifest.json" -Raw | ConvertFrom-Json
+          $file = Join-Path $folder $m.installer.name
+          if ((Get-FileHash $file).Hash -ne 'b2128badef9cef7fd4de3823c32ce29fe48b85fc624ec6c57b6325fecc879535') { throw 'Unexpected baseline' }
+          $proc = Start-Process -FilePath $file -ArgumentList '/S', '/CurrentUser', '/NS' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw 'Unsigned install failed' }
+          $key = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Speakerdesk'
+          $base = Join-Path $key.InstallLocation.Trim('"') 'speakerdesk_echo.dll'
+          if ((Get-FileHash $base).Hash -ne $m.installed_payloads.'speakerdesk_echo.dll') { throw 'Unexpected baseline echo DLL' }
+          python scripts/setup_echo.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows echo build failed' }
+          foreach ($i in 1,2) {
+            $opts = @('--seconds','12','--rounds','2')
+            if ($i -eq 2) { $opts += '--paced' }
+            python .github/compare_echo.py $base desktop/capture/echo/speakerdesk_echo.dll @opts
+            if ($LASTEXITCODE -ne 0) { throw 'Comparison failed' }
+          }

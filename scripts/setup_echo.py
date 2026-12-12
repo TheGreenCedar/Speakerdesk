@@ -145,17 +145,22 @@ def output_bytes():
 
 def build():
     windows = platform.system() == 'Windows' and platform.machine().lower() in ('amd64','x86_64')
-    if not windows and (platform.system(),platform.machine())!=('Darwin','arm64'):
-        raise RuntimeError('The capture echo component requires Apple Silicon macOS or x64 Windows.')
+    linux = (platform.system(), platform.machine()) == ('Linux', 'x86_64')
+    if not windows and not linux and (platform.system(),platform.machine())!=('Darwin','arm64'):
+        raise RuntimeError('The capture echo component requires Apple Silicon macOS, x64 Linux or x64 Windows.')
     import setup_localvqe
     receipt=sources();learned=setup_localvqe.prepare();BUILD.mkdir(parents=True,exist_ok=True)
     receipt['localvqe']={'lock_sha256':hashlib.sha256(setup_localvqe.LOCK.read_bytes()).hexdigest(),
         'source':str(learned),'model_sha256':json.loads(setup_localvqe.LOCK.read_text())['artifacts'][setup_localvqe.MODEL]['sha256'],
-        'backend':'static CPU only','threads':'min(4,hardware), at least1; environment ignored','hard_gate':False,'abi':6}
+        'backend':'static CPU only','threads':'min(2,hardware), at least1; environment ignored','hard_gate':False,'abi':6}
+    if windows or linux:
+        receipt['localvqe']['threads']='min(2 on AVX2 else 4,hardware), at least1; environment ignored'
     guard=f'{sys.executable};{ROOT}/scripts/echo_compile_guard.py'
     configure=['cmake','-S',str(ROOT/'desktop/capture/echo'),'-B',str(BUILD),f'-DWEBRTC_SOURCE={SOURCE}', f'-DLOCALVQE_SOURCE={learned}']
     if windows:
         configure+=['-A','x64']
+    elif linux:
+        configure+=['-G','Ninja','-DCMAKE_BUILD_TYPE=Release']
     else:
         compiler=subprocess.check_output(['xcrun','--find','clang'],text=True).strip()
         cxx=subprocess.check_output(['xcrun','--find','clang++'],text=True).strip()
@@ -191,7 +196,7 @@ def build():
     if child.returncode or reason:
         print('\n'.join((BUILD/'BUILD.log').read_text().splitlines()[-30:]),file=sys.stderr)
         raise RuntimeError(f'Echo component build failed: {reason or child.returncode}')
-    built=BUILD/('Release/speakerdesk_echo.dll' if windows else 'libspeakerdesk_echo.dylib')
+    built=BUILD/('Release/speakerdesk_echo.dll' if windows else 'libspeakerdesk_echo.so' if linux else 'libspeakerdesk_echo.dylib')
     target=ROOT/'desktop/capture/echo'/built.name
     receipt['library_sha256']=hashlib.sha256(built.read_bytes()).hexdigest()
     shutil.copyfile(built,target)
