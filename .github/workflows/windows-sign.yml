@@ -13,7 +13,7 @@ permissions:
   id-token: write
 jobs:
   sign:
-    if: github.repository_id == '1406057260' && github.actor == 'TheGreenCedar' && github.ref == 'refs/heads/codex/windows-cloud-build-080' && github.event_name == 'push'
+    if: github.repository_id == '1406057260' && github.actor == 'TheGreenCedar' && github.ref == 'refs/heads/codex/windows-cloud-build-080' && github.event_name == 'push' && github.run_attempt == 1
     runs-on: windows-2025
     timeout-minutes: 65
     env:
@@ -50,13 +50,28 @@ jobs:
           ./scripts/windows_signing.ps1 -Action PrepareTools -Tools "$env:RUNNER_TEMP\tools-sd"
           ./scripts/windows_signing.ps1 -Action PrepareMetadata -Path "$env:RUNNER_TEMP\metadata.json" -Endpoint https://eus.codesigning.azure.net -Account thegreencedar-signing -Profile public-release -Correlation "speakerdesk-$env:SOURCE_SHA"
           ./scripts/windows_signing.ps1 -Action Check -Tools "$env:RUNNER_TEMP\tools-sd" -Metadata "$env:RUNNER_TEMP\metadata.json" | Out-Null
+      - name: Compile the reviewed source before logging in
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./scripts/build_windows.ps1 -OutputDirectory "$env:RUNNER_TEMP\unsigned"
+          $m = Get-Content "$env:RUNNER_TEMP\unsigned\artifact-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.0' -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected warm-up inputs' }
+          if ((Get-FileHash "$env:RUNNER_TEMP\unsigned\$($m.installer.name)").Hash -ne $m.installer.sha256) { throw 'Unexpected installer hash' }
+          if (git status --porcelain) { throw 'Source changed' }
       - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6
         with:
           client-id: ${{ secrets.SD_CLIENT }}
           tenant-id: ${{ secrets.SD_TENANT }}
           subscription-id: ${{ secrets.SD_SUBSCRIPTION }}
       - name: Sign the Windows package without access to the updater key
+        shell: powershell
         run: |
+          # Tauri invokes powershell.exe. Use its native module path for all hook processes.
+          powershell.exe -NoProfile -Command "Get-Command Get-FileHash,Get-AuthenticodeSignature -ErrorAction Stop | Select-Object Name,Source"
+          if ($LASTEXITCODE -ne 0) { throw 'Required Windows PowerShell commands unavailable' }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'Missing Visual Studio C++ tools' }
           Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
@@ -65,8 +80,19 @@ jobs:
           $m = Get-Content "$env:RUNNER_TEMP\signed\artifact-manifest.json" -Raw | ConvertFrom-Json
           if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.0' -or $m.public_ready -or $m.authenticode_status -ne 'Valid' -or $m.updater_signature.pending -ne $true) { throw 'Unexpected package metadata' }
           Write-Output "Verified installer SHA256 $($m.installer.sha256)"
-      - name: Protect the installer until release approval
+      - name: Preserve the signed outputs in an encrypted archive
+        if: always() && !cancelled()
         run: |
+          $folder = "$env:RUNNER_TEMP\signed"
+          if (!(Test-Path "$folder\artifact-manifest.json")) {
+            $receipts = @(Get-ChildItem .cache/windows-signing -Directory -ErrorAction SilentlyContinue)
+            if ($receipts.Count -ne 1) { throw 'No unique signing stage' }
+            $folder = "$env:RUNNER_TEMP\partial"
+            New-Item $folder -ItemType Directory | Out-Null
+            Copy-Item (Join-Path $receipts[0].FullName 'payloads') -Destination $folder -Recurse
+            Get-ChildItem -LiteralPath $receipts[0].FullName -Filter '*.json' | Copy-Item -Destination $folder
+            Get-ChildItem "$folder\payloads" -File | ForEach-Object { Write-Output "Saved signed file $($_.Name)" }
+          }
           $receiver = @'
           -----BEGIN CERTIFICATE-----
           MIIEGjCCAoKgAwIBAgIUQwt/Aei7ltTQ4wKrPNTeDivc77QwDQYJKoZIhvcNAQEL
@@ -94,12 +120,13 @@ jobs:
           -----END CERTIFICATE-----
           '@
           Set-Content -Encoding ascii -Path "$env:RUNNER_TEMP\receiver.crt" -Value $receiver
-          Set-Location "$env:RUNNER_TEMP\signed"
-          tar.exe -cf ../candidate.tar .
+          Set-Location $folder
+          tar.exe -cf "$env:RUNNER_TEMP\candidate.tar" .
           if ($LASTEXITCODE -ne 0) { throw 'Could not package signed files' }
-          openssl cms -encrypt -binary -aes-256-gcm -in ../candidate.tar -outform DER -out ../candidate.cms ../receiver.crt
+          openssl cms -encrypt -binary -aes-256-gcm -in "$env:RUNNER_TEMP\candidate.tar" -outform DER -out "$env:RUNNER_TEMP\candidate.cms" "$env:RUNNER_TEMP\receiver.crt"
           if ($LASTEXITCODE -ne 0) { throw 'Could not seal the candidate' }
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - if: always() && !cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: Speakerdesk-Windows-${{ env.SOURCE_SHA }}-encrypted
           path: ${{ runner.temp }}/candidate.cms
