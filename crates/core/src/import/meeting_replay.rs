@@ -38,6 +38,16 @@ fn embedding(pcm: &[f32]) -> VoiceEmbedding {
     let mut vector = vec![0.; 192];
     vector[(pcm[0] * 32.).round() as usize] = 1.;
     VoiceEmbedding {
+        #[cfg(target_os = "linux")]
+        model: VoiceModel::new(
+            "PalabraAI/redimnet2",
+            crate::voice::LINUX_VOICE_REVISION,
+            "89c532e48539bebddc168e773cdcbf014b1941043c50d0a4ff7ccd1139efa5f1",
+            192,
+            16000,
+        )
+        .unwrap(),
+        #[cfg(not(target_os = "linux"))]
         model: VoiceModel::new(
             "aufklarer/ReDimNet2-B6-CoreML",
             "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU",

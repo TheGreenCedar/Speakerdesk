@@ -21,6 +21,8 @@ use tauri::{menu::CheckMenuItem, App, AppHandle, Manager, WebviewWindow, Wry};
 const DEFAULT: &str = "Control+Shift+Space";
 const INVALID: &str = "Use Ctrl, Alt or a system modifier with a letter, number, Space or F1–F12.";
 const RESERVED: &str = "That shortcut is reserved. Choose another combination.";
+const OFF: &str = "off\n";
+const SAVE_FAILED: &str = "Could not save dictation settings. Check the data folder and try again.";
 #[cfg(any(test, not(target_os = "linux")))]
 const CONFLICT: &str = "This shortcut is unavailable. Choose another or check other apps using it.";
 
@@ -90,11 +92,13 @@ fn menu_title(value: &str) -> String {
     format!("Dictate in Other Apps (hold {key})")
 }
 
-fn save(path: &Path, value: &str) -> io::Result<()> {
+fn save(path: &Path, value: &str, enabled: bool) -> io::Result<()> {
     let candidate = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&candidate)?;
+    // Keep the legacy bare key for enabled shortcuts. Commit both choices together.
     let result = file
-        .write_all(value.as_bytes())
+        .write_all(if enabled { b"" } else { OFF.as_bytes() })
+        .and_then(|_| file.write_all(value.as_bytes()))
         .and_then(|_| file.sync_all());
     drop(file);
     let result = result.and_then(|_| fs::rename(&candidate, path));
@@ -134,19 +138,28 @@ impl Drop for Registration {
 struct Shortcut<R> {
     value: String,
     key: HotKey,
+    enabled: bool,
     registration: Option<R>,
 }
 
 impl<R> Shortcut<R> {
     fn load(path: &Path) -> Self {
-        let value = fs::read_to_string(path).unwrap_or_default();
-        let (value, key) = match parse(&value) {
-            Ok(key) => (value, key),
+        let saved = match fs::read_to_string(path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            // An unreadable preference could contain a saved opt-out.
+            Err(_) => OFF.to_owned(),
+        };
+        let enabled = !saved.starts_with(OFF);
+        let value = saved.strip_prefix(OFF).unwrap_or(&saved);
+        let (value, key) = match parse(value) {
+            Ok(key) => (value.to_owned(), key),
             Err(_) => (DEFAULT.to_owned(), parse(DEFAULT).unwrap()),
         };
         Self {
             value,
             key,
+            enabled,
             registration: None,
         }
     }
@@ -159,9 +172,19 @@ impl<R> Shortcut<R> {
     ) -> Result<(), &'static str> {
         match action {
             "on" if self.registration.is_none() => {
-                self.registration = Some(acquire(None, self.key)?)
+                let registration = acquire(None, self.key)?;
+                if !self.enabled {
+                    save(path, &self.value, true).map_err(|_| SAVE_FAILED)?;
+                    self.enabled = true;
+                }
+                self.registration = Some(registration);
             }
-            "off" => self.registration = None,
+            "off" => {
+                save(path, &self.value, false).map_err(|_| SAVE_FAILED)?;
+                self.enabled = false;
+                self.registration = None;
+            }
+            "disconnected" => self.registration = None,
             "on" | "status" => (),
             _ => {
                 let value = action.strip_prefix("set ").ok_or(INVALID)?;
@@ -173,13 +196,10 @@ impl<R> Shortcut<R> {
                     return Err("Release the current shortcut before changing it.");
                 }
                 let next = self
-                    .registration
-                    .as_ref()
-                    .map(|old| acquire(Some(old), key))
+                    .enabled
+                    .then(|| acquire(self.registration.as_ref(), key))
                     .transpose()?;
-                save(path, value).map_err(|_| {
-                    "Could not save the shortcut. Check the data folder and try again."
-                })?;
+                save(path, value, self.enabled).map_err(|_| SAVE_FAILED)?;
                 self.value = value.to_owned();
                 self.key = key;
                 self.registration = next;
@@ -202,12 +222,13 @@ pub fn menu_item(app: &App) -> tauri::Result<CheckMenuItem<Wry>> {
         .unwrap_or(app.path().app_data_dir()?)
         .join("dictation-shortcut");
     let keys = Shortcut::load(&path);
+    let enabled = keys.enabled;
     let item = CheckMenuItem::with_id(
         app,
         "dictation",
         menu_title(&keys.value),
         true,
-        false,
+        enabled,
         None::<&str>,
     )?;
     KEYS.set(Some(keys));
@@ -233,6 +254,9 @@ pub fn menu_item(app: &App) -> tauri::Result<CheckMenuItem<Wry>> {
             update(app, if checked { "on" } else { "off" });
         }
     });
+    if enabled {
+        update(app.handle(), "on");
+    }
     Ok(item)
 }
 
@@ -265,17 +289,26 @@ fn finish_update(
     problem: &str,
 ) {
     let menu = app.state::<Menu>();
-    let Some((enabled, value, error)) = KEYS.with_borrow_mut(|slot| {
+    let Some((enabled, active, value, error)) = KEYS.with_borrow_mut(|slot| {
         let keys = slot.as_mut()?;
         let error = keys
             .apply(action, &menu.1, acquire)
             .err()
             .unwrap_or_default();
-        Some((keys.registration.is_some(), keys.value.clone(), error))
+        Some((
+            keys.enabled,
+            keys.registration.is_some(),
+            keys.value.clone(),
+            error,
+        ))
     }) else {
         return;
     };
     let error = if problem.is_empty() { error } else { problem };
+    #[cfg(target_os = "linux")]
+    let pending = portal::pending();
+    #[cfg(not(target_os = "linux"))]
+    let pending = false;
     #[cfg(target_os = "linux")]
     let assigned = KEYS.with_borrow(|slot| {
         slot.as_ref()?
@@ -286,18 +319,28 @@ fn finish_update(
     #[cfg(not(target_os = "linux"))]
     let assigned: Option<String> = None;
     let _ = menu.0.set_checked(enabled);
-    let _ = menu
-        .0
-        .set_text(menu_title(assigned.as_deref().unwrap_or(&value)));
+    let title = menu_title(assigned.as_deref().unwrap_or(&value));
+    let _ = menu.0.set_text(if enabled && !active {
+        format!(
+            "{title} · {}",
+            if pending {
+                "Waiting for approval"
+            } else {
+                "Unavailable"
+            }
+        )
+    } else {
+        title
+    });
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if action == "off" {
+    if !active && matches!(action, "off" | "disconnected") {
         disable(&window);
     }
     if local_port(&window).is_some() {
         let _ = window.eval(format!(
-            "window.speakerdeskGlobal?.shortcut({enabled},{},{},{})",
+            "window.speakerdeskGlobal?.shortcut({enabled},{},{},{},{active},{pending})",
             serde_json::json!(value),
             serde_json::json!(error),
             serde_json::json!(assigned)
@@ -355,16 +398,26 @@ mod tests {
     }
 
     #[test]
-    fn rebind_keeps_the_working_key_on_conflict_or_failed_save_and_never_reenables_on_restart() {
+    fn rebind_keeps_the_working_key_and_respects_saved_opt_out_on_restart() {
         let dir = std::env::temp_dir().join(format!("speakerdesk-shortcut-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("shortcut");
         let mut keys = Shortcut::<HotKey>::load(&path);
         let acquire = |_: Option<&HotKey>, key| Ok(key);
         assert_eq!(keys.value, DEFAULT);
+        assert!(keys.enabled);
+        keys.apply("on", &path, |_, _| Err(CONFLICT)).unwrap_err();
+        assert!(keys.enabled && keys.registration.is_none());
+        keys.apply("on", &path, acquire).unwrap();
+        keys.apply("off", &path, |_, _| panic!("unregister only"))
+            .unwrap();
+        assert!(!Shortcut::<HotKey>::load(&path).enabled);
         keys.apply("set Alt+Digit0", &path, |_, _| panic!("disabled"))
             .unwrap();
         assert!(keys.registration.is_none());
+        let mut keys = Shortcut::<HotKey>::load(&path);
+        assert!(!keys.enabled);
+        assert_eq!(keys.value, "Alt+Digit0");
         keys.apply("on", &path, acquire).unwrap();
         let old = keys.registration.unwrap();
         let change = "set Control+Shift+KeyD";
@@ -389,9 +442,18 @@ mod tests {
         );
         let reopened = Shortcut::<HotKey>::load(&path);
         assert_eq!(reopened.value, "Control+Shift+KeyD");
-        assert!(reopened.registration.is_none());
+        assert!(reopened.enabled && reopened.registration.is_none());
+        assert!(keys
+            .apply("off", &dir.join("missing/shortcut"), acquire)
+            .is_err());
+        assert!(keys.enabled && keys.registration.is_some());
         keys.apply("off", &path, |_, _| panic!("disabled")).unwrap();
-        assert!(keys.registration.is_none());
+        assert!(!keys.enabled && keys.registration.is_none());
+        assert!(!Shortcut::<HotKey>::load(&path).enabled);
+        fs::write(&path, "Alt+Digit0").unwrap();
+        let legacy = Shortcut::<HotKey>::load(&path);
+        assert!(legacy.enabled);
+        assert_eq!(legacy.value, "Alt+Digit0");
         fs::write(&path, "Control+KeyV").unwrap();
         assert_eq!(Shortcut::<HotKey>::load(&path).value, DEFAULT);
         fs::remove_file(path).unwrap();

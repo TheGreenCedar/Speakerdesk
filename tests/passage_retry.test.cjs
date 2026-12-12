@@ -285,17 +285,19 @@ function overlappingFixture(f) {
     selected.document=structuredClone(doc);`);
 }
 function button(f,label) { return f.document.getElementById('segments').querySelectorAll('button').find(button=>button.textContent===label); }
-test('separation needs actual two-track concurrency and leaves ordinary passages uncluttered',()=>{
+test('detected separation needs all two or three tracks at once and leaves ordinary passages uncluttered',()=>{
   const f=frontend(path.resolve(__dirname,'..'));overlappingFixture(f);f.run('renderSegments()');
   assert.equal(button(f,'Retry voice separation').disabled,false);
   assert.equal(button(f,'Retry voice separation').closest('details').open===true,false);
   assert.equal(f.document.getElementById('segments').children[1].querySelector('.passage-separation').textContent,'');
   f.run("doc.segments[0].speaker_activity.regions.push({start_sample:16000,end_sample:32000,speakers:['speaker_2']});renderSegments()");
   assert.equal(button(f,'Retry voice separation').disabled,true);
-  assert.match(f.document.getElementById('segments').textContent,/exactly two voices/);
+  assert.match(f.document.getElementById('segments').textContent,/at the same time/);
   f.run("doc.segments[0].speaker_activity.regions[0].speakers.push('speaker_2');renderSegments()");
+  assert.equal(button(f,'Retry voice separation').disabled,false);
+  f.run("doc.segments[0].speaker_activity.regions[0].speakers.push('speaker_3');renderSegments()");
   assert.equal(button(f,'Retry voice separation').disabled,true);
-  assert.match(f.document.getElementById('segments').textContent,/Three or more voices overlap/);
+  assert.match(f.document.getElementById('segments').textContent,/more than three/i);
   f.run("doc.segments[0].speaker_activity.regions=[{start_sample:0,end_sample:16000,speakers:['speaker_0']},{start_sample:16000,end_sample:32000,speakers:['speaker_1']}];renderSegments()");
   assert.equal(button(f,'Retry voice separation'),undefined);
   f.run("doc.segments[0].speaker_activity.regions=[{start_sample:0,end_sample:32000,speakers:['speaker_0','speaker_1']}];doc.segments[0].end=25;renderSegments()");
@@ -304,6 +306,46 @@ test('separation needs actual two-track concurrency and leaves ordinary passages
   assert.equal(button(f,'Retry voice separation').disabled,false);
   f.run("doc.segments[0].speaker_activity.audio_revision=1;renderSegments()");
   assert.equal(button(f,'Retry voice separation').disabled,true);
+});
+for(const [kind,tracks] of [['meeting',1],['import',2],['meeting',0],['import',3]])test(`${kind}: manual request for three voices without a triple overlap (${tracks} detected)`,async()=>{
+  const f=frontend(path.resolve(__dirname,'..'));overlappingFixture(f);
+  f.context.tracks=tracks;f.context.kind=kind;
+  f.run(`selected.kind=kind;
+    const activity=doc.segments[0].speaker_activity;
+    if(!tracks)delete doc.segments[0].speaker_activity;
+    if(tracks===1)activity.regions[0].speakers.pop();
+    if(tracks===3)activity.regions.push({start_sample:16000,end_sample:32000,speakers:['speaker_2']});
+    selected.document=structuredClone(doc);
+    window.requests=[];flushSave=async()=>{selected.revision++;};api=async(path,options)=>{
+      requests.push({path,options});const next=structuredClone(selected);next.revision++;
+      next.passage_separation={id:'e'.repeat(32),segment_id:'r0',phase:'Separating voices…'};return next;
+    };renderSegments()`);
+  assert.equal(button(f,'Try separating three voices'),undefined);
+  const action=openPassageDetails(f).querySelectorAll('button').find(b=>b.textContent==='Try separating three voices');
+  assert.ok(action && !action.disabled);action.click();await Promise.all(action.lastEventResults);
+  assert.match(f.run('requests[0].path'),/\/separation$/);
+  assert.deepEqual(JSON.parse(f.run('requests[0].options.body')),{revision:2,segment_id:'r0',voices:3});
+  assert.ok(button(f,'Cancel separation'));
+  f.run("delete selected.passage_separation;selected.separation_error='No usable words.';selected.separation_error_segment_id='r0';renderSegments()");
+  const rows=f.document.getElementById('segments').children;
+  assert.match(rows[0].textContent,/No usable words/);assert.doesNotMatch(rows[1].textContent,/No usable words/);
+  assert.ok(button(f,'Try separating three voices'));
+});
+test('stopped meetings offer manual separation in Details even when another row is provisional',()=>{
+  const f=frontend(path.resolve(__dirname,'..'));overlappingFixture(f);
+  f.run("selected.status='recording';doc.segments[1].refinement_state='provisional';renderSegments()");
+  const row=f.document.getElementById('segments').children[0],details=row.querySelector('.passage-details-toggle');
+  details.click();assert.equal(button(f,'Try separating three voices'),undefined);
+  details.click();f.run("selected.status='ready';renderSegments()");
+  details.click();assert.ok(button(f,'Try separating three voices'));
+  details.click();details.click();assert.equal(row.querySelectorAll('.manual-separation').length,1);
+});
+test('manual separation respects the audio window, current observations and language boundaries',()=>{
+  for(const invalidate of ["segment.end=25","segment.speaker_activity.audio_revision++","segment.speaker_activity.regions[0].speakers.push('third','fourth')","selected.language_history=[{start_sample:16000}]"]) {
+    const f=frontend(path.resolve(__dirname,'..'));overlappingFixture(f);
+    f.run(`const segment=doc.segments[0];${invalidate};renderSegments()`);
+    assert.ok(!openPassageDetails(f).querySelectorAll('button').some(b=>b.textContent==='Try separating three voices' && !b.disabled),invalidate);
+  }
 });
 test('separation begin saves first, retains editable words during work, and cancels through the existing route',async()=>{
   const f=frontend(path.resolve(__dirname,'..'));overlappingFixture(f);
@@ -316,6 +358,7 @@ test('separation begin saves first, retains editable words during work, and canc
   const begin=button(f,'Retry voice separation');begin.click();await Promise.all(begin.lastEventResults);
   assert.equal(f.run('requests[0]'),'save');assert.equal(f.run('requests[1].path'),'/api/jobs/'+'d'.repeat(32)+'/separation');
   assert.equal(f.run('JSON.parse(requests[1].options.body).segment_id'),'r0');
+  assert.equal(f.run('JSON.parse(requests[1].options.body).voices'),undefined);
   assert.equal(f.run('doc.segments[0].text'),'Words 0');assert.equal(f.document.getElementById('editor').inert,false);
   assert.equal(f.document.getElementById('segments').querySelector('.passage-retry button').disabled,true);
   const cancel=button(f,'Cancel separation');cancel.click();await Promise.all(cancel.lastEventResults);
@@ -371,6 +414,47 @@ test('changed or unsupported candidate words cannot replace the original',()=>{
   const f=frontend(path.resolve(__dirname,'..'));candidateFixture(f);
   f.run("doc.segments[0].text='My correction';renderSegments()");assert.equal(button(f,'Use both voices').disabled,true);
   f.run("doc.segments[0].text='Words 0';doc.segments[0].separation_candidate.voices[1].language='unknown';renderSegments()");assert.equal(button(f,'Use both voices').disabled,true);
+});
+for(const action of ['keep','restore','edit'])test(`three voice estimates play independently and preserve the group on ${action}`,async()=>{
+  const f=frontend(path.resolve(__dirname,'..'));candidateFixture(f);
+  f.run(`const candidate=doc.segments[0].separation_candidate;
+    candidate.voices.push({text:'Third voice',language:'unknown'});renderSegments();`);
+  assert.equal(button(f,'Use all three voices').disabled,true);
+  f.run(`candidate.voices[2].language='en';selected.document=structuredClone(doc);
+    window.historyFixture={original:candidate.original,accepted:candidate.voices.map((voice,channel)=>({...candidate.original,id:'e'+channel,text:voice.text,speaker:'unassigned',separation:{episode_id:candidate.id,channel,origin_sample:320000,length_samples:32000}}))};
+    window.paths=[];flushSave=async()=>{};api=async(path,options)=>{
+      paths.push(path);if(path.endsWith('/history'))return structuredClone(historyFixture);
+      const next=structuredClone(selected);next.revision++;
+      if(path.endsWith('/accept'))next.document.segments.splice(0,1,...structuredClone(historyFixture.accepted));
+      if(path.endsWith('/discard'))delete next.document.segments[0].separation_candidate;
+      if(path.endsWith('/restore'))next.document.segments.splice(0,3,structuredClone(historyFixture.original));
+      return next;
+    };renderSegments()`);
+  const host=f.document.getElementById('segments'),players=host.querySelectorAll('.separation-playback');
+  assert.deepEqual(players.map(p=>p.querySelector('button').textContent),['Play Original recording','Play Voice A','Play Voice B','Play Voice C']);
+  assert.match(players[3].querySelector('audio').src,/\/2\/audio$/);
+  const choose=button(f,action==='keep'?'Keep original':'Use all three voices');
+  assert.ok(!choose.disabled);choose.click();await Promise.all(choose.lastEventResults);
+  if(action==='keep') {
+    assert.match(f.run('paths[0]'),/\/discard$/);
+    assert.equal(f.run('doc.segments[0].text'),'Words 0');return;
+  }
+  assert.match(f.run('paths[0]'),/\/accept$/);
+  f.run('doc=structuredClone(selected.document);renderEditor()');
+  const third=host.children[2],player=third.querySelector('.separated-player');
+  assert.match(player.src,/\/2\/audio$/);assert.ok(button(f,'Play Voice C'));
+  third.querySelector('.seek').click();assert.equal(player.currentTime,0);
+  const text=third.querySelector('textarea');assert.equal(text.value,'Third voice');
+  if(action==='edit'){text.value='Third correction';text.dispatchEvent({type:'input'});}
+  const prior=button(f,'Show original passage');prior.click();await Promise.all(prior.lastEventResults);
+  const restore=button(f,'Use original transcript and audio');
+  if(action==='edit') {
+    assert.equal(restore,undefined);assert.equal(f.run('doc.segments[2].text'),'Third correction');
+  }else {
+    restore.click();await Promise.all(restore.lastEventResults);
+    assert.match(f.run('paths.at(-1)'),/\/restore$/);assert.equal(host.children.length,2);
+    assert.equal(f.run('doc.segments[0].text'),'Words 0');
+  }
 });
 test('overlap audio without original words can expose separation and its completed comparison',()=>{
   const f=frontend(path.resolve(__dirname,'..'));overlappingFixture(f);

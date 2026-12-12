@@ -122,7 +122,7 @@ fn prepare(
             }
             pcm
         } else {
-            if speakers > 2 {
+            if speakers > 3 {
                 return None;
             }
             crop = reader.read_samples(start, end, total).ok()?;
@@ -132,7 +132,7 @@ fn prepare(
             readable_words(&fresh.text)
                 && fresh.language == row.language
                 && fresh.transcription_review.is_none()
-                && (speakers == 2 || fresh.review != Some(true))
+                && (speakers > 1 || fresh.review != Some(true))
                 && (!has_words || words(&part.text).eq(words(&fresh.text)))
         });
         match candidate {

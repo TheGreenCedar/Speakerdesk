@@ -48,18 +48,16 @@ pub(crate) struct NativeModels {
     task: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
-const LINUX_VOICE_REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled";
-
 #[cfg(target_os = "linux")]
-fn linux_track_model() -> speakerdesk_core::voice::VoiceModel {
+fn linux_voice_model() -> speakerdesk_core::voice::VoiceModel {
     speakerdesk_core::voice::VoiceModel::new(
         "PalabraAI/redimnet2",
-        LINUX_VOICE_REVISION,
+        speakerdesk_core::voice::LINUX_VOICE_REVISION,
         "89c532e48539bebddc168e773cdcbf014b1941043c50d0a4ff7ccd1139efa5f1",
         192,
         16000,
     )
-    .expect("pinned Linux track model")
+    .expect("pinned Linux CPU voice model")
 }
 
 impl ApplicationModels for NativeModels {
@@ -118,6 +116,17 @@ impl ApplicationModels for NativeModels {
                 .iter()
                 .any(|model| model.id == "mossformer2-16k" && model.present(&self.model_root))
     }
+    fn separate_three_passage(
+        &self,
+        pcm: &[f32],
+        language: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices<3>, String> {
+        let models = self.supervisor.models(cancellation.clone());
+        let audio = models.separate_three(pcm).map_err(|e| e.to_string())?;
+        speakerdesk_core::separation::transcribe_tracks(&models, audio, pcm.len(), language)
+            .map_err(|e| e.to_string())
+    }
     fn separate_passage_with_evidence(
         &self,
         pcm: &[f32],
@@ -147,10 +156,14 @@ impl ApplicationModels for NativeModels {
     }
     #[cfg(target_os = "linux")]
     fn meeting_track_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
+        let model = self.voice_policy()?.model;
+        if model != linux_voice_model() {
+            return None;
+        }
         // Two independent references per voice, tested on 12 other synthetic
         // utterances. This policy can never authorize saved voice recognition.
         speakerdesk_core::voice::Calibration::new(
-            linux_track_model(),
+            model,
             "linux-flite-four-voices-solo-holdout-v1",
             0.80,
             0.15,
@@ -165,6 +178,7 @@ impl ApplicationModels for NativeModels {
     #[cfg(target_os = "linux")]
     fn automatic_track_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
         use speakerdesk_core::voice::{Calibration, separation::Policy};
+        let model = self.meeting_track_policy()?.model;
         if !self.separation_available() {
             return None;
         }
@@ -173,7 +187,7 @@ impl ApplicationModels for NativeModels {
         Some(Policy {
             separator_model: speakerdesk_core::separation::MODEL.into(),
             calibration: Calibration::new(
-                linux_track_model(),
+                model,
                 "linux-flite-four-voices-mossformer2-holdout-v1",
                 0.80,
                 0.15,
@@ -370,8 +384,18 @@ impl NativeModels {
         let mut ordinary_errors = true;
         let mut alignment = None;
         let mut voice = None;
-        let linux_onnx = cfg!(target_os = "linux")
-            && artifacts.iter().any(|model| model.id == "coarse-alignment");
+        let expected_voice = native_voice_policy();
+        // The Linux protocol fixture replays Nano and the Core ML voice identity.
+        #[cfg(all(target_os = "linux", feature = "fixtures"))]
+        let expected_voice = if artifacts.iter().any(|model| model.id == "cohere-nano") {
+            coreml_voice_policy()
+        } else {
+            expected_voice
+        };
+        #[cfg(target_os = "linux")]
+        {
+            *self.voice.write().expect("voice capability") = None;
+        }
         for artifact in &artifacts {
             if cancel.is_cancelled() {
                 return Err("Model setup cancelled".into());
@@ -380,9 +404,9 @@ impl NativeModels {
                 "silero-speech" => format!("{}@{}", artifact.repo, &artifact.revision[..7]),
                 "coarse-alignment" => native_alignment_descriptor().checkpoint.into(),
                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
-                "redimnet2-b6" if linux_onnx => LINUX_VOICE_REVISION.into(),
-                "redimnet2-b6" => native_voice_policy()
-                    .map(|policy| policy.model.revision)
+                "redimnet2-b6" => expected_voice
+                    .as_ref()
+                    .map(|policy| policy.model.revision.clone())
                     .unwrap_or_default(),
                 _ => format!("{}@{}", artifact.repo, artifact.revision),
             };
@@ -407,10 +431,8 @@ impl NativeModels {
                         &tokens,
                     )?));
                 }
-                // Model activation and calibrated recognition are separate. The
-                // Linux embedding runtime has no approved matching policy yet.
-                if artifact.id == "redimnet2-b6" && !linux_onnx {
-                    voice = Some(native_voice_policy().ok_or_else(|| {
+                if artifact.id == "redimnet2-b6" {
+                    voice = Some(expected_voice.clone().ok_or_else(|| {
                         "Model initialization returned an unexpected identity".to_owned()
                     })?);
                 }
@@ -488,7 +510,8 @@ impl NativeModels {
                     .await
                     .map_err(|e| e.to_string())?
                 {
-                    let separation = model.id == "mossformer2-16k";
+                    let triple = model.id == "mossformer2-3spk";
+                    let separation = triple || model.id == "mossformer2-16k";
                     self.setup.phase(if separation {
                         "Preparing separation weights"
                     } else {
@@ -497,7 +520,9 @@ impl NativeModels {
                     let supervisor = self.supervisor.clone();
                     let cancellation = cancel.clone();
                     tokio::task::spawn_blocking(move || {
-                        if separation {
+                        if triple {
+                            supervisor.prepare_three(&cancellation)
+                        } else if separation {
                             supervisor.prepare_separation(&cancellation)
                         } else {
                             supervisor.prepare_alignment(&cancellation)
@@ -642,33 +667,58 @@ pub(crate) fn native_voice_policy() -> Option<speakerdesk_core::voice::Calibrati
         let metadata = serde_json::from_str(WINDOWS_VOICE_POLICY).ok()?;
         windows_voice_calibration(&metadata, false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        use speakerdesk_core::voice::{Calibration, VoiceModel};
-        // Frozen synthetic policy verified on native Core ML; legacy profile spaces stay distinct.
-        let model = VoiceModel::new(
-            "aufklarer/ReDimNet2-B6-CoreML",
-            "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU",
-            "cf8cc300e240efaed56cb931bd7715ded41b66bf55af7e9a19d0b17e7fe986c9",
-            192,
-            16000,
+        // Preserve the frozen desktop thresholds. The Linux public pilot
+        // matched eleven known pairs and rejected all four unknown pairs.
+        speakerdesk_core::voice::Calibration::new(
+            linux_voice_model(),
+            "librispeech-clean-ordinary-linux-v1",
+            0.7264125328398843,
+            0.10003429964182987,
+            12,
+            4,
+            0.,
+            1. / 12.,
+            2,
         )
-        .expect("pinned voice identity");
-        Some(
-            Calibration::new(
-                model,
-                "macos-compact-tts-development-v1:calibration",
-                0.7264125328398843,
-                0.10003429964182987,
-                8,
-                4,
-                0.,
-                0.,
-                2,
-            )
-            .expect("measured voice policy"),
-        )
+        .ok()
     }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        coreml_voice_policy()
+    }
+}
+
+#[cfg(any(
+    not(any(windows, target_os = "linux")),
+    all(target_os = "linux", feature = "fixtures")
+))]
+fn coreml_voice_policy() -> Option<speakerdesk_core::voice::Calibration> {
+    use speakerdesk_core::voice::{Calibration, VoiceModel};
+    // Frozen synthetic policy verified on native Core ML; legacy profile spaces stay distinct.
+    let model = VoiceModel::new(
+        "aufklarer/ReDimNet2-B6-CoreML",
+        "112dd8f4f836abdf8a420e66a5e2885cf8ec64ab:sd-pcm-v1:native-coreml-v1:CPU_AND_GPU",
+        "cf8cc300e240efaed56cb931bd7715ded41b66bf55af7e9a19d0b17e7fe986c9",
+        192,
+        16000,
+    )
+    .expect("pinned voice identity");
+    Some(
+        Calibration::new(
+            model,
+            "macos-compact-tts-development-v1:calibration",
+            0.7264125328398843,
+            0.10003429964182987,
+            8,
+            4,
+            0.,
+            0.,
+            2,
+        )
+        .expect("measured voice policy"),
+    )
 }
 
 pub(crate) fn native_separated_voice_policy() -> Option<speakerdesk_core::voice::separation::Policy>
@@ -682,7 +732,28 @@ pub(crate) fn native_separated_voice_policy() -> Option<speakerdesk_core::voice:
             calibration,
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use speakerdesk_core::voice::{Calibration, separation::Policy};
+        // After explicit acceptance only. Development counts cover the
+        // prepared query crops, with four disjoint speakers held out.
+        Some(Policy {
+            separator_model: "mossformer2-16k@407cb030cd66340918ebb6c8cc63b18f8592cdbe".into(),
+            calibration: Calibration::new(
+                linux_voice_model(),
+                "librispeech-clean-generated-query-linux-v1:development-6-speakers",
+                0.7264125328398843,
+                0.10003429964182987,
+                6,
+                36,
+                0.,
+                0.,
+                2,
+            )
+            .ok()?,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         use speakerdesk_core::voice::{Calibration, VoiceModel, separation::Policy};
         // Frozen clean public generated-query pilot; these observed rates do not
@@ -806,6 +877,10 @@ mod voice_policy_tests {
         if cfg!(windows) {
             assert_eq!(active, ordinary);
             assert_eq!(active_separated.calibration, separated);
+        } else if cfg!(target_os = "linux") {
+            assert_ne!(active.model, ordinary.model);
+            assert_ne!(active.model, mac_model());
+            assert_eq!(active.model, active_separated.calibration.model);
         } else {
             assert_eq!(active.model, mac_model());
             assert_eq!(active_separated.calibration.model, mac_model());
@@ -814,9 +889,41 @@ mod voice_policy_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_voice_policies_keep_distinct_evidence_and_reject_other_profile_spaces() {
+        let policy = native_voice_policy().unwrap();
+        let separated = native_separated_voice_policy().unwrap();
+        assert_eq!(policy.model, linux_voice_model());
+        assert_eq!(separated.calibration.model, policy.model);
+        assert_eq!(
+            separated.separator_model,
+            speakerdesk_core::separation::MODEL
+        );
+        assert_ne!(separated.calibration.dataset_id, policy.dataset_id);
+        assert_eq!((policy.genuine_trials, policy.impostor_trials), (12, 4));
+        assert_eq!(policy.false_reject_rate, 1. / 12.);
+        for calibration in [&policy, &separated.calibration] {
+            assert_eq!(calibration.threshold, 0.7264125328398843);
+            assert_eq!(calibration.margin, 0.10003429964182987);
+            assert_eq!(calibration.minimum_clips, 2);
+            rejects_other_profiles(
+                calibration,
+                windows_voice_calibration(&metadata(), false).unwrap().model,
+            );
+        }
+    }
+
     #[test]
     fn windows_policy_keeps_incompatible_saved_profiles_unchanged_and_ineligible() {
         let policy = windows_voice_calibration(&metadata(), false).unwrap();
+        rejects_other_profiles(&policy, mac_model());
+    }
+
+    fn rejects_other_profiles(
+        policy: &speakerdesk_core::voice::Calibration,
+        other_model: VoiceModel,
+    ) {
         let mut vector = vec![0.; policy.model.dimension];
         vector[0] = 1.;
         let vectors = vec![vector.clone(), vector.clone()];
@@ -828,7 +935,7 @@ mod voice_policy_tests {
             serde_json::from_str(include_str!("../../../speakerdesk/voice_calibration.json"))
                 .unwrap();
         let mut profiles: Vec<_> = [
-            mac_model(),
+            other_model,
             serde_json::from_value(legacy["model"].clone()).unwrap(),
         ]
         .into_iter()
@@ -845,7 +952,7 @@ mod voice_policy_tests {
         .collect();
         let before = serde_json::to_value(&profiles).unwrap();
         assert!(
-            propose_match(&policy.model, &policy, &vectors, &profiles)
+            propose_match(&policy.model, policy, &vectors, &profiles)
                 .unwrap()
                 .is_none()
         );
@@ -861,7 +968,7 @@ mod voice_policy_tests {
             consent: draft.consent,
         });
         assert_eq!(
-            propose_match(&policy.model, &policy, &vectors, &profiles)
+            propose_match(&policy.model, policy, &vectors, &profiles)
                 .unwrap()
                 .unwrap()
                 .person_id,
@@ -1342,10 +1449,7 @@ async fn setup(State(app): State<AppState>) -> Response {
         let automatic = core_ready && app.automatic_language_ready();
         let timing = core_ready && app.alignment_ready();
         let catalog = app.native.get().map(|native|native.catalog.clone()).unwrap_or_else(crate::setup::artifacts);
-        let voice_loaded = if cfg!(target_os = "linux") {
-            catalog.iter().zip(&reports).any(|(model, report)| model.id == "redimnet2-b6" && report.ok)
-        } else { voice };
-        let ready = core_ready && automatic && timing && voice_loaded && app.models().separation_available();
+        let ready = core_ready && automatic && timing && voice && app.models().separation_available();
         let progress = app.native.get().map(|native| native.setup.progress()).unwrap_or_default();
         let history: Vec<Value> = app.store().preference("model_setup_history").ok().flatten()
             .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
@@ -1369,9 +1473,9 @@ async fn setup(State(app): State<AppState>) -> Response {
         let timing_bytes = alignment.map_or(0, crate::setup::ModelArtifact::stored_bytes);
         let timing_languages = native_alignment_descriptor().accuracy_languages;
         let timing_accuracy = if timing_languages.is_empty() { "Word times are uncalibrated estimates." } else { "Non-English word times are uncalibrated estimates." };
-        let separation = catalog.iter().find(|model|model.id == "mossformer2-16k").expect("separation in model catalog");
-        let separation_setup = progress.models.iter().any(|id|id==&separation.id);
-        let separation_installed = app.native.get().is_some_and(|native|separation.present(&native.model_root));
+        let separation = catalog.iter().filter(|model|matches!(model.id.as_str(),"mossformer2-16k"|"mossformer2-3spk"));
+        let separation_setup = separation.clone().any(|model|progress.models.contains(&model.id));
+        let separation_installed = app.native.get().is_some_and(|native|separation.clone().all(|m|m.present(&native.model_root)));
         let status = if busy || progress.status == "missing" {progress.status} else if progress.error.is_some() {"failed"} else if ready {"ready"} else {"idle"};
         Json(json!({
             "supported":supported,"setup_available":app.native.get().is_some(),"ready":ready,"core_ready":core_ready,"automatic_language":automatic,"operation":operation,"setup_history":history,
@@ -1380,14 +1484,14 @@ async fn setup(State(app): State<AppState>) -> Response {
             "remaining_bytes":remaining.clone().map(|m|m.download_bytes()).sum::<u64>(),
             "remaining_storage":remaining.map(|m|m.stored_bytes()).sum::<u64>(),
             "models":models,"total_bytes":catalog.iter().map(|m| m.download_bytes()).sum::<u64>(),
-            "separation":{"installed":separation_installed,"ready":app.models().separation_available(),"bytes":separation.download_bytes(),"can_download":can_download,"active":separation_setup && busy},
+            "separation":{"installed":separation_installed,"ready":app.models().separation_available() && core_ready,"bytes":separation.map(crate::setup::ModelArtifact::download_bytes).sum::<u64>(),"can_download":can_download,"active":separation_setup && busy},
             "downloaded_bytes":progress.downloaded_bytes,"required_free_bytes":catalog.iter().map(|m| m.stored_bytes()).sum::<u64>(),
             "can_download":can_download,"can_cancel":busy && app.native.get().is_some(),
             "alignment":{"embedded":alignment.is_none(),"id":alignment.map_or("cohere-nano", |m| m.id.as_str()),"status":if busy {progress.status}else if timing {"ready"}else {"idle"},"ready":timing,"can_download":false,
                 "supported_languages":languages::LANGUAGES.iter().map(|(code,_)| *code).collect::<Vec<_>>(),"timing_accuracy_calibrated_languages":timing_languages,"total_bytes":alignment.map_or(0, crate::setup::ModelArtifact::download_bytes),"stored_bytes":timing_bytes,"required_free_bytes":timing_bytes,
                 "message":"Supplied-text timing preserves authoritative transcript words. Use Download models below to finish setup for all local models.","phase":progress.phase,"downloaded_bytes":0},
             "voice":{"status":if voice {"ready"}else if busy {progress.status}else {"unavailable"},"enabled":enabled,"available":voice,"released":false,
-                "message":if cfg!(target_os="linux") {"Saved voice matching is unavailable on Linux."}else if voice {"Native voice enrollment and manual and automatic checks are available."}else if busy {crate::people_routes::VOICE_SETUP_PENDING}else {"The native voice model did not initialize. Saved voices and names are kept."}},
+                "message":if voice {"Native voice enrollment and manual and automatic checks are available."}else if busy {crate::people_routes::VOICE_SETUP_PENDING}else {"The native voice model did not initialize. Saved voices and names are kept."}},
             "message": if busy {String::new()} else if !core_ready {issues.join(" ")} else {format!("Native preview. Automatic language: {}. Supplied-text timing for imports and supported sealed live passages: {}. Live and saved accuracy passes recheck sealed, unedited canonical passages using their captured Auto or explicit language. Long passages require one confidently routed language and unambiguous context timing. {timing_accuracy} Uncertain, mixed-language or unsupported passages retain their previous words. Live recording continues during accuracy work; pause it independently when needed.",if automatic {"available"}else {"unavailable"},if timing {"available"}else {"unavailable"})}
         })).into_response()
     }).await

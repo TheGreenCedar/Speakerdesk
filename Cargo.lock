@@ -5306,6 +5306,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_distr",
  "realfft",
+ "rubato",
  "rustix",
  "safetensors",
  "serde",
@@ -5318,6 +5319,7 @@ dependencies = [
  "wgpu",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "zip 8.6.0",
 ]
 
 [[package]]

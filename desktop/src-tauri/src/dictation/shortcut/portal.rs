@@ -51,6 +51,10 @@ fn active(pid: u32) -> bool {
     })
 }
 
+pub(super) fn pending() -> bool {
+    PENDING.get().is_some()
+}
+
 pub(super) fn update(app: &AppHandle, action: &str) {
     let value = KEYS.with_borrow(|slot| {
         let keys = slot.as_ref()?;
@@ -59,7 +63,7 @@ pub(super) fn update(app: &AppHandle, action: &str) {
         }
         let value = action.strip_prefix("set ")?;
         let new = parse(value).ok()?;
-        (keys.registration.is_some() && keys.key != new).then(|| value.to_owned())
+        (keys.enabled && keys.key != new).then(|| value.to_owned())
     });
     if action == "off" {
         PENDING.set(None);
@@ -68,7 +72,8 @@ pub(super) fn update(app: &AppHandle, action: &str) {
         finish_update(app, action, |_, _| Err(UNAVAILABLE), "");
         return;
     };
-    if PENDING.get().is_some() {
+    if pending() {
+        finish_update(app, "status", |_, _| Err(UNAVAILABLE), "");
         return;
     }
     let Ok(mut child) = helper(&["--shortcut", &trigger(&value)]) else {
@@ -133,7 +138,12 @@ pub(super) fn update(app: &AppHandle, action: &str) {
                 PENDING.set(None);
                 finish_update(&handle, "status", |_, _| Err(UNAVAILABLE), UNAVAILABLE);
             } else if active(pid) {
-                finish_update(&handle, "off", |_, _| Err(UNAVAILABLE), UNAVAILABLE);
+                finish_update(
+                    &handle,
+                    "disconnected",
+                    |_, _| Err(UNAVAILABLE),
+                    UNAVAILABLE,
+                );
             }
         });
     });

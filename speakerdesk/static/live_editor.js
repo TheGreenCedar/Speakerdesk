@@ -189,7 +189,14 @@ function liveCard(segment) {
   const inspect=node('button',undefined,'segment-action passage-details-toggle');inspect.type='button';
   inspect.append(icon('sliders-horizontal'),node('span','Details'));inspect.title='Passage details';
   inspect.setAttribute('aria-label',`Details for passage at ${passageTime(segment.start)}`);inspect.setAttribute('aria-expanded','false');
-  inspect.addEventListener('click',()=>{details.hidden=!details.hidden;details.open=!details.hidden;inspect.setAttribute('aria-expanded',String(details.open));});
+  inspect.addEventListener('click',()=>{
+    details.hidden=!details.hidden;details.open=!details.hidden;inspect.setAttribute('aria-expanded',String(details.open));
+    if(details.open) {
+      const current=doc.segments.find(row=>row.id===segment.id);
+      details.querySelector('.manual-separation')?.remove();
+      if(current)appendManualSeparation(details,current);
+    }
+  });
   details.addEventListener('toggle',()=>{if(!details.open)details.hidden=true;inspect.setAttribute('aria-expanded',String(details.open));});
   const detailActions=node('div',undefined,'segment-actions');detailActions.append(inspect);top.append(detailActions);
   const remove=node('button',undefined,'segment-action remove-segment');remove.append(icon('trash-2'));remove.type='button';

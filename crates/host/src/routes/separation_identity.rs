@@ -147,8 +147,9 @@ impl Identity {
             .and_then(|h| h.get(episode))
             .and_then(|h| serde_json::from_value::<separation::History>(h.clone()).ok());
         if accepted.as_ref().is_none_or(|history| {
-            separation::source_key(original, &history.original)
-                != separation::source_key(original, source)
+            history.accepted.len() != 2
+                || separation::source_key(original, &history.original)
+                    != separation::source_key(original, source)
                 || history.accepted.iter().any(|prior| {
                     original
                         .document
@@ -640,8 +641,10 @@ impl Identity {
             .and_then(|h| h.get(&self.episode))
             .and_then(|h| serde_json::from_value::<separation::History>(h.clone()).ok());
         if accepted.as_ref().is_none_or(|h| {
-            speakerdesk_core::live::segment_version(&h.accepted[channel])
-                != speakerdesk_core::live::segment_version(row)
+            h.accepted
+                .get(channel)
+                .map(speakerdesk_core::live::segment_version)
+                != Some(speakerdesk_core::live::segment_version(row))
         }) {
             return false;
         }
@@ -853,12 +856,14 @@ mod tests {
     }
     fn accepted(job: &mut Job, source: &Segment) {
         let source_key = separation::source_key(job, source);
-        let voices = std::array::from_fn(|channel| separation::CandidateVoice {
-            text: format!("voice {channel}"),
-            language: "en".into(),
-            review: false,
-            transcription_review: None,
-        });
+        let voices = (0..2)
+            .map(|channel| separation::CandidateVoice {
+                text: format!("voice {channel}"),
+                language: "en".into(),
+                review: false,
+                transcription_review: None,
+            })
+            .collect();
         job.document
             .as_mut()
             .unwrap()
@@ -1189,14 +1194,17 @@ mod tests {
             id: EPISODE.into(),
             source_key: separation::source_key(&job, &source),
             original: Box::new(source),
-            voices: ["Mixed now", "originals tomorrow"].map(|text| separation::CandidateVoice {
-                text: text.into(),
-                language: "en".into(),
-                review: false,
-                transcription_review: None,
-            }),
+            voices: ["Mixed now", "originals tomorrow"]
+                .into_iter()
+                .map(|text| separation::CandidateVoice {
+                    text: text.into(),
+                    language: "en".into(),
+                    review: false,
+                    transcription_review: None,
+                })
+                .collect(),
             model: audio.model.clone(),
-            speech_ranges: [vec![(0, 64000)], vec![(0, 64000)]],
+            speech_ranges: vec![vec![(0, 64000)], vec![(0, 64000)]],
         };
         for (i, channel) in audio.channels.iter_mut().enumerate() {
             for (j, sample) in channel.iter_mut().enumerate() {
@@ -1228,7 +1236,11 @@ mod tests {
                 candidate.voices[0].text = candidate.voices[1].text.clone();
             }
             model.tracks_only = true;
-            model.response = Some((audio, candidate.voices, candidate.speech_ranges));
+            model.response = Some((
+                audio,
+                candidate.voices.try_into().unwrap(),
+                candidate.speech_ranges.try_into().unwrap(),
+            ));
             crate::routes::separation::finish_meeting(&operation, &model);
             drop(operation);
             drop(app);
@@ -1453,7 +1465,7 @@ mod tests {
             &candidate.original,
             EPISODE,
             &audio,
-            &candidate.speech_ranges,
+            candidate.speech_ranges.as_slice().try_into().unwrap(),
         )
         .unwrap()
         .unwrap();

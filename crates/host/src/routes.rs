@@ -134,6 +134,14 @@ pub trait ApplicationModels: Send + Sync {
     fn separation_available(&self) -> bool {
         false
     }
+    fn separate_three_passage(
+        &self,
+        _pcm: &[f32],
+        _language: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices<3>, String> {
+        Err("Finish setting up the three-voice model.".into())
+    }
     fn separate_passage_with_evidence(
         &self,
         pcm: &[f32],

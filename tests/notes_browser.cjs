@@ -86,14 +86,28 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
     await page.evaluate(()=>window.speakerdeskNativeDictation=true);
     await click('#dictation-guide-open');
     const shortcut=guide.getByRole('switch');
-    const reply=async(enabled,key=customKey,error='')=>{
-      await page.evaluate(args=>window.speakerdeskGlobal.shortcut(...args),[enabled,key,error]);
+    const reply=async(enabled,key=customKey,error='',active=enabled,approving=false)=>{
+      await page.evaluate(args=>window.speakerdeskGlobal.shortcut(...args),[enabled,key,error,null,active,approving]);
       assert.equal(await page.title(),'Speakerdesk · Permissions status');
     };
     const access=(mic,ax)=>page.evaluate(args=>window.speakerdeskGlobal.permissions(...args),[mic,ax]);
     const microphone=guide.locator('#allow-microphone'), typing=guide.locator('#allow-typing');
     assert.equal(await page.title(),'Speakerdesk · Shortcut status');
     assert(await shortcut.isDisabled());
+    const retry=guide.getByRole('button',{name:'Retry shortcut'});
+    const localShortcut=()=>page.evaluate(()=>window.speakerdeskGlobal.matches({ctrlKey:true,shiftKey:true,code:'KeyK'}));
+    await reply(true,customKey,'',false,true);
+    await access('granted',true);
+    assert(await shortcut.isChecked() && await retry.isHidden() && await change.isDisabled());
+    assert.equal(await localShortcut(),true);
+    await reply(true,customKey,'',false);
+    await access('granted',true);
+    assert(await shortcut.isChecked() && await change.isEnabled());
+    assert.match(await guide.innerText(),/unavailable outside Speakerdesk/);
+    await retry.click();assert.equal(await page.title(),'Speakerdesk · Shortcut on');
+    await reply(true);await access('granted',true);
+    assert(await retry.isHidden());assert.equal(await localShortcut(),false);
+    await shortcut.click();assert.equal(await page.title(),'Speakerdesk · Shortcut off');
     await reply(false);
     await access('prompt',false);
     assert(await typing.isHidden());
@@ -169,6 +183,7 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
     await page.waitForFunction(()=>!changingTheme);
     await page.locator('#theme').selectOption('dark');
     await page.locator('#language').selectOption('fr');
+    assert(await page.locator('#recognize-voices').isChecked());
     await click('#recognize-voices');
     await page.waitForFunction(()=>!changingTheme && !changingDefaultLanguage && !changingVoice);
     await page.keyboard.press('Escape');

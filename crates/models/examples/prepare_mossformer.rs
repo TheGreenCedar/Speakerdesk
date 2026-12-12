@@ -1,5 +1,4 @@
 //! Native installation conversion, exercised only on an explicit disposable directory.
-#[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let directory = std::path::PathBuf::from(args.next().ok_or("model directory required")?);
@@ -7,11 +6,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() || destination.exists() {
         return Err("expected model directory and unused staging file".into());
     }
-    speakerdesk_models::mossformer2::prepare::convert(&directory, &destination)?;
+    if directory
+        .join(speakerdesk_models::mossformer2::THREE_SOURCE_FILE)
+        .exists()
+    {
+        speakerdesk_models::mossformer2::prepare::convert_three_cancellable(
+            &directory,
+            &destination,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+    } else {
+        #[cfg(target_os = "macos")]
+        speakerdesk_models::mossformer2::prepare::convert(&directory, &destination)?;
+        #[cfg(not(target_os = "macos"))]
+        return Err("missing three-speaker checkpoint".into());
+    }
     Ok(())
-}
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("This model backend requires macOS.");
-    std::process::exit(1);
 }

@@ -21,6 +21,9 @@ use crate::people::{
 pub(crate) mod meeting;
 pub mod separation;
 
+/// Exact CPU embedding space shared by recognition and recording-local tracking.
+pub const LINUX_VOICE_REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled";
+
 /// Caller-owned reuse bar. Matching or enrollment does not create a person id.
 pub const IDENTITY_REUSE_COSINE: f64 = 0.9999;
 

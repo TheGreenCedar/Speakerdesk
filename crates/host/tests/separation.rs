@@ -146,6 +146,27 @@ impl ApplicationModels for Replay {
             },
         })
     }
+    fn separate_three_passage(
+        &self,
+        pcm: &[f32],
+        language: &str,
+        _: &CancellationToken,
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices<3>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            SeparatedAudio {
+                model: speakerdesk_core::separation::THREE_MODEL.into(),
+                channels: std::array::from_fn(|i| vec![(i + 1) as f32 / 4.; pcm.len()]),
+            },
+            std::array::from_fn(|i| CandidateVoice {
+                text: format!("estimate {i}"),
+                language: language.into(),
+                review: false,
+                transcription_review: None,
+            }),
+            std::array::from_fn(|_| vec![(0, pcm.len())]),
+        ))
+    }
     fn separate_passage(
         &self,
         pcm: &[f32],
@@ -283,7 +304,7 @@ impl Host {
     }
     async fn post(&self, suffix: &str, expected: u16) -> Value {
         let response = self.request(reqwest::Method::POST, suffix, None).await;
-        assert_eq!(response.status(), expected);
+        assert_eq!(response.status(), expected, "{}", suffix);
         response.json().await.unwrap()
     }
     async fn stop(self) {
@@ -1171,4 +1192,83 @@ async fn restart_stops_only_the_interrupted_attempt_and_keeps_original_audio() {
         original
     );
     host.stop().await;
+}
+
+#[tokio::test]
+async fn three_voices_compare_play_accept_reopen_and_restore_as_one_passage() {
+    for detected in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = fixture(temp.path(), false);
+        let mut job = stored(temp.path());
+        let doc = job.document.as_mut().unwrap();
+        let row = &mut doc.segments[0];
+        if detected {
+            row.speaker_activity.as_mut().unwrap()["regions"][0]["speakers"] =
+                json!(["speaker_0", "speaker_1", "speaker_2"]);
+            row.protected_fields = None;
+            doc.speakers.insert("speaker_2".into(), "Clay".into());
+        } else {
+            row.speaker_activity = None;
+        }
+        let before = serde_json::to_value(&*doc).unwrap();
+        let mut models = Replay::new(false, false);
+        models.available = true;
+        if detected {
+            models.document = job.document.take();
+            job.status = "uploaded".into();
+        }
+        state.insert_job(job);
+        state.set_issues(Vec::new());
+        let replay = Arc::new(models);
+        state.set_models(replay.clone());
+        let host = Host::start(state).await;
+        if detected {
+            host.post("/run", 202).await;
+        } else {
+            let current = host.job().await;
+            for (count, status) in [(4, 400), (3, 202)] {
+                let start=host.request(reqwest::Method::POST,"/separation",Some(json!({"revision":current["revision"],"segment_id":"mixed","voices":count}))).await;
+                assert_eq!(start.status(), status);
+            }
+        }
+        host.state.drain();
+        let comparison = host.job().await;
+        let src = segment(&comparison, "mixed");
+        assert_eq!(src["text"], before["segments"][0]["text"]);
+        let c = &src["separation_candidate"];
+        assert_eq!(c["voices"].as_array().unwrap().len(), 3);
+        let id = c["id"].as_str().unwrap();
+        for i in 0..=3 {
+            let audio = host
+                .request(
+                    reqwest::Method::GET,
+                    &format!("/separation/{id}/{i}/audio"),
+                    None,
+                )
+                .await;
+            assert_eq!(audio.status(), if i == 3 { 404 } else { 200 });
+        }
+        let split = host.post(&format!("/separation/{id}/accept"), 200).await;
+        assert_eq!(split["document"]["segments"].as_array().unwrap().len(), 4);
+        for i in 0..3 {
+            let row = &split["document"]["segments"][i];
+            assert_eq!(row["separation"]["channel"], i);
+            assert_eq!(row["text"], format!("estimate {i}"));
+            assert_eq!(row["voice_eligible"], false);
+            assert_eq!(row["speaker"], "unassigned");
+        }
+        host.stop().await;
+        let state = AppState::open(temp.path()).unwrap();
+        state.set_models(replay.clone());
+        let host = Host::start(state).await;
+        assert_eq!(host.job().await["document"], split["document"]);
+        let restored = host.post(&format!("/separation/{id}/restore"), 200).await;
+        assert_eq!(segment(&restored, "mixed"), &c["original"]);
+        assert_eq!(
+            segment(&restored, "adjacent"),
+            segment(&comparison, "adjacent")
+        );
+        assert_eq!(replay.calls.load(Ordering::SeqCst), 1);
+        host.stop().await;
+    }
 }

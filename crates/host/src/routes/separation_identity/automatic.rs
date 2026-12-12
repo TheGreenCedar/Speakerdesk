@@ -65,7 +65,7 @@ impl VerifiedPair {
             source,
             &candidate.id,
             audio,
-            &candidate.speech_ranges,
+            candidate.speech_ranges.as_slice().try_into().ok()?,
         )?;
         if audio
             .channels
@@ -195,7 +195,10 @@ fn common_words(have: &[String], wanted: &[String]) -> usize {
 }
 
 fn usable_words(candidate: &Candidate, matches: &[Match; 2], pcm: &[f32]) -> bool {
-    let channels = candidate.voices.each_ref().map(|voice| words(&voice.text));
+    let [first, second] = candidate.voices.as_slice() else {
+        return false;
+    };
+    let channels = [words(&first.text), words(&second.text)];
     let [a, b] = &channels;
     if common_words(a, b) * 2 >= a.len().min(b.len()) {
         return false;

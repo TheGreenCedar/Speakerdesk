@@ -47,6 +47,7 @@ pub struct Runtime {
     ctc: Option<ctc::network::Network>,
     voice: Option<VoiceNetwork>,
     separation: Option<crate::mossformer2::network::Network>,
+    three: Option<crate::mossformer2::network::ThreeNetwork>,
     separation_session: Option<(u64, crate::mossformer2::network::Session)>,
     transcription_session: Option<(u64, cohere::network::Session)>,
     vad_sessions: std::collections::HashMap<u64, crate::silero::session::Session>,
@@ -103,6 +104,7 @@ impl Runtime {
             ctc: None,
             voice: None,
             separation: None,
+            three: None,
             separation_session: None,
             transcription_session: None,
             vad_sessions: Default::default(),
@@ -111,6 +113,15 @@ impl Runtime {
             #[cfg(any(windows, target_os = "linux"))]
             backend,
         })
+    }
+
+    fn three(&mut self) -> Result<&mut crate::mossformer2::network::ThreeNetwork, ChildError> {
+        if self.three.is_none() {
+            self.three = Some(crate::mossformer2::network::ThreeNetwork::load_three(
+                &self.model_root.join("mossformer2-3spk"),
+            )?);
+        }
+        Ok(self.three.as_mut().expect("loaded above"))
     }
 
     fn device(&self) -> &'static str {
@@ -185,6 +196,10 @@ impl Runtime {
                             .identity()
                             .revision
                     }
+                    "mossformer2-3spk" => {
+                        self.three()?;
+                        speakerdesk_core::separation::THREE_MODEL.into()
+                    }
                     "mossformer2-16k" => {
                         if self.separation.is_none() {
                             self.separation = Some(load_network!(
@@ -217,32 +232,42 @@ impl Runtime {
                 )?;
                 Ok(Response::Ack)
             }
-            #[cfg(any(windows, target_os = "linux"))]
-            Request::PrepareSeparation => Err(ChildError::failed(
-                "ONNX separation requires downloaded prebuilt artifacts",
-                false,
-            )),
-            #[cfg(target_os = "macos")]
-            Request::PrepareSeparation => {
-                let directory = self.model_root.join(".staging/mossformer2-16k");
+            Request::PrepareSeparation | Request::PrepareThreeVoices => {
+                #[cfg(any(windows, target_os = "linux"))]
+                use crate::onnx_runtime::error as model_error;
+                #[cfg(target_os = "macos")]
+                use crate::weights::error as model_error;
+                let triple = matches!(request, Request::PrepareThreeVoices);
+                let (id, file) = if triple {
+                    ("mossformer2-3spk", "three.safetensors")
+                } else {
+                    ("mossformer2-16k", "model.safetensors")
+                };
+                let directory = self.model_root.join(".staging").join(id);
                 // The parent owns this private staging directory; never follow an old partial link.
-                let output = directory.join("model.safetensors.part");
+                let output = directory.join(format!("{file}.part"));
                 match std::fs::symlink_metadata(&output) {
                     Ok(meta) if !meta.is_file() || meta.is_symlink() => {
-                        return Err(crate::weights::error(
-                            "Model staging output is not a regular file",
-                        ));
+                        return Err(model_error("Model staging output is not a regular file"));
                     }
-                    Ok(_) => std::fs::remove_file(&output).map_err(crate::weights::error)?,
+                    Ok(_) => std::fs::remove_file(&output).map_err(model_error)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(crate::weights::error(error)),
+                    Err(error) => return Err(model_error(error)),
                 }
-                crate::mossformer2::prepare::convert_cancellable(&directory, &output, cancel)?;
+                if triple {
+                    crate::mossformer2::prepare::convert_three_cancellable(
+                        &directory, &output, cancel,
+                    )?;
+                } else {
+                    #[cfg(target_os = "macos")]
+                    crate::mossformer2::prepare::convert_cancellable(&directory, &output, cancel)?;
+                    #[cfg(not(target_os = "macos"))]
+                    return Err(ChildError::Unimplemented);
+                }
                 if cancel.load(Ordering::Acquire) {
                     return Err(ChildError::Cancelled);
                 }
-                std::fs::rename(output, directory.join("model.safetensors"))
-                    .map_err(crate::weights::error)?;
+                std::fs::rename(output, directory.join(file)).map_err(model_error)?;
                 Ok(Response::Ack)
             }
             Request::Hello { .. } => Ok(Response::Ready {
@@ -264,6 +289,9 @@ impl Runtime {
                     self.voice
                         .as_ref()
                         .map(|network| network.identity().revision),
+                    self.three
+                        .as_ref()
+                        .map(|_| speakerdesk_core::separation::THREE_MODEL.into()),
                     self.separation
                         .as_ref()
                         .map(|_| speakerdesk_core::separation::MODEL.into()),
@@ -535,6 +563,22 @@ impl Runtime {
                 }
                 Ok(Response::Ack)
             }
+            Request::SeparateThree { pcm } => {
+                if self.separation_session.is_some()
+                    || pcm.is_empty()
+                    || pcm.len() > speakerdesk_core::separation::MAX_SAMPLES
+                    || !pcm.iter().all(|v| v.is_finite())
+                {
+                    return Err(ChildError::failed("Invalid three-voice request", false));
+                }
+                let channels = self.three()?.separate_three(&pcm, cancel)?;
+                Ok(Response::SeparatedThree(
+                    speakerdesk_core::ipc::SeparatedAudio {
+                        model: speakerdesk_core::separation::THREE_MODEL.into(),
+                        channels,
+                    },
+                ))
+            }
             Request::Separate { pcm } => {
                 if self.separation_session.is_some() {
                     return Err(ChildError::failed("separation session already open", false));
@@ -603,6 +647,8 @@ pub fn dispatch(request: Request, cancel: &AtomicBool) -> Result<Response, Child
         | Request::AlignText { .. }
         | Request::PrepareAlignment
         | Request::PrepareSeparation
+        | Request::PrepareThreeVoices
+        | Request::SeparateThree { .. }
         | Request::Separate { .. }
         | Request::SeparateOpen { .. }
         | Request::SeparateStep { .. }

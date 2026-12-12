@@ -49,7 +49,8 @@ pub(crate) fn link<M: Models + ?Sized>(
 }
 
 pub(crate) fn crowded(channels: usize) -> bool {
-    cfg!(any(target_os = "macos", windows)) && channels >= limits::SPEAKER_TRACK_LIMIT - 1
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
+        && channels >= limits::SPEAKER_TRACK_LIMIT - 1
 }
 
 // Matching thresholds apply only to these measured B6 identities. Keep
@@ -69,7 +70,8 @@ fn supported(model: &VoiceModel) -> bool {
                 "cf8cc300e240efaed56cb931bd7715ded41b66bf55af7e9a19d0b17e7fe986c9"
             ) | (
                 "PalabraAI/redimnet2",
-                "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:windowsml-2.4.89-directml-v1:ort-opt-disabled",
+                super::LINUX_VOICE_REVISION
+                    | "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:windowsml-2.4.89-directml-v1:ort-opt-disabled",
                 "89c532e48539bebddc168e773cdcbf014b1941043c50d0a4ff7ccd1139efa5f1"
             )
         )
@@ -329,7 +331,14 @@ fn meeting_tracks_require_one_exact_b6_identity_even_across_windows() {
         16000,
     )
     .unwrap();
-    for (first, other) in [(&windows, &mac), (&mac, &windows)] {
+    let linux = VoiceModel {
+        revision: super::LINUX_VOICE_REVISION.into(),
+        ..windows.clone()
+    };
+    let mut track = Linker::default();
+    assert!(track.accept_model(&linux));
+    assert!(!track.accept_model(&windows));
+    for (first, other) in [(&windows, &mac), (&mac, &windows), (&linux, &mac)] {
         let mut source = Linker::default();
         assert!(source.accept_model(first));
         assert!(source.accept_model(first));

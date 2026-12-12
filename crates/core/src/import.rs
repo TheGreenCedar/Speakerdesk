@@ -26,7 +26,7 @@ use crate::speech::{self, Admission, BlockedSpeech, SampleSpan, SpeechLedger};
 use crate::timing;
 use crate::transcript::{self, TranscriptError};
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod meeting_replay;
 mod pipeline;
 pub use pipeline::{ImportPlan, ImportProgress, ImportResume, import_reader, retry_speakers};
@@ -116,6 +116,42 @@ pub struct PassageCandidate {
     pub retry_parts: Vec<Value>,
 }
 
+// A staggered three-way interruption often starts and ends with fractions
+// of a word. Decode it once. Keep the exact activity ledger for attribution.
+fn three_voice_span(parts: &[ActivitySlice]) -> Option<(usize, Vec<String>)> {
+    let first = parts.first()?;
+    let (index, peak) = parts
+        .iter()
+        .enumerate()
+        .take_while(|(_, part)| part.start - first.start <= TURN_GAP_SECONDS)
+        .find(|(_, part)| part.speakers.len() == 3)?;
+    let belongs = |part: &ActivitySlice| {
+        !part.speakers.is_empty()
+            && part
+                .speakers
+                .iter()
+                .all(|speaker| peak.speakers.contains(speaker))
+    };
+    if !parts[..index].iter().all(belongs) {
+        return None;
+    }
+    let mut count = index + 1;
+    for part in &parts[count..] {
+        if part.end - peak.end > TURN_GAP_SECONDS || !belongs(part) {
+            break;
+        }
+        count += 1;
+    }
+    if count == 1
+        || parts[..count]
+            .windows(2)
+            .any(|w| (w[1].start - w[0].end).abs() > BOUNDARY_EPSILON)
+    {
+        return None;
+    }
+    Some((count, peak.speakers.clone()))
+}
+
 /// `pipeline.decode_regions`.
 ///
 /// `max_seconds: None` keeps each bridged envelope intact. The Python default is
@@ -130,6 +166,15 @@ pub fn decode_regions(
     let mut index = 0;
     while index < regions.len() {
         let mut region = region_from(&regions[index]);
+        if let Some((count, owners)) = three_voice_span(&regions[index..]) {
+            region.end = regions[index + count - 1].end;
+            region.audio_end = region.end;
+            region.speakers = owners;
+            region.activity_regions = Some(regions[index..index + count].to_vec());
+            envelopes.push(region);
+            index += count;
+            continue;
+        }
         let owner = region.speakers.clone();
         index += 1;
         let mut ledger = vec![regions[index - 1].clone()];
@@ -3412,6 +3457,33 @@ pub(crate) mod tests {
         assert!(document.segments.iter().any(|segment| {
             segment.rest.get("audio_state").and_then(Value::as_str) == Some("model_non_speech")
         }));
+    }
+
+    #[test]
+    fn three_way_speech_keeps_short_opening_and_closing_syllables_in_one_decode() {
+        let turns = [(0.76, 4.66), (0.85, 4.38), (1.11, 4.67)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, end))| Turn {
+                speaker: format!("speaker_{i}"),
+                start,
+                end,
+            })
+            .collect::<Vec<_>>();
+        let parts = decode_regions(&turns, Some(18.), None);
+        assert_eq!(parts.len(), 1);
+        let whole = &parts[0];
+        assert_eq!((whole.start, whole.end), (0.76, 4.67));
+        assert_eq!(
+            whole
+                .activity_regions
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|r| r.speakers.len())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 2, 1]
+        );
     }
 
     #[test]

@@ -71,10 +71,17 @@ impl ModelArtifact {
 pub(crate) fn artifacts() -> Vec<ModelArtifact> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        onnx_artifacts()
+        with_three_voices(onnx_artifacts())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     nano_artifacts()
+}
+
+fn with_three_voices(mut models: Vec<ModelArtifact>) -> Vec<ModelArtifact> {
+    models.push(
+        serde_json::from_str(include_str!("three-voice-artifact.json")).expect("three-voice pins"),
+    );
+    models
 }
 
 #[cfg(all(not(windows), any(feature = "fixtures", not(target_os = "linux"))))]
@@ -85,7 +92,7 @@ pub(crate) fn nano_artifacts() -> Vec<ModelArtifact> {
         serde_json::from_str(include_str!("separation-artifact.json"))
             .expect("bundled separation pins"),
     );
-    models
+    with_three_voices(models)
 }
 #[cfg(any(windows, target_os = "linux", test))]
 fn onnx_artifacts() -> Vec<ModelArtifact> {
@@ -1424,10 +1431,15 @@ mod tests {
         assert_eq!(
             catalog.len(),
             if cfg!(any(windows, target_os = "linux")) {
-                7
+                8
             } else {
-                6
+                7
             }
+        );
+        let three = catalog.iter().find(|m| m.id == "mossformer2-3spk").unwrap();
+        assert_eq!(
+            format!("{}@{}", three.repo, three.revision),
+            speakerdesk_core::separation::THREE_MODEL
         );
         if !cfg!(any(windows, target_os = "linux")) {
             let nano = catalog.iter().find(|m| m.id == "cohere-nano").unwrap();

@@ -262,7 +262,9 @@ fn partition(job: &Job, row: &Segment, timed: bool) -> Option<Vec<Segment>> {
     let activity = activity(job, row, start, end)?;
     let runs = runs(&activity);
     if runs.len() < 2
-        && !(runs.first().is_some_and(|r| r.speakers.len() == 2)
+        && !(runs
+            .first()
+            .is_some_and(|r| matches!(r.speakers.len(), 2 | 3))
             && end - start > MAX_DECODE_SAMPLES)
     {
         return None;
@@ -762,7 +764,7 @@ mod tests {
         let parts = split(&job, &row).unwrap();
         assert_eq!(parts.len(), 3);
         assert!(separation::eligible(&job, &parts[0]).is_ok());
-        assert!(separation::eligible(&job, &parts[1]).is_err());
+        assert!(separation::eligible(&job, &parts[1]).is_ok());
         assert_eq!(
             parts[1].rest["speaker_candidates"],
             json!(["speaker_0", "speaker_1", "speaker_2"])

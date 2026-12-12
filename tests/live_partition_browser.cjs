@@ -228,6 +228,25 @@ async function main(){
       await evaluate("voicePlayback.querySelector('button').click()");
       await wait("voicePlayback.querySelector('button').textContent==='Play Voice A' && voicePlayback.querySelector('audio').paused");
       checks.push('Generated voice playback can be started and paused from its visible button');
+      await evaluate(`selected.status='ready';selected.refinement_status='complete';jobs.find(job=>job.id===selected.id).status='ready';doc.segments[0].separation_candidate.voices.push({text:'Third voice estimate.',language:'en'});selected.document=structuredClone(doc);setStatus();renderJobs();renderEditor();`);
+      for(const width of [1280,760]) {
+        await send('Emulation.setDeviceMetricsOverride',{width,height:1200,deviceScaleFactor:1,mobile:false});
+        const state=await evaluate(`(()=>{const result=$('segments').querySelector('.separation-comparison');result.open=true;
+          const use=result.querySelector('.primary');return {play:Array.from(result.querySelectorAll('.separation-playback button'),b=>b.textContent),label:use.textContent,disabled:use.disabled,overflow:result.scrollWidth>result.clientWidth || document.body.scrollWidth>innerWidth};})()`);
+        assert.deepEqual(state.play,['Play Original recording','Play Voice A','Play Voice B','Play Voice C']);
+        assert.equal(state.label,'Use all three voices');assert.equal(state.disabled,false);assert.equal(state.overflow,false);
+        measurements.push({width,...state});await screenshot(`overlap-three-${width}.png`);
+      }
+      await send('Runtime.evaluate',{expression:"window.voicePlayback=$('segments').querySelectorAll('.separation-playback')[3];voicePlayback.querySelector('button').click()",userGesture:true});
+      await wait("voicePlayback.querySelector('button').textContent==='Pause Voice C' && !voicePlayback.querySelector('audio').paused");
+      assert.match(await evaluate("voicePlayback.querySelector('audio').currentSrc"),/\/2\/audio$/);
+      await evaluate("voicePlayback.querySelector('button').click()");
+      await wait("voicePlayback.querySelector('button').textContent==='Play Voice C' && voicePlayback.querySelector('audio').paused");
+      assert.doesNotMatch(await evaluate("$('notice').textContent"),/interrupted by a call to pause/);
+      checks.push('Saved three-voice comparison offers all channels and plays Voice C from its own audio route.');
+      await evaluate("delete doc.segments[0].separation_candidate;selected.document=structuredClone(doc);renderEditor();$('segments').querySelector('.passage-details-toggle').click()");
+      assert.equal(await evaluate("Array.from($('segment-details').querySelectorAll('button')).some(b=>b.textContent==='Try separating three voices' && b.checkVisibility() && !b.disabled)"),true);
+      await screenshot('overlap-three-details.png');checks.push('Saved Details offers a manual three-voice request without speaker observations.');
       assert.deepEqual(errors,[]);await writeFile(join(output,'overlap-browser-report.json'),JSON.stringify({fixture:'Synthetic setup and transcript in disposable headless Chrome',modelsOrCaptureExecuted:false,source,checks,measurements,pageErrors:errors},null,2));return;
     }
     if(mode==='--unknown-speakers') {

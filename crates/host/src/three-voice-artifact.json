@@ -1,0 +1,18 @@
+{
+  "id": "mossformer2-3spk",
+  "name": "Three overlapping voices",
+  "repo": "alibabasglab/mossformer2-wsj0mix-3spk",
+  "revision": "692a242d7e83aa8fc63c6a4b18153335a465cc1c",
+  "files": {
+    "pytorch_model.bin": {
+      "size": 224571945,
+      "sha256": "4828438bc96a5c7f816e32f9389e20c422555d8c0d06d2c871cf744fadd49f47"
+    }
+  },
+  "prepared": {
+    "three.safetensors": {
+      "size": 224145232,
+      "sha256": "8db41b99237d605b2d6342996cde7d4f9032e212392bc445849340bda611d927"
+    }
+  }
+}

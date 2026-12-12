@@ -6,25 +6,25 @@ window.speakerdeskGlobal=(()=>{
   const message=$('dictation-message'), draft=$('dictation-draft'), copy=$('dictation-copy');
   let current, draftId;
   const guide=$('dictation-guide'), open=$('dictation-guide-open'), toggle=$('dictation-enable');
-  const change=$('change-shortcut'), reset=$('reset-shortcut'), keys=$('shortcut-keys');
+  const change=$('change-shortcut'), reset=$('reset-shortcut'), keys=$('shortcut-keys'), retry=$('retry-shortcut');
   const hint=$('dictation-hint'), directions=hint.textContent+
     (hostPlatform==='linux'?' Choose your default microphone in System Settings → Sound.':'');
   const error=$('shortcut-error'), micButton=$('allow-microphone'), recordingMic=$('recording-mic');
   const native=()=>window.speakerdeskNativeDictation===true;
   const mac=hostPlatform==='macos', defaultKey='Control+Shift+Space';
   const names={Control:'Ctrl',Alt:mac?'Option':'Alt',Super:mac?'Cmd':hostPlatform==='linux'?'Super':'Win'};
-  let binding, assigned, editing=false, waiting;
+  let binding, assigned, editing=false, waiting, registered=false, approving=false;
 
   function chord(e){
     return [e.ctrlKey && 'Control',e.altKey && 'Alt',e.shiftKey && 'Shift',e.metaKey && 'Super',e.code].filter(Boolean).join('+');
   }
-  function matches(event){return !toggle.checked && binding===chord(event);}
+  function matches(event){return !registered && binding===chord(event);}
   function showKeys(){
     const parts=binding.split('+').map(key=>key.replace(/^(Key|Digit)/,''));
     const labels=assigned?assigned.split('+'):parts.map(key=>names[key] || key);
     keys.replaceChildren(...labels.map(label=>node('kbd',label)));
     change.title='Change shortcut ('+labels.join('+')+')';
-    hint.textContent=directions;
+    hint.textContent=approving?'Approve the shortcut on your desktop. You can still dictate in notes.':directions;
     reset.hidden=binding===defaultKey;
     $('note-shortcut').textContent=labels.join('+');
     $('note-dictate').title='Hold '+labels.join('+')+' for up to 24 seconds';
@@ -76,7 +76,8 @@ window.speakerdeskGlobal=(()=>{
   // The shell replies with the actual saved key and registration state. Don't
   // start a second title request until the first has reached the shell.
   function pending(busy){
-    change.disabled=reset.disabled=toggle.disabled=busy || !binding;
+    toggle.disabled=busy || !binding;
+    retry.disabled=change.disabled=reset.disabled=toggle.disabled || approving;
     micButton.disabled=recordingMic.disabled=$('allow-typing').disabled=busy;
     clearTimeout(waiting);
     waiting=null;
@@ -85,7 +86,6 @@ window.speakerdeskGlobal=(()=>{
     if(!native() || waiting || current)return;
     if(hostPlatform==='linux' && action.startsWith('Permissions ')){
       $('mic-access').hidden=recordingMic.hidden=$('typing-access').hidden=true;
-      if(!editing)hint.textContent=directions;
       return;
     }
     if(action.startsWith('Shortcut '))error.textContent='';
@@ -98,18 +98,24 @@ window.speakerdeskGlobal=(()=>{
       (guide.open?error:$('recording-access-error')).textContent='Could not check settings. Reopen to try again.';
     },hostPlatform==='linux'?95000:action==='Permissions microphone'?60000:4000);
   }
-  function shortcut(enabled,key,problem='',portalLabel=null){
-    assigned=enabled?portalLabel:null;
+  function shortcut(enabled,key,problem='',portalLabel=null,active=enabled,awaitingApproval=false){
+    // A saved preference can be on while the OS has not bound the shortcut.
+    registered=active;
+    approving=awaitingApproval;
+    assigned=active?portalLabel:null;
     binding=key;
     toggle.checked=enabled;
-    open.classList.toggle('enabled',enabled);
+    open.classList.toggle('enabled',active);
+    retry.hidden=!enabled || active || awaitingApproval;
+    if(!retry.hidden && !problem)problem='The shortcut is unavailable outside Speakerdesk. Retry or choose another combination.';
     error.textContent=problem;
-    if(problem && !guide.open)notice(problem,true);
+    if(problem && !guide.open)notice(problem,true,{label:'Dictation settings',run:()=>open.click()});
     finishEdit();
     if(document.title.startsWith('Speakerdesk · Shortcut '))document.title='Speakerdesk';
     pending(false);
     if(guide.open)request('Permissions status');
   }
+  retry.onclick=e=>{if(e.isTrusted && guide.open && !retry.disabled)request('Shortcut on');};
   async function permissions(microphone,accessibility,problem=''){
     if(document.title.startsWith('Speakerdesk · Permissions '))document.title='Speakerdesk';
     // Unpackaged Windows installs can lack a native capability result.

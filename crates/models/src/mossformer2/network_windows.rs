@@ -12,6 +12,8 @@ use serde::Deserialize;
 use speakerdesk_core::error::ChildError;
 use std::{fs, path::Path, rc::Rc};
 
+pub use super::portable::ThreeNetwork;
+
 const BLOCK_STEPS: usize = 48;
 
 pub struct Network {

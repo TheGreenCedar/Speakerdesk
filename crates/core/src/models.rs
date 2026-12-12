@@ -64,6 +64,9 @@ pub trait Models: Send + Sync {
     fn separate(&self, _pcm: &[f32]) -> Result<crate::ipc::SeparatedAudio, ChildError> {
         Err(ChildError::Unimplemented)
     }
+    fn separate_three(&self, _pcm: &[f32]) -> Result<crate::ipc::SeparatedAudio<3>, ChildError> {
+        Err(ChildError::Unimplemented)
+    }
     fn separate_open(&self, _pcm: &[f32]) -> Result<Handle, ChildError> {
         Err(ChildError::Unimplemented)
     }

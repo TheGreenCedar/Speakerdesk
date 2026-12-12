@@ -13,7 +13,7 @@ use std::path::Path;
 
 pub const MODEL_ID: &str = "PalabraAI/redimnet2";
 #[cfg(target_os = "linux")]
-pub const REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:linux-ort-1.27.0-cpu-v1:ort-opt-disabled";
+pub const REVISION: &str = speakerdesk_core::voice::LINUX_VOICE_REVISION;
 #[cfg(windows)]
 pub const REVISION: &str = "2a8d15f65b1dfb5d73fede2f11ee42bcccca3035:b6-vb2+vox2_v0-lm:sd-pcm-v1:windowsml-2.4.89-directml-v1:ort-opt-disabled";
 /// Exact ONNX graph. Its external weights are separately admitted by verify_model.

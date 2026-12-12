@@ -13,7 +13,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub struct Network {
+pub struct ThreeNetwork(Network<3>);
+
+pub struct Network<const N: usize = 2> {
     encoder: Conv1d,
     decoder: Array,
     input_norm: AffineNorm,
@@ -42,8 +44,33 @@ pub struct Session {
 
 impl Network {
     pub fn load(directory: &Path) -> Result<Self, ChildError> {
-        let path = directory.join(super::DERIVED_FILE);
-        verify(directory, &[(super::DERIVED_FILE, super::DERIVED_SHA256)])?;
+        Self::load_graph(directory, super::DERIVED_FILE, super::DERIVED_SHA256)
+    }
+}
+
+impl ThreeNetwork {
+    pub fn load_three(directory: &Path) -> Result<Self, ChildError> {
+        Network::load_graph(
+            directory,
+            super::THREE_DERIVED_FILE,
+            super::THREE_DERIVED_SHA256,
+        )
+        .map(Self)
+    }
+
+    pub fn separate_three(
+        &mut self,
+        pcm: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<[Vec<f32>; 3], ChildError> {
+        super::three::separate(pcm, cancel, |input| self.0.separate(input, cancel))
+    }
+}
+
+impl<const N: usize> Network<N> {
+    fn load_graph(directory: &Path, file: &str, hash: &str) -> Result<Self, ChildError> {
+        let path = directory.join(file);
+        verify(directory, &[(file, hash)])?;
         let mut w = Array::load_safetensors(path).map_err(error)?;
         let mut flash = Vec::with_capacity(24);
         let mut fsmn = Vec::with_capacity(24);
@@ -86,7 +113,7 @@ impl Network {
                 &mut w,
                 "mask_net.conv1d_out",
                 512,
-                1024,
+                512 * N as i32,
                 1,
                 1,
                 0,
@@ -176,7 +203,7 @@ impl Network {
         &mut self,
         session: &mut Session,
         cancel: &AtomicBool,
-    ) -> Result<Option<[Vec<f32>; 2]>, ChildError> {
+    ) -> Result<Option<[Vec<f32>; N]>, ChildError> {
         if cancel.load(Ordering::Acquire) {
             return Err(ChildError::Cancelled);
         }
@@ -212,11 +239,11 @@ impl Network {
             .map_err(error)?;
         x = layers::prelu(&x, &self.prelu).map_err(error)?;
         x = self.output_projection.forward(&x).map_err(error)?;
-        // Reshape in channel-first order, exactly as the source's [B*2,C,T] view.
+        // Reshape in channel-first order, exactly as the source's [B*N,C,T] view.
         x = x
             .transpose_axes(&[0, 2, 1])
             .map_err(error)?
-            .reshape(&[2, 512, n])
+            .reshape(&[N as i32, 512, n])
             .map_err(error)?
             .transpose_axes(&[0, 2, 1])
             .map_err(error)?;
@@ -238,7 +265,7 @@ impl Network {
         if cancel.load(Ordering::Acquire) {
             return Err(ChildError::Cancelled);
         }
-        let mut result = [Vec::new(), Vec::new()];
+        let mut result = std::array::from_fn(|_| Vec::new());
         for (channel, samples) in result.iter_mut().enumerate() {
             let output = decoded
                 .index((channel as i32, ..session.samples as i32, 0))
@@ -259,7 +286,7 @@ impl Network {
         &mut self,
         pcm: &[f32],
         cancel: &AtomicBool,
-    ) -> Result<[Vec<f32>; 2], ChildError> {
+    ) -> Result<[Vec<f32>; N], ChildError> {
         let mut session = self.begin(pcm, cancel)?;
         loop {
             if let Some(audio) = self.step(&mut session, cancel)? {

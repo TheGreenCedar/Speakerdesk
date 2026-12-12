@@ -165,6 +165,21 @@ test('current readiness wins over retained failed setup history after restart',a
   }
 });
 
+for(const platform of ['macos','windows','linux'])test(`${platform}: saved voice preference stays editable independently of model availability`,async()=>{
+  const f=setupView(platform);
+  f.run(`window.enabled=true;api=async(path,options)=>{
+    if(path==='/api/recognition')enabled=JSON.parse(options.body).enabled;
+    return {status:'missing',ready:false,supported:true,models:[],voice:{enabled,available:false}};
+  };wire();`);
+  const control=f.document.getElementById('recognize-voices');
+  await f.run('refreshSetup()');
+  assert.equal(control.checked,true);assert.equal(control.disabled,false);
+  assert.equal(f.document.getElementById('settings-voice-note').textContent,'Needs model setup');
+  control.checked=false;control.dispatchEvent({type:'change'});await Promise.all(control.lastEventResults);
+  await f.run('refreshSetup()');
+  assert.equal(f.run('enabled'),false);assert.equal(control.checked,false);
+});
+
 test('a late setup read cannot undo a saved voice preference',async()=>{
   const f=setupView();
   f.run(`window.enabled=true;window.snapshot=()=>({status:'ready',ready:true,supported:true,models:[],voice:{enabled,available:false}});

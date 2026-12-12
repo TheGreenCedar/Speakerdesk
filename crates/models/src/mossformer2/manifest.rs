@@ -4,6 +4,7 @@ use serde::Deserialize;
 pub struct Parameter {
     pub name: String,
     pub shape: Vec<usize>,
+    #[cfg(any(target_os = "macos", test))]
     pub sha256: String,
 }
 
