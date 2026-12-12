@@ -1414,7 +1414,20 @@ mod tests {
     #[test]
     fn catalog_is_pinned_and_paths_are_relative() {
         let catalog = artifacts();
-        assert_eq!(catalog.len(), 7);
+        assert_eq!(catalog.len(), if cfg!(windows) { 7 } else { 6 });
+        if !cfg!(windows) {
+            let nano = catalog.iter().find(|m| m.id == "cohere-nano").unwrap();
+            assert_eq!(nano.download_bytes(), 468_401_231);
+            assert_eq!(
+                format!("{}@{}", nano.repo, nano.revision),
+                speakerdesk_core::timing_policy::NANO.checkpoint
+            );
+            assert_eq!(
+                nano.files["model.safetensors"].sha256,
+                speakerdesk_core::timing_policy::NANO.model_sha256
+            );
+            assert!(!catalog.iter().any(|m| m.id == "coarse-alignment"));
+        }
         for model in catalog {
             assert!(relative(&model.id).is_ok());
             assert_eq!(model.revision.len(), 40);

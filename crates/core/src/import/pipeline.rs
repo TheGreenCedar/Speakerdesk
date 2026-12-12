@@ -141,6 +141,156 @@ fn audio_error(error: audio::AudioError) -> ImportError {
     ImportError::new(error.to_string())
 }
 
+fn link_turns<M: Models + ?Sized>(
+    models: &M,
+    source: &impl ImportAudio,
+    raw: &[Turn],
+) -> Result<Option<crate::voice::meeting::Linked>, ImportError> {
+    crate::voice::meeting::link(models, source.samples(), raw, |start, end| {
+        source
+            .read(start, end)
+            .map(Cow::into_owned)
+            .map_err(|e| ChildError::failed(e.message, false))
+    })
+    .map_err(child_err)
+}
+
+/// Retry speaker analysis against the same recording without decoding any words.
+pub fn retry_speakers<M: Models + ?Sized>(
+    models: &M,
+    reader: &audio::RecordingReader,
+    document: &mut Document,
+) -> Result<(), ImportError> {
+    let samples = reader.import_samples().map_err(audio_error)?;
+    let source = ReaderAudio { reader, samples };
+    let raw = normalize_turns(
+        source.diarize(models)?,
+        samples_to_seconds(i64::from(samples)),
+        limits::SPEAKER_TRACK_LIMIT,
+    )?;
+    let linked = link_turns(models, &source, &raw)?;
+    let (turns, evidence) = match linked {
+        Some(linked) => (linked.turns, linked.evidence),
+        None => {
+            let evidence = raw
+                .iter()
+                .map(|t| json!({"start":t.start,"end":t.end,"speaker":t.speaker}))
+                .collect();
+            (raw, evidence)
+        }
+    };
+    apply_speakers(document, turns, evidence, samples)
+}
+
+pub(super) fn apply_speakers(
+    document: &mut Document,
+    mut turns: Vec<Turn>,
+    mut evidence: Vec<Value>,
+    samples: u32,
+) -> Result<(), ImportError> {
+    if document
+        .provenance
+        .as_ref()
+        .is_none_or(|p| p["speaker_analysis"] != "failed")
+        || !document.diarization.is_empty()
+        || turns.is_empty()
+    {
+        return Err(ImportError::new(
+            "No new speaker labels were available. Your words are unchanged.",
+        ));
+    }
+    // The user may have created a track while labels were missing. A model
+    // number must never silently inherit that name.
+    let mut remap = BTreeMap::new();
+    let mut free = (0..limits::MAX_SPEAKERS)
+        .map(|i| format!("speaker_{i}"))
+        .filter(|key| !document.speakers.contains_key(key));
+    for turn in &mut turns {
+        if !remap.contains_key(&turn.speaker) {
+            let id = free
+                .next()
+                .ok_or_else(|| ImportError::new("No free speaker tracks."))?;
+            remap.insert(turn.speaker.clone(), id);
+        }
+        turn.speaker.clone_from(&remap[&turn.speaker]);
+    }
+    for item in &mut evidence {
+        let key = item["speaker"]
+            .as_str()
+            .and_then(|s| remap.get(s))
+            .ok_or_else(invalid_plan)?;
+        item["speaker"] = json!(key);
+    }
+    let activity = speech_crops(
+        &turns,
+        ENVELOPE_SECONDS,
+        Some((0., samples_to_seconds(i64::from(samples)))),
+    );
+    for row in &mut document.segments {
+        if row.speaker != "unassigned"
+            || row.rest.get("canonical_state").and_then(Value::as_str) != Some("sealed")
+            || row.text.trim().is_empty()
+            || row.rest.get("deleted") == Some(&Value::Bool(true))
+            || row
+                .protected_fields
+                .iter()
+                .flatten()
+                .any(|field| matches!(field.as_str(), "speaker" | "start" | "end"))
+            || row.separation.is_some()
+            || row.separation_candidate.is_some()
+        {
+            continue;
+        }
+        let first = activity.partition_point(|a| a.end <= row.start);
+        let last = activity.partition_point(|a| a.start < row.end);
+        let regions = activity_slice(&activity[first..last], row.start, row.end);
+        let mut owners = std::collections::BTreeSet::new();
+        for region in &regions {
+            owners.extend(region.speakers.iter().cloned());
+        }
+        if owners.is_empty() {
+            continue;
+        }
+        let speakers: Vec<_> = owners.into_iter().collect();
+        let observed = (i64::from(samples) / 160 * 160).min((row.end * 16000.).round() as i64);
+        row.machine_revision = Some(row.machine_revision.unwrap_or(0) + 1);
+        row.speaker_activity = Some(speaker_activity(
+            &regions,
+            observed,
+            row.audio_revision.unwrap_or(0),
+        ));
+        row.rest.insert("activity_regions".into(), json!(regions));
+        row.rest
+            .insert("speaker_candidates".into(), json!(speakers));
+        row.rest
+            .insert("source_speaker_candidates".into(), json!(speakers));
+        row.reading_turns = None;
+        row.reading_turn_provenance = None;
+        if let Some(alignment) = row.rest.get("reading_alignment").cloned() {
+            crate::alignment::attach(row, alignment);
+        }
+        // Mixed speech without trusted word times remains explicitly unassigned.
+        if speakers.len() == 1 && regions.iter().all(|r| r.speakers == speakers) {
+            row.speaker.clone_from(&speakers[0]);
+        } else if speakers.len() > 1 && row.reading_turns.is_some() {
+            row.speaker = "multiple_speakers".into();
+            document
+                .speakers
+                .entry(row.speaker.clone())
+                .or_insert_with(|| "Multiple speakers".into());
+        }
+    }
+    document.speakers.extend(speaker_map(&turns));
+    document.diarization = evidence;
+    document
+        .provenance
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .expect("failed import provenance")
+        .remove("speaker_analysis");
+    Ok(())
+}
+
 pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
     models: &M,
     source: &A,
@@ -162,6 +312,8 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
             return Err(invalid_plan());
         }
     }
+    let mut labels_failed = false;
+    let mut links = None;
     let turns = if let Some(resume) = resume {
         if resume.plan.samples as usize != source.samples() || resume.plan.language != language {
             return Err(ImportError::new(
@@ -181,9 +333,35 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
             })
             .collect::<Result<Vec<_>, ImportError>>()?
     } else {
-        source.diarize(models)?
+        match source.diarize(models) {
+            Ok(raw) => {
+                let raw = normalize_turns(raw, duration, limits::SPEAKER_TRACK_LIMIT)?;
+                links = link_turns(models, source, &raw)?;
+                links.as_ref().map_or(raw, |linked| linked.turns.clone())
+            }
+            // The meeting clock, VAD and words are still available. Never turn
+            // an I/O failure, cancellation or dead child into missing labels.
+            Err(error) if matches!(error.child_error(), Some(ChildError::Failed { .. })) => {
+                labels_failed = true;
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        }
     };
-    let turns = normalize_turns(turns, duration, limits::SPEAKER_TRACK_LIMIT)?;
+    let linked = links.is_some()
+        || resume.is_some_and(|saved| {
+            saved
+                .plan
+                .diarization
+                .first()
+                .is_some_and(|turn| turn.get("channel").is_some())
+        });
+    let limit = if linked {
+        crate::voice::meeting::MAX_TRACKS
+    } else {
+        limits::SPEAKER_TRACK_LIMIT
+    };
+    let turns = normalize_turns(turns, duration, limit)?;
     let ledger = admit_bounded(models, source)?;
     let plan = if let Some(resume) = resume {
         resume.plan.clone()
@@ -237,10 +415,15 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
             language: language.into(),
             chunks,
             windows,
-            diarization: turns
-                .iter()
-                .map(|t| json!({"start":t.start,"end":t.end,"speaker":t.speaker}))
-                .collect(),
+            diarization: links.map_or_else(
+                || {
+                    turns
+                        .iter()
+                        .map(|t| json!({"start":t.start,"end":t.end,"speaker":t.speaker}))
+                        .collect()
+                },
+                |linked| linked.evidence,
+            ),
         }
     };
     validate_plan(&plan)?;
@@ -255,12 +438,21 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
             schema_version: 1,
             speakers: speaker_map(&turns),
             segments: Vec::new(),
-            provenance: Some(provenance(language, limits::SPEAKER_TRACK_LIMIT)),
-            warnings: warnings(language, limits::SPEAKER_TRACK_LIMIT),
+            provenance: Some(provenance(language, limit)),
+            warnings: warnings(language, limit),
             diarization: plan.diarization.clone(),
             edited_at: None,
             rest: Map::new(),
         });
+    // The very first checkpoint is persisted before a transcript row exists.
+    // A recording with no observed voices still needs its unassigned track.
+    if document.speakers.is_empty() {
+        ensure_speaker(&mut document.speakers, "unassigned");
+    }
+    if labels_failed {
+        document.provenance.as_mut().expect("import provenance")["speaker_analysis"] =
+            json!("failed");
+    }
     let mut summary = crate::live::MainLanguageSummary::from_segments(&document.segments);
     publish_batch(publish, &plan, &plan_sha256, next, &[], &document)?;
     for (index, window) in plan.windows.iter().enumerate().skip(next) {
@@ -408,7 +600,7 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
         .any(|s| s.rest.contains_key("reading_alignment"))
     {
         document.provenance.as_mut().expect("import provenance")["timing"] =
-            json!("Supplied-text CTC timing where supported; speech crop boundaries otherwise");
+            json!("Estimated word times where available, otherwise passage boundaries");
         document.warnings[0]="Word timing is model-estimated. Uncertain or edited passages use speech crop boundaries; review subtitle timing.".into();
     }
     let value = serde_json::to_value(&document)

@@ -33,6 +33,8 @@ for(const status of ['ready','recording']) {
     const colors=cards(f).slice(1,3).map(c=>c.querySelector('.speaker-avatar').dataset.color);
     assert.equal(cards(f)[0].querySelector('.speaker-avatar').dataset.color,'-1');
     assert.equal(cards(f)[3].querySelector('.speaker-avatar').dataset.color,'-1');
+    assert.equal(f.document.getElementById('speaker-list').children.length,2,'Only individual speakers belong in the name picker');
+    assert.equal(cards(f)[0].querySelector('button.name-speaker'),null);
     f.run("doc.speakers={speaker_1:'Remembered name',speaker_0:'Speaker 1'};doc.segments=doc.segments.filter(s=>s.speaker==='speaker_0' || s.speaker==='speaker_1');renderEditor()");
     assert.deepEqual(cards(f).map(c=>c.querySelector('.speaker-avatar').textContent),['S1','RN']);
     assert.deepEqual(cards(f).map(c=>c.querySelector('.speaker-avatar').dataset.color),colors,'Names and object ordering do not change track colors');
@@ -136,4 +138,10 @@ test('adding a manual speaker keeps legacy track badges after persisted key orde
   const f=fixture('ready',{s0:'First person',s1:'Second person'},['s0','s1']);
   f.run("wire();$('add-speaker').click();doc.speakers=Object.fromEntries(Object.entries(doc.speakers).sort(([a],[b])=>a.localeCompare(b)));renderEditor()");
   assert.deepEqual(cards(f).map(c=>c.querySelector('.speaker-avatar').textContent),['FP','SP']);
+});
+
+test('a passage can change speaker without assigning an artificial group',()=>{
+  const f=fixture('ready',{multiple_speakers:'Multiple speakers',speaker_0:'Ada',speaker_1:'Ben',unassigned:'Unknown speaker'},['speaker_0','speaker_0','multiple_speakers']);
+  assert.equal(f.run("(()=>{const select=node('select');speakerOptions(select,'speaker_0');return Array.from(select.children,x=>x.value).join(',')})()"),'speaker_0,speaker_1,unassigned');
+  assert.equal(f.run("(()=>{const select=node('select');speakerOptions(select,'multiple_speakers');return Array.from(select.children).find(x=>x.selected).value})()"),'multiple_speakers');
 });

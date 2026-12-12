@@ -201,7 +201,16 @@ impl CaptureSupervisor {
                     }
                     changed=observations.changed() => {
                         if changed.is_err() {failure=Some("Capture writer stopped unexpectedly.".into());break;}
-                        if let Some(error)=observations.borrow().error.clone() {failure=Some(error);break;}
+                        let snapshot = observations.borrow_and_update();
+                        if let Some(error) = &snapshot.error {
+                            if snapshot.phase == CapturePhase::Stopping {
+                                failure = Some(error.clone());
+                                break;
+                            }
+                            // A stalled microphone or late PCM interrupts recording, but the
+                            // writer can still accept the helper's buffered audio through Stop.
+                            actor_stop.cancel();
+                        }
                     }
                     result=&mut stdin_task => {
                         stdin_joined=true;

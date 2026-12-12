@@ -1,45 +1,53 @@
 # Speakerdesk
 
-Private meeting transcription and speaker labeling for Apple Silicon Macs. Speakerdesk records or imports audio and works out who spoke. It transcribes locally with NVIDIA Nemotron diarization and Cohere Transcribe on MLX, and you can name, edit and export the transcript. Audio never leaves the Mac, and no paid transcription API is involved.
+Speakerdesk records meetings, labels speakers and lets you write or dictate notes. Audio and transcripts stay on your computer.
 
-Requires macOS 15 or newer on Apple Silicon. Model setup downloads about 2.2 GB of pinned public checkpoints and prepares about 3.5 GB on disk, plus space for recordings. This repository contains no recordings, model weights, credentials or prebuilt app.
+[Download Speakerdesk for Windows x64 or macOS on Apple Silicon](https://rootandruntime.com/software/speakerdesk)
 
-**Download:** <https://rootandruntime.com/downloads/speakerdesk/latest/macos-arm64>
+## Meetings and notes in 0.8.0
 
-## Interface previews
-
-The 0.7.1 interface with sample names, text and silent audio. [Capture details](docs/screenshots/README.md).
-
-### Meeting
-
-Review speaker names, edit passages and export the transcript.
+Choose **New meeting** to record or **Import audio** to transcribe a file. Click a timestamp to hear that passage. Open the speaker count under the title to name someone. **Remember voice** is optional and needs your approval before Speakerdesk saves a voice for future meetings.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/meeting-dark-0.7.1.jpg">
-  <img alt="Speakerdesk 0.7.1 sample meeting with Priya and Alex, editable passages and playback controls" src="docs/screenshots/meeting-light-0.7.1.jpg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/meeting-dark-0.8.0.jpg">
+  <img alt="The Gallery opening transcript with times and three named speakers" src="docs/screenshots/meeting-light-0.8.0.jpg">
 </picture>
 
-### People
-
-Save names for future meetings.
+Click **New note** to write on its own or beside a meeting. The first line becomes the title. Open **…** in the note to quote someone or link back to the recording. Your notes save separately and stay out of transcript exports.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/people-dark-0.7.1.jpg">
-  <img alt="Speakerdesk 0.7.1 People dialog with sample saved names and voice profiles" src="docs/screenshots/people-light-0.7.1.jpg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notes-dark-0.8.0.jpg">
+  <img alt="An Opening night note beside the gallery transcript, with Hold to dictate below the note" src="docs/screenshots/notes-light-0.8.0.jpg">
 </picture>
 
-### Name picker
+## Dictate in a note or another app
 
-Choose a saved person or apply a name to this meeting.
+1. Open **Dictation** in the sidebar. To use another app, turn on **Use in other apps** and allow any access Speakerdesk requests.
+2. Click where you want the words. Hold **Ctrl + Shift + Space**, wait for **Listening**, then speak for up to 24 seconds. Release to insert or press **Esc** to cancel.
+3. To change the shortcut, click the keys in **Dictation** and press your preferred combination. The same shortcut works in notes and other apps. Speakerdesk remembers the keys. Turn on access to other apps each time you open Speakerdesk.
+
+In a note you can also hold the microphone button. If your cursor moves, check the field before copying a draft. Speakerdesk never presses Send.
+
+## Speakers and appearance
+
+Speakerdesk can follow more than eight people taking turns when it hears enough clear speech from each person. Check the names before sharing. If someone has the wrong name, open the speaker list and select the pencil beside their name.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/name-picker-dark-0.7.1.jpg">
-  <img alt="Speakerdesk 0.7.1 name picker showing sample saved people and voice profile controls" src="docs/screenshots/name-picker-light-0.7.1.jpg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/speakers-dark-0.8.0.jpg">
+  <img alt="The meeting’s speaker menu with three names and Add speaker" src="docs/screenshots/speakers-light-0.8.0.jpg">
 </picture>
+
+Choose from five palettes in **Settings → Appearance**. Each works in light mode, dark mode or with your system setting. The [screenshots](docs/screenshots/README.md) show Montréal with fictional data.
+
+## Setup and upgrades
+
+On Apple Silicon with macOS 15 or later, 0.8.0 uses Cohere Transcribe 2 Nano for speech and word timing. Choose **Download models** after upgrading. A fully set-up 0.7.9 library needs about 468 MB for Nano. A fresh setup downloads about 1.44 GB. Older model files stay on disk. Opening a library in 0.8.0 adds support for notes. Downgrading that library is unsupported.
+
+Windows x64 uses a separate timing model alongside the March Cohere model. A fresh setup downloads about 3.22 GB. Both platforms use Whisper tiny for language detection. Allow additional space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
 
 ## Development
 
-Install Node.js 24, Rust 1.99.0 (pinned by `rust-toolchain.toml`), Python 3.13 and the Apple command line tools. Python is only used for build and test tooling.
+Install Node.js 24, Rust 1.99.0 (pinned by `rust-toolchain.toml`), Python 3.13 and the native tools for your system. macOS builds use the Apple command line tools. Windows builds use the MSVC C++ tools and Windows SDK. Python is only used for build and test tooling.
 
 These checks need no models or audio devices:
 
@@ -53,13 +61,7 @@ node --test tests/*.test.cjs
 
 On macOS, run `bash scripts/fetch_mlx_runtime.sh` once, then add `-p speakerdesk-models -p speakerdesk-echo` to the cargo command. The Python suite also runs the Swift capture checks on macOS. To build an app, run `APPLE_SIGNING_IDENTITY=- ./scripts/build_macos.sh`, then use the in-app setup to download models.
 
-Windows support is in progress in [#20](https://github.com/TheGreenCedar/Speakerdesk/issues/20).
-With the MSVC C++ build tools, Windows SDK and Rust installed, run the same Cargo
-command with `-p speakerdesk-models` added. Windows CI covers storage, WAV I/O,
-HTTP routes and child-process cleanup; model tests cover the portable protocol
-and unavailable backend. Native capture, production inference and a Windows
-installer are still unfinished. The [AMD Silero experiment](experiments/windows/README.md)
-records actual GPU execution separately from application support.
+On Windows x64, add `-p speakerdesk-models -p speakerdesk-echo` to the Cargo command and run `cargo test --locked --manifest-path desktop/capture/windows/Cargo.toml`. See [Windows build and signing](docs/windows-signing.md) and [hardware verification](experiments/windows/README.md).
 
 ## Documentation
 

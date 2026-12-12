@@ -102,8 +102,8 @@ fn begin_guarded(
     let mut store = app.store();
     let mut job = load_job(&store, &id, false)?;
     let accepted_repair = expected.is_some();
-    if let Some(((row_id, retry_id, authority), generation)) = expected {
-        if !job.document.as_ref().is_some_and(|document| {
+    if let Some(((row_id, retry_id, authority), generation)) = expected
+        && (!job.document.as_ref().is_some_and(|document| {
             document.segments.iter().any(|row| {
                 row.id == row_id
                     && row.retry_candidate.as_ref().is_some_and(|receipt| {
@@ -120,10 +120,9 @@ fn begin_guarded(
             || !matches!(
                 job.extra.get("refinement_status").and_then(Value::as_str),
                 Some("unresolved" | "complete_with_exceptions")
-            )
-        {
-            return Err(ApiError::new(409, RETAINED));
-        }
+            ))
+    {
+        return Err(ApiError::new(409, RETAINED));
     }
     // Accepting the final blocked passage protects it from inference. The same
     // guarded continuation must still finalize the now-empty accuracy plan.
@@ -340,6 +339,11 @@ fn publish_candidate(
         || context_superseded(current, candidate)
     {
         return Ok(false);
+    }
+    if !super::readable_words(&candidate.text) {
+        return Err(live::LiveError::Message(
+            "The new transcript had no readable words or contained damaged characters.",
+        ));
     }
     let document = current.document.as_mut().expect("fresh document");
     if !live::publish_saved_passage(document, prior, candidate)? {

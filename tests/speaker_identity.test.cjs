@@ -161,7 +161,7 @@ test('delayed voice readiness refreshes an open picker without replacing drafts 
             voice:{status:setupFailed?'unavailable':voiceReady?'ready':'loading',available:voiceReady&&!setupFailed,enabled:true,message:setupFailed?'Voice unavailable':voiceReady?'Voice ready':'Voice loading'}};
         }
         if(url==='/api/people')return {people:[{id:'person-a',name:'Ada'},{id:'person-b',name:'Ada'}],voice_available:voiceReady&&!setupFailed};
-        if(url.endsWith('/voice-clips'))return {revision:selected.revision,status:setupFailed?'unavailable':voiceReady?'ready':'loading',next_action:setupFailed?'updates':null,
+        if(url.endsWith('/voice-clips'))return {revision:selected.revision,status:setupFailed?'unavailable':voiceReady?'ready':'loading',next_action:setupFailed?'models':null,
           minimum_clips:2,audio_available:true,message:setupFailed?'Voice unavailable':voiceReady?'Choose passages':'Voice loading',recommended_ids:['clip-a','clip-b'],excluded:[],
           clips:[{id:'clip-a',segment_id:'r0',start:0,end:3,text:'First passage'},{id:'clip-b',segment_id:'r1',start:4,end:7,text:'Second passage'}]};
         throw Error('Unexpected route '+url);

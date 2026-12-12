@@ -20,453 +20,6 @@ pub(crate) struct Snapshot {
     profiles: Vec<VoiceProfile>,
     people: People,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::routes::AppState;
-    use speakerdesk_core::store::JobStore;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const EPISODE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    struct Model {
-        qualified: bool,
-        calls: AtomicUsize,
-    }
-    impl ApplicationModels for Model {
-        fn infer(
-            &self,
-            _: &Job,
-            _: &CancellationToken,
-        ) -> Result<speakerdesk_core::document::Document, String> {
-            unreachable!()
-        }
-        fn separated_voice_policy(&self) -> Option<Policy> {
-            self.qualified.then(policy)
-        }
-        fn embed_voice(
-            &self,
-            pcm: &[f32],
-            _: &CancellationToken,
-        ) -> Result<speakerdesk_core::ipc::VoiceEmbedding, String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let average = pcm.iter().sum::<f32>() / pcm.len() as f32;
-            Ok(speakerdesk_core::ipc::VoiceEmbedding {
-                model: policy().calibration.model,
-                clip: voice::ClipEmbedding {
-                    clean: true,
-                    vector: if average < 0.2 {
-                        vec![1., 0., 0.]
-                    } else {
-                        vec![0., 1., 0.]
-                    },
-                },
-            })
-        }
-    }
-    fn policy() -> Policy {
-        Policy {
-            separator_model: separation::MODEL.into(),
-            calibration: voice::Calibration::new(
-                voice::VoiceModel::new("test-model", "r1", "a".repeat(64), 3, 16000).unwrap(),
-                "synthetic-separation-test",
-                0.9,
-                0.1,
-                12,
-                12,
-                0.,
-                0.,
-                2,
-            )
-            .unwrap(),
-        }
-    }
-    fn fixture() -> (
-        tempfile::TempDir,
-        AppState,
-        Job,
-        Segment,
-        SeparatedAudio,
-        Model,
-    ) {
-        let root = tempfile::tempdir().unwrap();
-        let app = AppState::open(root.path()).unwrap();
-        let job: Job = serde_json::from_value(json!({
-            "id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"sample","status":"ready","language":"en",
-            "duration":12.,"created":0.,"updated":0.,"document":{"provenance":{"kind":"local_inference"},
-                "speakers":{"speaker_0":"Ada","speaker_1":"Speaker 2"},"segments":[
-                    {"id":"a1","speaker":"speaker_0","start":0.,"end":2.,"text":"first","review":false},
-                    {"id":"a2","speaker":"speaker_0","start":2.,"end":4.,"text":"second","review":false},
-                    {"id":"b1","speaker":"speaker_1","start":4.,"end":6.,"text":"third","review":false},
-                    {"id":"b2","speaker":"speaker_1","start":6.,"end":8.,"text":"fourth","review":false},
-                    {"id":"mix","speaker":"multiple_speakers","start":8.,"end":12.,"text":"mixed originals","audio_revision":0,
-                        "speaker_activity":{"audio_revision":0,"observed_end_sample":192000,"regions":[{"start_sample":128000,"end_sample":192000,"speakers":["speaker_0","speaker_1"]}]}}
-                ]},"speaker_assignments":{"speaker_0":{"person_id":"ada","name":"Ada","source":"manual","confirmed":true}}
-        })).unwrap();
-        let folder = root.path().join(job.id.as_str());
-        std::fs::create_dir_all(&folder).unwrap();
-        let mut writer = audio::RecordingWriter::create(folder.join("audio.wav")).unwrap();
-        writer.write_samples(&vec![0.1; 64000]).unwrap();
-        writer.write_samples(&vec![0.25; 64000]).unwrap();
-        writer.write_samples(&vec![0.3; 64000]).unwrap();
-        drop(writer);
-        let source = job
-            .document
-            .as_ref()
-            .unwrap()
-            .segments
-            .last()
-            .unwrap()
-            .clone();
-        let audio = SeparatedAudio {
-            model: separation::MODEL.into(),
-            channels: [vec![0.25; 64000], vec![0.1; 64000]],
-        };
-        app.insert_job(job.clone());
-        (
-            root,
-            app,
-            job,
-            source,
-            audio,
-            Model {
-                qualified: true,
-                calls: AtomicUsize::new(0),
-            },
-        )
-    }
-    fn complete(app: &AppState, model: &Model, state: &mut Identity, audio: &SeparatedAudio) {
-        loop {
-            let (job, snapshot) = {
-                let store = app.store();
-                (
-                    store.get(&state.original.id, false).unwrap().unwrap(),
-                    Snapshot::load(&store, model).unwrap(),
-                )
-            };
-            let before = model.calls.load(Ordering::SeqCst);
-            if !state
-                .step(
-                    model,
-                    app.data_dir(),
-                    &CancellationToken::new(),
-                    &job,
-                    &snapshot,
-                    audio,
-                )
-                .unwrap()
-            {
-                break;
-            }
-            assert_eq!(
-                model.calls.load(Ordering::SeqCst),
-                before + 1,
-                "one embedding per scheduling step"
-            );
-        }
-    }
-    fn accepted(job: &mut Job, source: &Segment) {
-        let source_key = separation::source_key(job, source);
-        let voices = std::array::from_fn(|channel| separation::CandidateVoice {
-            text: format!("voice {channel}"),
-            language: "en".into(),
-            review: false,
-            transcription_review: None,
-        });
-        job.document
-            .as_mut()
-            .unwrap()
-            .segments
-            .iter_mut()
-            .find(|row| row.id == source.id)
-            .unwrap()
-            .separation_candidate = Some(Box::new(separation::Candidate {
-            id: EPISODE.into(),
-            source_key,
-            original: Box::new(source.clone()),
-            voices,
-            model: separation::MODEL.into(),
-            speech_ranges: Default::default(),
-        }));
-        separation::accept(job, &source.id, EPISODE).unwrap();
-    }
-    fn rows(job: &Job) -> Vec<&Segment> {
-        job.document
-            .as_ref()
-            .unwrap()
-            .segments
-            .iter()
-            .filter(|r| r.separation.is_some())
-            .collect()
-    }
-
-    #[test]
-    fn association_is_acoustic_and_keeps_existing_manual_people_and_restore() {
-        let (_root, app, job, source, audio, model) = fixture();
-        let profiles_before = app.store().voice_profiles().unwrap();
-        let mut accepted_job = job.clone();
-        accepted(&mut accepted_job, &source);
-        app.insert_job(accepted_job.clone());
-        let mut state = Identity::begin(
-            &model,
-            &mut app.store(),
-            &accepted_job,
-            &source,
-            EPISODE,
-            &audio,
-            &[vec![(0, 64000)], vec![(0, 64000)]],
-        )
-        .unwrap()
-        .unwrap();
-        complete(&app, &model, &mut state, &audio);
-        assert_eq!(model.calls.load(Ordering::SeqCst), 6);
-        let snapshot = Snapshot::load(&app.store(), &model).unwrap();
-        let mut current = app.store().get(&job.id, false).unwrap().unwrap();
-        current.name = "unrelated renamed meeting".into();
-        current.revision += 7;
-        current.document.as_mut().unwrap().segments[0].text = "retained human words".into();
-        let manual = current.extra["speaker_assignments"]["speaker_0"].clone();
-        assert!(state.apply(&mut current, &snapshot));
-        assert_eq!(
-            rows(&current)
-                .iter()
-                .map(|r| r.speaker.as_str())
-                .collect::<Vec<_>>(),
-            vec!["speaker_1", "speaker_0"]
-        );
-        assert_eq!(current.extra["speaker_assignments"]["speaker_0"], manual);
-        assert_eq!(current.name, "unrelated renamed meeting");
-        assert_eq!(
-            current.document.as_ref().unwrap().segments[0].text,
-            "retained human words"
-        );
-        assert_eq!(app.store().voice_profiles().unwrap(), profiles_before);
-        separation::restore(&mut current, EPISODE).unwrap();
-        assert_eq!(
-            current
-                .document
-                .as_ref()
-                .unwrap()
-                .segments
-                .last()
-                .unwrap()
-                .text,
-            "mixed originals"
-        );
-    }
-
-    #[test]
-    fn pending_identity_cannot_override_source_edits_preference_reset_or_accepted_corrections() {
-        for mode in ["speaker", "bounds", "source", "off_on", "row_edit"] {
-            let (_root, app, job, source, audio, model) = fixture();
-            let mut accepted_job = job.clone();
-            accepted(&mut accepted_job, &source);
-            app.insert_job(accepted_job.clone());
-            let mut state = Identity::begin(
-                &model,
-                &mut app.store(),
-                &accepted_job,
-                &source,
-                EPISODE,
-                &audio,
-                &[vec![(0, 64000)], vec![(0, 64000)]],
-            )
-            .unwrap()
-            .unwrap();
-            complete(&app, &model, &mut state, &audio);
-            if mode == "off_on" {
-                app.store().set_recognition(false).unwrap();
-                app.store().set_recognition(true).unwrap();
-            }
-            let snapshot = Snapshot::load(&app.store(), &model).unwrap();
-            let mut current = app.store().get(&job.id, false).unwrap().unwrap();
-            match mode {
-                "speaker" => {
-                    current
-                        .document
-                        .as_mut()
-                        .unwrap()
-                        .speakers
-                        .insert("speaker_0".into(), "Manual change".into());
-                }
-                "bounds" => {
-                    current.document.as_mut().unwrap().segments[0].start = 0.5;
-                }
-                "source" => {
-                    current.source_file = Some("changed.wav".into());
-                }
-                _ => {}
-            }
-            if mode == "row_edit" {
-                let row = current
-                    .document
-                    .as_mut()
-                    .unwrap()
-                    .segments
-                    .iter_mut()
-                    .find(|r| r.separation.as_ref().is_some_and(|v| v.channel == 0))
-                    .unwrap();
-                row.speaker = "speaker_0".into();
-                row.text = "human words".into();
-                row.protected_fields = Some(vec!["speaker".into(), "text".into()]);
-            }
-            state.apply(&mut current, &snapshot);
-            if mode == "row_edit" {
-                assert_eq!(rows(&current)[0].text, "human words");
-                assert_eq!(rows(&current)[0].speaker, "speaker_0");
-                assert_eq!(
-                    current.extra["voice_checks"][state.check_key(0)]["status"],
-                    "cancelled"
-                );
-            } else {
-                assert!(
-                    rows(&current).iter().all(|row| row.speaker == "unassigned"),
-                    "{mode}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn absent_separated_calibration_consumes_no_model_work_or_identity_check() {
-        let (_root, app, job, source, audio, mut model) = fixture();
-        let mut job = job;
-        accepted(&mut job, &source);
-        app.insert_job(job.clone());
-        model.qualified = false;
-        assert!(
-            Identity::begin(
-                &model,
-                &mut app.store(),
-                &job,
-                &source,
-                EPISODE,
-                &audio,
-                &[vec![(0, 64000)], vec![(0, 64000)]]
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-        assert!(
-            !app.store()
-                .get(&job.id, false)
-                .unwrap()
-                .unwrap()
-                .extra
-                .contains_key("voice_checks")
-        );
-    }
-
-    #[test]
-    fn one_consented_profile_can_match_but_forget_replace_and_interrupt_win() {
-        for mode in ["match", "forget", "replace", "interrupt"] {
-            let (_root, app, mut job, source, mut audio, model) = fixture();
-            job.document
-                .as_mut()
-                .unwrap()
-                .segments
-                .retain(|row| row.id == source.id);
-            app.insert_job(job.clone());
-            let person = app
-                .store()
-                .edit_person(|people| {
-                    let person = people.create_with_id("Lin", 0., "lin").unwrap();
-                    Ok::<_, StoreError>((person.clone(), person))
-                })
-                .unwrap();
-            let profile = VoiceProfile {
-                person_id: person.id.clone(),
-                version: "v1".into(),
-                enrolled_at: 0.,
-                model: policy().calibration.model,
-                centroid: vec![1., 0., 0.],
-                clips: Vec::new(),
-                consent: EXPLICIT_REMEMBER_VOICE.into(),
-            };
-            let generation = app.store().voice_generation(&person.id).unwrap().unwrap();
-            assert!(
-                app.store()
-                    .publish_voice(&job.id, generation, &profile, |_| Ok::<_, StoreError>(true))
-                    .unwrap()
-            );
-            // Channel B has no compatible known voice; A must still be useful.
-            audio.channels.swap(0, 1);
-            let mut accepted_job = job.clone();
-            accepted(&mut accepted_job, &source);
-            app.insert_job(accepted_job.clone());
-            let mut state = Identity::begin(
-                &model,
-                &mut app.store(),
-                &accepted_job,
-                &source,
-                EPISODE,
-                &audio,
-                &[vec![(0, 64000)], vec![(0, 64000)]],
-            )
-            .unwrap()
-            .unwrap();
-            complete(&app, &model, &mut state, &audio);
-            match mode {
-                "forget" => app.store().forget_voice(&person.id).unwrap(),
-                "replace" => {
-                    let mut replacement = profile.clone();
-                    replacement.version = "v2".into();
-                    let generation = app.store().voice_generation(&person.id).unwrap().unwrap();
-                    assert!(
-                        app.store()
-                            .publish_voice(
-                                &job.id,
-                                generation,
-                                &replacement,
-                                |_| Ok::<_, StoreError>(true)
-                            )
-                            .unwrap()
-                    );
-                }
-                _ => {}
-            }
-            let profiles_before = app.store().voice_profiles().unwrap();
-            let snapshot = Snapshot::load(&app.store(), &model).unwrap();
-            let mut current = app.store().get(&job.id, false).unwrap().unwrap();
-            if mode == "interrupt" {
-                state.interrupt(&mut current);
-                current.extra["voice_checks"][state.check_key(1)] =
-                    json!({"id":"newer-check","status":"checking"});
-                state.interrupt(&mut current);
-            }
-            state.apply(&mut current, &snapshot);
-            if mode == "match" {
-                assert_eq!(rows(&current)[0].speaker, state.check_key(0));
-                assert_eq!(rows(&current)[1].speaker, "unassigned");
-                assert_eq!(
-                    current.document.as_ref().unwrap().speakers[&state.check_key(0)],
-                    "Lin"
-                );
-                assert_eq!(
-                    current.extra["speaker_assignments"][state.check_key(0)]["confirmed"],
-                    false
-                );
-            } else {
-                assert!(
-                    rows(&current).iter().all(|row| row.speaker == "unassigned"),
-                    "{mode}"
-                );
-                if mode == "interrupt" {
-                    assert_eq!(
-                        current.extra["voice_checks"][state.check_key(1)]["id"],
-                        "newer-check"
-                    );
-                }
-            }
-            assert_eq!(app.store().voice_profiles().unwrap(), profiles_before);
-            assert_eq!(
-                app.store().people().unwrap().get("lin").unwrap().name,
-                "Lin"
-            );
-        }
-    }
-}
 impl Snapshot {
     pub(crate) fn load(
         store: &SqliteJobStore,
@@ -1033,5 +586,452 @@ impl Identity {
                 serde_json::to_value(row).expect("accepted row");
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::AppState;
+    use speakerdesk_core::store::JobStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const EPISODE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    struct Model {
+        qualified: bool,
+        calls: AtomicUsize,
+    }
+    impl ApplicationModels for Model {
+        fn infer(
+            &self,
+            _: &Job,
+            _: &CancellationToken,
+        ) -> Result<speakerdesk_core::document::Document, String> {
+            unreachable!()
+        }
+        fn separated_voice_policy(&self) -> Option<Policy> {
+            self.qualified.then(policy)
+        }
+        fn embed_voice(
+            &self,
+            pcm: &[f32],
+            _: &CancellationToken,
+        ) -> Result<speakerdesk_core::ipc::VoiceEmbedding, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let average = pcm.iter().sum::<f32>() / pcm.len() as f32;
+            Ok(speakerdesk_core::ipc::VoiceEmbedding {
+                model: policy().calibration.model,
+                clip: voice::ClipEmbedding {
+                    clean: true,
+                    vector: if average < 0.2 {
+                        vec![1., 0., 0.]
+                    } else {
+                        vec![0., 1., 0.]
+                    },
+                },
+            })
+        }
+    }
+    fn policy() -> Policy {
+        Policy {
+            separator_model: separation::MODEL.into(),
+            calibration: voice::Calibration::new(
+                voice::VoiceModel::new("test-model", "r1", "a".repeat(64), 3, 16000).unwrap(),
+                "synthetic-separation-test",
+                0.9,
+                0.1,
+                12,
+                12,
+                0.,
+                0.,
+                2,
+            )
+            .unwrap(),
+        }
+    }
+    fn fixture() -> (
+        tempfile::TempDir,
+        AppState,
+        Job,
+        Segment,
+        SeparatedAudio,
+        Model,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let app = AppState::open(root.path()).unwrap();
+        let job: Job = serde_json::from_value(json!({
+            "id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"sample","status":"ready","language":"en",
+            "duration":12.,"created":0.,"updated":0.,"document":{"provenance":{"kind":"local_inference"},
+                "speakers":{"speaker_0":"Ada","speaker_1":"Speaker 2"},"segments":[
+                    {"id":"a1","speaker":"speaker_0","start":0.,"end":2.,"text":"first","review":false},
+                    {"id":"a2","speaker":"speaker_0","start":2.,"end":4.,"text":"second","review":false},
+                    {"id":"b1","speaker":"speaker_1","start":4.,"end":6.,"text":"third","review":false},
+                    {"id":"b2","speaker":"speaker_1","start":6.,"end":8.,"text":"fourth","review":false},
+                    {"id":"mix","speaker":"multiple_speakers","start":8.,"end":12.,"text":"mixed originals","audio_revision":0,
+                        "speaker_activity":{"audio_revision":0,"observed_end_sample":192000,"regions":[{"start_sample":128000,"end_sample":192000,"speakers":["speaker_0","speaker_1"]}]}}
+                ]},"speaker_assignments":{"speaker_0":{"person_id":"ada","name":"Ada","source":"manual","confirmed":true}}
+        })).unwrap();
+        let folder = root.path().join(job.id.as_str());
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut writer = audio::RecordingWriter::create(folder.join("audio.wav")).unwrap();
+        writer.write_samples(&vec![0.1; 64000]).unwrap();
+        writer.write_samples(&vec![0.25; 64000]).unwrap();
+        writer.write_samples(&vec![0.3; 64000]).unwrap();
+        drop(writer);
+        let source = job
+            .document
+            .as_ref()
+            .unwrap()
+            .segments
+            .last()
+            .unwrap()
+            .clone();
+        let audio = SeparatedAudio {
+            model: separation::MODEL.into(),
+            channels: [vec![0.25; 64000], vec![0.1; 64000]],
+        };
+        app.insert_job(job.clone());
+        (
+            root,
+            app,
+            job,
+            source,
+            audio,
+            Model {
+                qualified: true,
+                calls: AtomicUsize::new(0),
+            },
+        )
+    }
+    fn complete(app: &AppState, model: &Model, state: &mut Identity, audio: &SeparatedAudio) {
+        loop {
+            let (job, snapshot) = {
+                let store = app.store();
+                (
+                    store.get(&state.original.id, false).unwrap().unwrap(),
+                    Snapshot::load(&store, model).unwrap(),
+                )
+            };
+            let before = model.calls.load(Ordering::SeqCst);
+            if !state
+                .step(
+                    model,
+                    app.data_dir(),
+                    &CancellationToken::new(),
+                    &job,
+                    &snapshot,
+                    audio,
+                )
+                .unwrap()
+            {
+                break;
+            }
+            assert_eq!(
+                model.calls.load(Ordering::SeqCst),
+                before + 1,
+                "one embedding per scheduling step"
+            );
+        }
+    }
+    fn accepted(job: &mut Job, source: &Segment) {
+        let source_key = separation::source_key(job, source);
+        let voices = std::array::from_fn(|channel| separation::CandidateVoice {
+            text: format!("voice {channel}"),
+            language: "en".into(),
+            review: false,
+            transcription_review: None,
+        });
+        job.document
+            .as_mut()
+            .unwrap()
+            .segments
+            .iter_mut()
+            .find(|row| row.id == source.id)
+            .unwrap()
+            .separation_candidate = Some(Box::new(separation::Candidate {
+            id: EPISODE.into(),
+            source_key,
+            original: Box::new(source.clone()),
+            voices,
+            model: separation::MODEL.into(),
+            speech_ranges: Default::default(),
+        }));
+        separation::accept(job, &source.id, EPISODE).unwrap();
+    }
+    fn rows(job: &Job) -> Vec<&Segment> {
+        job.document
+            .as_ref()
+            .unwrap()
+            .segments
+            .iter()
+            .filter(|r| r.separation.is_some())
+            .collect()
+    }
+
+    #[test]
+    fn association_is_acoustic_and_keeps_existing_manual_people_and_restore() {
+        let (_root, app, job, source, audio, model) = fixture();
+        let profiles_before = app.store().voice_profiles().unwrap();
+        let mut accepted_job = job.clone();
+        accepted(&mut accepted_job, &source);
+        app.insert_job(accepted_job.clone());
+        let mut state = Identity::begin(
+            &model,
+            &mut app.store(),
+            &accepted_job,
+            &source,
+            EPISODE,
+            &audio,
+            &[vec![(0, 64000)], vec![(0, 64000)]],
+        )
+        .unwrap()
+        .unwrap();
+        complete(&app, &model, &mut state, &audio);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 6);
+        let snapshot = Snapshot::load(&app.store(), &model).unwrap();
+        let mut current = app.store().get(&job.id, false).unwrap().unwrap();
+        current.name = "unrelated renamed meeting".into();
+        current.revision += 7;
+        current.document.as_mut().unwrap().segments[0].text = "retained human words".into();
+        let manual = current.extra["speaker_assignments"]["speaker_0"].clone();
+        assert!(state.apply(&mut current, &snapshot));
+        assert_eq!(
+            rows(&current)
+                .iter()
+                .map(|r| r.speaker.as_str())
+                .collect::<Vec<_>>(),
+            vec!["speaker_1", "speaker_0"]
+        );
+        assert_eq!(current.extra["speaker_assignments"]["speaker_0"], manual);
+        assert_eq!(current.name, "unrelated renamed meeting");
+        assert_eq!(
+            current.document.as_ref().unwrap().segments[0].text,
+            "retained human words"
+        );
+        assert_eq!(app.store().voice_profiles().unwrap(), profiles_before);
+        separation::restore(&mut current, EPISODE).unwrap();
+        assert_eq!(
+            current
+                .document
+                .as_ref()
+                .unwrap()
+                .segments
+                .last()
+                .unwrap()
+                .text,
+            "mixed originals"
+        );
+    }
+
+    #[test]
+    fn pending_identity_cannot_override_source_edits_preference_reset_or_accepted_corrections() {
+        for mode in ["speaker", "bounds", "source", "off_on", "row_edit"] {
+            let (_root, app, job, source, audio, model) = fixture();
+            let mut accepted_job = job.clone();
+            accepted(&mut accepted_job, &source);
+            app.insert_job(accepted_job.clone());
+            let mut state = Identity::begin(
+                &model,
+                &mut app.store(),
+                &accepted_job,
+                &source,
+                EPISODE,
+                &audio,
+                &[vec![(0, 64000)], vec![(0, 64000)]],
+            )
+            .unwrap()
+            .unwrap();
+            complete(&app, &model, &mut state, &audio);
+            if mode == "off_on" {
+                app.store().set_recognition(false).unwrap();
+                app.store().set_recognition(true).unwrap();
+            }
+            let snapshot = Snapshot::load(&app.store(), &model).unwrap();
+            let mut current = app.store().get(&job.id, false).unwrap().unwrap();
+            match mode {
+                "speaker" => {
+                    current
+                        .document
+                        .as_mut()
+                        .unwrap()
+                        .speakers
+                        .insert("speaker_0".into(), "Manual change".into());
+                }
+                "bounds" => {
+                    current.document.as_mut().unwrap().segments[0].start = 0.5;
+                }
+                "source" => {
+                    current.source_file = Some("changed.wav".into());
+                }
+                _ => {}
+            }
+            if mode == "row_edit" {
+                let row = current
+                    .document
+                    .as_mut()
+                    .unwrap()
+                    .segments
+                    .iter_mut()
+                    .find(|r| r.separation.as_ref().is_some_and(|v| v.channel == 0))
+                    .unwrap();
+                row.speaker = "speaker_0".into();
+                row.text = "human words".into();
+                row.protected_fields = Some(vec!["speaker".into(), "text".into()]);
+            }
+            state.apply(&mut current, &snapshot);
+            if mode == "row_edit" {
+                assert_eq!(rows(&current)[0].text, "human words");
+                assert_eq!(rows(&current)[0].speaker, "speaker_0");
+                assert_eq!(
+                    current.extra["voice_checks"][state.check_key(0)]["status"],
+                    "cancelled"
+                );
+            } else {
+                assert!(
+                    rows(&current).iter().all(|row| row.speaker == "unassigned"),
+                    "{mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn absent_separated_calibration_consumes_no_model_work_or_identity_check() {
+        let (_root, app, job, source, audio, mut model) = fixture();
+        let mut job = job;
+        accepted(&mut job, &source);
+        app.insert_job(job.clone());
+        model.qualified = false;
+        assert!(
+            Identity::begin(
+                &model,
+                &mut app.store(),
+                &job,
+                &source,
+                EPISODE,
+                &audio,
+                &[vec![(0, 64000)], vec![(0, 64000)]]
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !app.store()
+                .get(&job.id, false)
+                .unwrap()
+                .unwrap()
+                .extra
+                .contains_key("voice_checks")
+        );
+    }
+
+    #[test]
+    fn one_consented_profile_can_match_but_forget_replace_and_interrupt_win() {
+        for mode in ["match", "forget", "replace", "interrupt"] {
+            let (_root, app, mut job, source, mut audio, model) = fixture();
+            job.document
+                .as_mut()
+                .unwrap()
+                .segments
+                .retain(|row| row.id == source.id);
+            app.insert_job(job.clone());
+            let person = app
+                .store()
+                .edit_person(|people| {
+                    let person = people.create_with_id("Lin", 0., "lin").unwrap();
+                    Ok::<_, StoreError>((person.clone(), person))
+                })
+                .unwrap();
+            let profile = VoiceProfile {
+                person_id: person.id.clone(),
+                version: "v1".into(),
+                enrolled_at: 0.,
+                model: policy().calibration.model,
+                centroid: vec![1., 0., 0.],
+                clips: Vec::new(),
+                consent: EXPLICIT_REMEMBER_VOICE.into(),
+            };
+            let generation = app.store().voice_generation(&person.id).unwrap().unwrap();
+            assert!(
+                app.store()
+                    .publish_voice(&job.id, generation, &profile, |_| Ok::<_, StoreError>(true))
+                    .unwrap()
+            );
+            // Channel B has no compatible known voice; A must still be useful.
+            audio.channels.swap(0, 1);
+            let mut accepted_job = job.clone();
+            accepted(&mut accepted_job, &source);
+            app.insert_job(accepted_job.clone());
+            let mut state = Identity::begin(
+                &model,
+                &mut app.store(),
+                &accepted_job,
+                &source,
+                EPISODE,
+                &audio,
+                &[vec![(0, 64000)], vec![(0, 64000)]],
+            )
+            .unwrap()
+            .unwrap();
+            complete(&app, &model, &mut state, &audio);
+            match mode {
+                "forget" => app.store().forget_voice(&person.id).unwrap(),
+                "replace" => {
+                    let mut replacement = profile.clone();
+                    replacement.version = "v2".into();
+                    let generation = app.store().voice_generation(&person.id).unwrap().unwrap();
+                    assert!(
+                        app.store()
+                            .publish_voice(
+                                &job.id,
+                                generation,
+                                &replacement,
+                                |_| Ok::<_, StoreError>(true)
+                            )
+                            .unwrap()
+                    );
+                }
+                _ => {}
+            }
+            let profiles_before = app.store().voice_profiles().unwrap();
+            let snapshot = Snapshot::load(&app.store(), &model).unwrap();
+            let mut current = app.store().get(&job.id, false).unwrap().unwrap();
+            if mode == "interrupt" {
+                state.interrupt(&mut current);
+                current.extra["voice_checks"][state.check_key(1)] =
+                    json!({"id":"newer-check","status":"checking"});
+                state.interrupt(&mut current);
+            }
+            state.apply(&mut current, &snapshot);
+            if mode == "match" {
+                assert_eq!(rows(&current)[0].speaker, state.check_key(0));
+                assert_eq!(rows(&current)[1].speaker, "unassigned");
+                assert_eq!(
+                    current.document.as_ref().unwrap().speakers[&state.check_key(0)],
+                    "Lin"
+                );
+                assert_eq!(
+                    current.extra["speaker_assignments"][state.check_key(0)]["confirmed"],
+                    false
+                );
+            } else {
+                assert!(
+                    rows(&current).iter().all(|row| row.speaker == "unassigned"),
+                    "{mode}"
+                );
+                if mode == "interrupt" {
+                    assert_eq!(
+                        current.extra["voice_checks"][state.check_key(1)]["id"],
+                        "newer-check"
+                    );
+                }
+            }
+            assert_eq!(app.store().voice_profiles().unwrap(), profiles_before);
+            assert_eq!(
+                app.store().people().unwrap().get("lin").unwrap().name,
+                "Lin"
+            );
+        }
     }
 }

@@ -13,9 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use unicode_general_category::get_general_category;
 
-use crate::timing_policy::{
-    FUNCTIONAL_POLICY_ID, LEGACY_UNIT_POLICY_ID, NORMALIZATION_POLICY_ID, TIMING_UNIT_POLICY_ID,
-};
+use crate::timing_policy::{FUNCTIONAL_POLICY_ID, LEGACY_UNIT_POLICY_ID, TIMING_UNIT_POLICY_ID};
 
 /// Reading-turn sample rate from `reading_turns.py`.
 pub const RATE: i64 = 16_000;
@@ -850,7 +848,7 @@ fn behavior_valid(evidence: &Behavior<'_>, installed_provider_identity: Option<&
         || evidence
             .frame_calibration_id
             .is_some_and(|frame| Some(frame) != calibration)
-        || evidence.normalization_policy_id != Some(NORMALIZATION_POLICY_ID)
+        || evidence.normalization_policy_id != Some(descriptor.normalization)
     {
         return false;
     }
@@ -1398,7 +1396,9 @@ fn frame_index(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timing_policy::{LEGACY_UNIT_POLICY_ID, PROVIDER_ID, TIMING_UNIT_POLICY_ID};
+    use crate::timing_policy::{
+        LEGACY_UNIT_POLICY_ID, NORMALIZATION_POLICY_ID, PROVIDER_ID, TIMING_UNIT_POLICY_ID,
+    };
 
     fn fixture_text() -> String {
         "  go go café \u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}  next end  ".to_string()
@@ -1723,8 +1723,8 @@ mod tests {
 
     #[test]
     fn timing_rejects_crossed_backend_tuples_and_retains_legacy_mac() {
-        use crate::timing_policy::{MAC, WINDOWS};
-        for descriptor in [&MAC, &WINDOWS] {
+        use crate::timing_policy::{MAC, NANO, WINDOWS};
+        for descriptor in [&MAC, &NANO, &WINDOWS] {
             let mut row = english_row();
             let evidence = row.reading_word_evidence.as_mut().unwrap();
             evidence.model_sha256 = descriptor.model_sha256.into();
@@ -1733,7 +1733,7 @@ mod tests {
             evidence.provider_id = Some(descriptor.provider_id.into());
             evidence.provider_identity_sha256 = Some(descriptor.provider_identity_sha256.into());
             evidence.timing_unit_policy_id = Some(TIMING_UNIT_POLICY_ID.into());
-            evidence.normalization_policy_id = Some(NORMALIZATION_POLICY_ID.into());
+            evidence.normalization_policy_id = Some(descriptor.normalization.into());
             row.installed_provider_identity = Some(descriptor.provider_identity_sha256.into());
             assert!(!project_turns(&row).is_empty());
             let other = if descriptor == &MAC { &WINDOWS } else { &MAC };

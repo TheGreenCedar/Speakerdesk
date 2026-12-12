@@ -1,9 +1,14 @@
 #[cfg(any(windows, test))]
+mod diagnostics;
+#[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod output;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod protocol;
+#[cfg(test)]
+#[allow(dead_code)]
+mod replay;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]

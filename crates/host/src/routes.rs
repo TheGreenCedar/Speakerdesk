@@ -37,13 +37,16 @@ use crate::admission::{Activity, Admission as UpdateAdmission};
 use crate::http::{security_headers, token_header};
 use crate::worker::JobWorker;
 
+mod dictate;
 mod import_progress;
 mod imports;
+mod notes;
 pub use imports::{AudioPrep, WavPrepare};
 pub(crate) mod refinement;
 mod retry;
 pub(crate) mod separation;
 pub(crate) mod separation_identity;
+mod speakers;
 
 const NOT_FOUND: &str = "The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.";
 const CONFIG_NOTE: &str = "Model execution is checked when inference starts. Configuration is not proof of working inference.";
@@ -136,14 +139,7 @@ pub trait ApplicationModels: Send + Sync {
         pcm: &[f32],
         language: &str,
         cancellation: &CancellationToken,
-    ) -> Result<
-        (
-            speakerdesk_core::ipc::SeparatedAudio,
-            [speakerdesk_core::separation::CandidateVoice; 2],
-            [Vec<(usize, usize)>; 2],
-        ),
-        String,
-    > {
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices, String> {
         self.separate_passage(pcm, language, cancellation)
             .map(|(audio, voices)| (audio, voices, std::array::from_fn(|_| Vec::new())))
     }
@@ -417,9 +413,12 @@ impl AppState {
             .iter()
             .any(|report| {
                 report.ok
-                    && [speakerdesk_core::timing_policy::MAC, speakerdesk_core::timing_policy::WINDOWS]
-                        .iter()
-                        .any(|provider| report.model == provider.checkpoint)
+                    && [
+                        speakerdesk_core::timing_policy::NANO,
+                        speakerdesk_core::timing_policy::WINDOWS,
+                    ]
+                    .iter()
+                    .any(|provider| report.model == provider.checkpoint)
             })
     }
 
@@ -554,6 +553,7 @@ fn begin_operation(
         id: job.id.clone(),
         generation,
         cancellation,
+        voice_watches: Default::default(),
         parent: None,
     })
 }
@@ -587,7 +587,9 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::meeting::routes())
         .merge(crate::native::routes())
         .merge(crate::native_updates::routes())
+        .merge(notes::routes())
         .route("/api/config", get(config))
+        .route("/api/dictate", post(dictate::transcribe))
         .route("/api/jobs", get(list_jobs).post(imports::upload))
         .route("/api/jobs/{jid}", get(job_detail).delete(delete_job))
         .route("/api/jobs/{jid}/transcript", put(save_transcript))
@@ -595,6 +597,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/jobs/{jid}/export/{kind}", get(export_job))
         .route("/api/jobs/{jid}/run", post(imports::run))
         .route("/api/jobs/{jid}/retry", post(retry::retry_passage))
+        .route("/api/jobs/{jid}/speakers/retry", post(speakers::retry))
         .route("/api/jobs/{jid}/separation", post(separation::begin))
         .route(
             "/api/jobs/{jid}/separation/{episode}/accept",
@@ -689,9 +692,7 @@ async fn config(State(app): State<AppState>) -> Response {
         Json(json!({
             "languages": language_choices(),
             "default_language": default_language,
-            "theme": app.store().preference("theme").ok().flatten()
-                .filter(|theme| matches!(theme.as_str(), "system" | "light" | "dark"))
-                .unwrap_or_else(|| "system".into()),
+            "theme": crate::native::stored_theme(&app),
             "readiness": readiness_json(&issues, app.automatic_language_ready(), app.alignment_ready()),
             "decoder": if cfg!(target_os = "macos") { "Symphonia and macOS AudioToolbox" } else { "Symphonia" },
         }))
@@ -1138,6 +1139,7 @@ pub(crate) struct OperationGuard {
     id: JobId,
     generation: u64,
     pub(crate) cancellation: CancellationToken,
+    pub(crate) voice_watches: crate::people_routes::VoiceWatches,
     // A child scope holds registration alive but never unregisters its owner.
     parent: Option<Arc<OperationGuard>>,
 }
@@ -1149,6 +1151,7 @@ impl OperationGuard {
             id: self.id.clone(),
             generation: self.generation,
             cancellation: self.cancellation.child_token(),
+            voice_watches: self.voice_watches.clone(),
             parent: Some(self.clone()),
         })
     }
@@ -1492,6 +1495,14 @@ fn random_hex(bytes: usize) -> Result<String, StoreError> {
         hex.push(HEX[(byte & 0x0f) as usize] as char);
     }
     Ok(hex)
+}
+
+// Do not replace or automatically insert words on a malformed decoder success.
+fn readable_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+        && !text
+            .chars()
+            .any(|c| c == char::REPLACEMENT_CHARACTER || (c.is_control() && !c.is_whitespace()))
 }
 
 pub(crate) async fn blocking(work: impl FnOnce() -> Response + Send + 'static) -> Response {
@@ -2337,8 +2348,37 @@ mod tests {
         );
         let html = index.text().await.unwrap();
         assert!(html.contains("id=\"editor\""));
+        assert!(html.contains(concat!(
+            "id=\"app-version\">",
+            env!("CARGO_PKG_VERSION"),
+            "<"
+        )));
         assert!(html.contains(state.token()));
         assert!(!html.contains("{{token}}"));
+        for (theme, status) in [
+            ("dark", 200),
+            ("canopy:light", 200),
+            ("bad:light", 400),
+            ("cave:dark\"", 400),
+        ] {
+            let response = running
+                .authed(running.client.patch(running.url("/api/preferences")))
+                .json(&json!({"theme":theme}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+        let reopened = running
+            .client
+            .get(running.url("/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(reopened.contains("data-host-theme=\"canopy:light\""));
         let script = running
             .client
             .get(running.url("/static/app.js"))
@@ -2382,7 +2422,9 @@ mod tests {
         let clips: Value = clips.json().await.unwrap();
         assert_eq!(clips["revision"], 7);
         assert_eq!(clips["status"], "unavailable");
-        assert!(clips["message"].as_str().unwrap().contains("qualified"));
+        assert_eq!(clips["readiness_code"], "runtime_unqualified");
+        assert_eq!(clips["next_action"], "models");
+        assert!(clips["message"].as_str().unwrap().contains("model setup"));
         assert_eq!(clips["clips"], json!([]));
         assert_eq!(clips["recommended_ids"], json!([]));
         assert_eq!(clips["minimum_clips"], 2);

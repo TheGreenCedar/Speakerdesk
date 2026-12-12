@@ -32,7 +32,9 @@ test('saved changed row defers replacement until focus leaves without replacing 
   const host=f.document.getElementById('segments'),card=host.children[0],neighbor=host.children[1],text=card.querySelector('textarea');text.focus();text.setSelectionRange(2,2);
   f.run("doc=structuredClone(doc);doc.segments[0].text='New returned words';doc.segments[0].end=12;renderSegments()");
   assert.ok(host.children[0]===card);assert.equal(text.value,'Words 0');assert.equal(text.selectionStart,2);assert.ok(host.children[1]===neighbor);
-  text.blur();card.dispatchEvent(new f.context.Event('focusout'));await Promise.resolve();
+  text.blur();card.dispatchEvent({type:'focusout',relatedTarget:card.querySelector('.remove-segment')});await Promise.resolve();
+  assert.ok(host.children[0]===card,'A click inside the passage must reach the button that was pressed');
+  card.dispatchEvent(new f.context.Event('focusout'));await Promise.resolve();
   assert.equal(host.children[0].querySelector('textarea').value,'New returned words');assert.ok(host.children[1]===neighbor);
 });
 

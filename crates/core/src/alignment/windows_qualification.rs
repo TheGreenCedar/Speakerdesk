@@ -325,8 +325,10 @@ fn native_windows_scores_preserve_frozen_supplied_text_behavior() {
         );
         assert_eq!(bytes.len(), case["samples"].as_u64().unwrap() as usize * 4);
         let pcm: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         assert!(pcm.iter().all(|value| value.is_finite()));
         let text = case["text"].as_str().unwrap();

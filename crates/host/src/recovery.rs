@@ -40,10 +40,10 @@ pub struct RecoveryStore {
 impl RecoveryStore {
     pub fn open(storage: &Path) -> std::io::Result<Self> {
         let root = storage.join("draft-recovery");
-        if let Ok(metadata) = fs::symlink_metadata(&root) {
-            if metadata.is_symlink() || !metadata.is_dir() {
-                return Err(invalid());
-            }
+        if let Ok(metadata) = fs::symlink_metadata(&root)
+            && (metadata.is_symlink() || !metadata.is_dir())
+        {
+            return Err(invalid());
         }
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
@@ -234,10 +234,10 @@ impl RecoveryStore {
             if let Some(id) = filename
                 .to_str()
                 .and_then(|name| name.strip_suffix(".json"))
+                && valid_id(id)
+                && id.ends_with(job)
             {
-                if valid_id(id) && id.ends_with(job) {
-                    self.discard_unlocked(id)?;
-                }
+                self.discard_unlocked(id)?;
             }
         }
         // Windows reads remain fenced by the write-through tombstone if deleted names reappear.

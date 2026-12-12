@@ -1,6 +1,6 @@
 # Architecture
 
-Speakerdesk is one executable that runs in three modes, plus a platform capture helper. The application is released for Apple Silicon macOS and [Windows x64](https://github.com/TheGreenCedar/Speakerdesk/releases/tag/v0.7.7). Windows qualification covers the available AMD PC; see [Windows qualification](../experiments/windows/README.md) for evidence and remaining limits. See [ADR-0001](adr/0001-rust-core-inference-child.md) for why inference lives in a separate process.
+Speakerdesk is one executable that runs in three modes, plus a platform capture helper. The application is released for Apple Silicon macOS and [Windows x64](https://rootandruntime.com/software/speakerdesk). Windows qualification covers the available AMD PC; see [Windows qualification](../experiments/windows/README.md) for evidence and remaining limits. See [ADR-0001](adr/0001-rust-core-inference-child.md) for why inference lives in a separate process.
 
 For feature entry points, targeted checks and debugging paths, start with
 [Maintaining Speakerdesk](maintaining.md).
@@ -18,7 +18,7 @@ Storage defaults to the app data directory (`SPEAKERDESK_HOME` overrides); `SPEA
 
 - `speakerdesk-core`: domain types and product rules, with no I/O to models or Metal. Holds the document, edit, import, live, language, speech, timing/alignment, review, export, people and voice rules, plus the store, IPC payloads, `messages` and `security`.
 - `speakerdesk-host`: the axum process. It runs routes, the inference supervisor (`inference.rs`), capture transport/writer/processing, admission, setup and workers. The `fixtures` feature builds `speakerdesk-dev` and `inference-fixture` for tests.
-- `speakerdesk-models`: the inference child. On macOS it runs Silero, Nemotron (Sortformer), Cohere, Whisper language scoring, CTC timing and MossFormer separation with mlx-rs, and ReDimNet through Core ML. Windows native model adapters sit beside their Mac counterparts and use the pinned Windows ML/ONNX Runtime distribution with DirectML through the same dispatcher and IPC server. Linux remains a protocol stub. [Windows qualification](../experiments/windows/README.md) records platform evidence and remaining limits.
+- `speakerdesk-models`: the inference child. On macOS it runs Silero, Nemotron (Sortformer), Cohere Transcribe 2 Nano with word timing, Whisper language scoring and MossFormer separation with mlx-rs, and ReDimNet through Core ML. Windows native model adapters sit beside their Mac counterparts and use the pinned Windows ML/ONNX Runtime distribution with DirectML through the same dispatcher and IPC server. Linux remains a protocol stub. [Windows qualification](../experiments/windows/README.md) records platform evidence and remaining limits.
 - `speakerdesk-echo`: buffering and reference clock for the pinned native WebRTC AEC3 + LocalVQE CPU library (`desktop/capture/echo`, built by `scripts/setup_echo.py`).
 - `xtask`: bundle verification, Python-sidecar checks and the native model comparison probe (`cargo xtask --help`).
 
@@ -31,8 +31,9 @@ The editor frontend lives in `speakerdesk/static/` and `speakerdesk/templates/` 
 - The parent owns cancellation and the child's lifecycle. Control stays responsive while inference runs. Termination is a bounded fallback, followed by reaping and generation invalidation, so old session handles cannot survive a restart.
 - Offline diarization uses the same open/feed/close sessions as live capture. The child never reads files and has no whole-recording request.
 - Diarization turns use absolute sample coordinates.
-- CTC scores carry audio length, valid frame count, frame hop/origin, explicit column IDs, model identity and vocabulary digest. Core owns the supplied-text alignment; model output never replaces Cohere's transcript text.
-- `timing_policy.rs` binds each known score model to its provider and qualification. Alignment, continuation and export validate that same tuple. Qualification is attached only after valid acoustic scores; the Windows provider has functional timing provenance and does not inherit the Mac English accuracy calibration.
+- On macOS the child owns both Nano tokenizers. `AlignText` supplies the original transcript and crop. `TimedText` returns only UTF-16 and sample ranges. Core validates every range against the original text and crop, leaves missing evidence unresolved and matches adjacent windows by exact shared words and time. Setup verifies one Nano checkpoint for both operations.
+- On Windows, CTC scores carry audio length, valid frame count, frame hop/origin, explicit column IDs, model identity and vocabulary digest. Core owns the supplied-text alignment; model output never replaces Cohere's transcript text.
+- `timing_policy.rs` binds each known score model to its provider and qualification. Alignment, continuation and export validate that same tuple. Neither current provider inherits the older English calibration. Existing recordings keep their original timing identities.
 - Numerical comparisons must identify the native MLX runtime and Metal library, not just the MLX version. The build pins the macOS 15 MLX 0.32.2 archive in `scripts/fetch_mlx_runtime.sh`, and `vendor/mlx-sys` patches the build to link it (see `vendor/mlx-sys/SPEAKERDESK.md`).
 
 Windows native loading is owned by `models/src/windows_runtime.rs`. Runtime DLL
@@ -87,6 +88,18 @@ skip unchanged snapshots. Normal close freezes the editor, captures its exact
 state, and waits for durable acknowledgement before shutdown; a failed or timed-out
 copy leaves the window open. A crash can recover only the last durable snapshot.
 
+## Notes and short dictation
+
+Schema 5 adds notes beside jobs in the same database. A note owns text, optional links to recording sample positions at 16 kHz and an optional pending dictation. Writes check the prior revision. Retrying an identical write after losing a response is safe. The existing recovery snapshot carries an independent note copy. Vocabulary is one local preference.
+
+The editor captures at most 24 seconds of mono PCM16 in memory and sends it to the authenticated loopback dictation route. The host uses the idle inference child and the same speech and language checks as single-voice audio. It creates no recording job or media file. A model still loading, a recording or conflicting work can prevent dictation. Notes remain editable.
+
+The desktop stores one physical key combination in `dictation-shortcut` in the app data folder. The note editor handles it locally until the user enables the system shortcut. Then the shell routes each hold once, to the focused note or to another app, and retains that choice through release. An active replacement must register and save before the old key is released. The Edit menu and Dictation share one registration, cleared on quit.
+
+A focused local editor can request registration or a fixed permission action through title events. Permission checks read OS status without starting capture. Only a user action requests microphone access or opens the corresponding settings.
+
+Only an OS shortcut captures a destination outside the editor. The native shell keeps the OS field identity and selection, checks the local page and session, and consumes the destination once. The page signals readiness through a fixed title without any words in it. The shell rechecks focus, selection and length before writing directly. Another app can change state between the last check and the write. See [product behavior](product-behavior.md#notes-and-dictation) for supported controls and recovery.
+
 ## Imports
 
 The host lifecycle lives in `host/src/routes/imports.rs`: upload staging, audio
@@ -107,6 +120,10 @@ Import and live decoding share language-context selection, passage-local failure
 rules and saved-accuracy eligibility. Imports capture language mode and acoustic
 ownership when publishing rows. Legacy unambiguous import metadata is repaired at
 the start of a requested accuracy operation; reads and exports remain passive.
+
+A failed speaker model can leave a usable import. The first checkpoint always has at least an unassigned track. The speaker-only retry checks the operation and revision before applying observations. It neither transcribes the audio again nor takes a name from a manually added track.
+
+On Mac, seven or more observed channels can trigger a second, windowed pass. It compares eligible solo samples across 20-second sections with up to four seconds of context per side. A replacement needs 9–32 tracks with repeated observations and no simultaneous reuse. Insufficient evidence retains the original pass. Transient voice vectors never become profiles. For eligible saved meetings the same comparison runs after Ready and publishes only to an unchanged snapshot. Live name checks retain source coordinates for a later contradiction within that operation.
 
 ## Refinement and publication
 
@@ -161,6 +178,8 @@ inference remains serial.
 
 The recording worker also owns live voice recognition and separation under the same operation and cancellation token. It retains one auxiliary continuation and services pending live audio and controls between separation blocks and separated-transcription decoder steps, and between admission, language, timing and embedding requests. Models remain serial: encoder work, individual blocks and primary live ASR requests finish before yielding. Child session handles retain the full source window without chunk stitching; cancellation, close and generation invalidation release them. No additional inference worker runs concurrently.
 
+On Windows and macOS, crowded recordings can use repeated solo speech to link anonymous labels across 20-second windows within each input. Each pass uses a single verified ReDimNet2-B6 model. It keeps the existing labels when the evidence is insufficient. The temporary voice comparisons never enter the saved profile library.
+
 Recognition checks observed solo crops without waiting for an ongoing passage to close; enrollment still requires finalized clips. Separation generation saves a candidate and its bounded speech-admission ranges without replacing the original passage. Explicit acceptance starts separated attribution on the existing serial worker. It uses its own measured model policy, one speech-admitted query crop per channel, unchanged natural source clips and compatible consented profiles. Generated embedding views receive quantization headroom; original recordings, saved estimates and ASR input stay unchanged. Store locks do not span inference. Publication rechecks source ownership, reference audio, names, assignments, profiles, recognition preference and the accepted rows. New saved-voice assignments remain unconfirmed and never enroll a voice. Protected edits and stale generations win; accepted separated rows prevent a later live snapshot from restoring the original mixed row.
 
 ## Capture
@@ -185,7 +204,7 @@ the interruption even when playback repair succeeds.
 
 ## Model installation
 
-The parent owns installation (`host/src/setup.rs`, Mac pins in `host/src/model-artifacts.json` and `host/src/separation-artifact.json`, Windows pins shared with native loading in `models/src/windows-model-artifacts.json`). It holds an fs4 installer lock and an exclusive setup admission lease. Downloads are pinned and hash-checked. On Mac, timing and separation weights are prepared locally from their pinned source models. The child prepares weights only in each model's fixed private staging path. Publication is atomic and is followed by a parent-controlled child restart. Readiness comes from initializing the activated model identities. The installer never enrolls voices and never holds a SQLite transaction during I/O.
+The parent owns installation (`host/src/setup.rs`, Mac pins in `host/src/model-artifacts.json` and `host/src/separation-artifact.json`, Windows pins shared with native loading in `models/src/windows-model-artifacts.json`). It holds an fs4 installer lock and an exclusive setup admission lease. Downloads are pinned and hash-checked. On macOS, Nano supplies timing directly and only the separation weights need local preparation. Windows uses a separate timing model. The child prepares weights only in each model's fixed private staging path. Publication is atomic and is followed by a parent-controlled child restart. Readiness comes from initializing the activated model identities. The installer never enrolls voices and never holds a SQLite transaction during I/O.
 
 One required catalog includes overlapping voice separation on both platforms.
 The explicit model setup operation installs missing or invalid artifacts, reuses

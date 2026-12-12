@@ -14,13 +14,14 @@ const passageWidthObserver=new ResizeObserver(()=>{
   if(isLive() && followingLive && !host.contains(document.activeElement))pane.scrollTop=pane.scrollHeight;
   else if(anchor?.isConnected)pane.scrollTop+=anchor.getBoundingClientRect().top-before;
 });
-passageWidthObserver.observe(document.getElementById('transcript-pane'));
 function hasPassageDrafts() { return passageDrafts.size > 0; }
 // These maps belong to the selected meeting and are cleared on selection. A
 // replaced canonical ID must not hide its retained correction after Stop.
 function hasRecoverablePassageDrafts() { return recoverablePassageDrafts.size > 0; }
 function isPassageSaving(id,jid=selected?.id) { return passageSaveOperations.has(`${jid}:${id}`); }
-function hasPendingPassageSaves() { return Array.from(passageSaveOperations.values()).some(operation=>operation.jid===selected?.id); }
+function hasPendingPassageSaves(include=()=>true) {
+  return Array.from(passageSaveOperations.values()).some(op=>op.jid===selected?.id && include(op));
+}
 function renderPassageSaveState(card) {
   const busy=isPassageSaving(card.dataset.segmentId,card.dataset.meetingId);
   card.classList.toggle('passage-saving',busy);
@@ -61,7 +62,7 @@ function renderRefinementStatus() {
     $('refinement-toggle').textContent='Choose passage language';
   }
   const exceptions=(doc?.segments || []).filter(row=>!row.deleted && row.refinement_issue).length;
-  $('processing-summary').textContent=status==='unresolved' && selected?.refinement_error?'Processing interrupted':exceptions?`Processing · ${exceptions} passage ${exceptions===1?'exception':'exceptions'}`:['waiting','refining'].includes(status)?'Accuracy running…':'Processing & help';
+  $('processing-label').textContent=status==='unresolved' && selected?.refinement_error?'Processing interrupted':exceptions?`Processing · ${exceptions} passage ${exceptions===1?'exception':'exceptions'}`:['waiting','refining'].includes(status)?'Accuracy running…':'';
   if(status==='unresolved' && selected?.refinement_error)$('processing-details').open=true;
 }
 async function toggleRefinement() {
@@ -100,7 +101,7 @@ function liveCard(segment) {
   const badge=node('span',reviewed?'Words reviewed':({provisional:'Provisional',refined:'Refined',unresolved:'Needs review',edited:'Edited'})[state] || state,'refinement-badge');
   badge.classList.toggle('routine-state',!reviewed && ['provisional','refined'].includes(state));
   badge.title=state==='provisional'?'Words may change with more context.':passageReviewReason(segment);
-  body.append(timing);top.append(identity);if(['edited'].includes(state) || reviewed)top.append(badge);body.append(top);
+  body.append(timing,avatar);top.append(identity);if(['edited'].includes(state) || reviewed)top.append(badge);body.append(top);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
     timing.setAttribute('aria-label',`Play separated passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
@@ -173,10 +174,10 @@ function liveCard(segment) {
   const details=node('details',undefined,'rolling-review');details.hidden=true;
   details.append(node('summary','Passage details'));appendPassageEvidence(details,segment);
   const detailName=node('button','Name / remember voice','text-button passage-name-control');detailName.type='button';
-  detailName.hidden=['unassigned','multiple_speakers'].includes(segment.speaker);
+  detailName.hidden=!isSpeakerTrack(segment.speaker);
   detailName.addEventListener('click',()=>{
     const track=card.dataset.speaker;
-    if(!['unassigned','multiple_speakers'].includes(track))nameSpeaker(track);
+    if(isSpeakerTrack(track))nameSpeaker(track);
   });details.append(detailName);
   const repair=node('div',undefined,'rolling-repair');
   if(languageBlockedPassage(segment) || (!isLive() && segment.refinement_issue))body.append(repair);else details.append(repair);
@@ -186,21 +187,22 @@ function liveCard(segment) {
   inspect.addEventListener('click',()=>{details.hidden=!details.hidden;details.open=!details.hidden;inspect.setAttribute('aria-expanded',String(details.open));});
   details.addEventListener('toggle',()=>{if(!details.open)details.hidden=true;inspect.setAttribute('aria-expanded',String(details.open));});
   const detailActions=node('div',undefined,'segment-actions');detailActions.append(inspect);top.append(detailActions);
-  const remove=node('button','Delete passage','segment-action remove-segment');remove.type='button';
+  const remove=node('button',undefined,'segment-action remove-segment');remove.append(icon('trash-2'));remove.type='button';
   remove.setAttribute('aria-label',`Delete passage at ${passageTime(segment.start)}`);remove.title='Delete this full passage; original audio is kept';
   remove.addEventListener('click',()=>removePassage(doc.segments.find(row=>row.id===segment.id) || segment));detailActions.append(remove);
-  const editDetails=node('button','Timing & speaker','segment-action');editDetails.type='button';editDetails.classList.add('saved-passage-details');editDetails.hidden=!!isLive();
+  const editDetails=node('button',undefined,'segment-action');editDetails.append(icon('clock'));
+  editDetails.title='Timing and speaker';editDetails.setAttribute('aria-label','Timing and speaker');editDetails.type='button';editDetails.classList.add('saved-passage-details');editDetails.hidden=!!isLive();
   editDetails.addEventListener('click',()=>{
     if(hasPassageDrafts() || hasPendingPassageSaves()){notice('Save or discard passage corrections before changing timing or speaker.',true);return;}
     const current=doc.segments.find(row=>row.id===segment.id);if(!current)return;
     showInspector(current,card,true,()=>!isLive() && !hasPassageDrafts() && !hasPendingPassageSaves(),changes=>savePassageDetails(current,changes));
-    const label=node('label','Speaker','segment-detail-field'),speaker=node('select');speakerOptions(speaker,current.speaker);speaker.setAttribute('aria-label','Passage speaker');
+    const label=node('label','Speaker for this passage only','segment-detail-field'),speaker=node('select');speakerOptions(speaker,current.speaker);speaker.setAttribute('aria-label','Passage speaker');
     speaker.addEventListener('change',()=>{speaker.disabled=true;savePassageDetails(current,{speaker:speaker.value}).catch(error=>notice(error.message,true)).finally(()=>{speaker.disabled=false;});});label.append(speaker);$('segment-details').append(label);
   });detailActions.append(editDetails);
   appendPassageHistory(details,segment);
   body.append(details);
   appendPassageSeparation(body,segment);
-  card.append(avatar,body);refreshReadingTurnView(card,segment);renderPassageSaveState(card);return card;
+  card.append(body);refreshReadingTurnView(card,segment);renderPassageSaveState(card);return card;
 }
 // Canonical IDs own machine words. A replaced local correction remains available
 // in its own region, never as a second provisional copy of the same audio.
@@ -244,7 +246,7 @@ function renderLiveSegments() {
   const follow=isLive() && followingLive && !focused,paneTop=pane.getBoundingClientRect().top;
   const anchor=follow?null:active?.closest('.segment') || Array.from(host.children).find(card=>card.dataset.start && card.getBoundingClientRect().bottom>paneTop);
   const anchorTime=anchor?Number(anchor.dataset.start):null,offset=anchor?(active || anchor).getBoundingClientRect().top-paneTop:0;
-  const existing=new Map(Array.from(host.children).map(card=>[card.dataset.segmentId,card]));
+  const existing=new Map(Array.from(host.children).filter(card=>card.classList.contains('rolling-segment') && card.dataset.meetingId===selected.id).map(card=>[card.dataset.segmentId,card]));
   const query=$('search').value.toLowerCase();let cursor=host.firstChild,pending=0,visible=0;
   const rows=livePassageRows();
   const retained=new Set();
@@ -265,7 +267,7 @@ function renderLiveSegments() {
     refreshReadingTurnView(card,segment);
     refreshPassageSeparation(card,segment);
     refreshSpeakerRecognition(card,segment);
-    card.querySelector('.passage-name-control').hidden=['unassigned','multiple_speakers'].includes(segment.speaker);
+    card.querySelector('.passage-name-control').hidden=!isSpeakerTrack(segment.speaker);
     refreshStoppedPassageRepair(card,segment,uiSignature);
     card.querySelector('.seek').disabled=!!isLive();
     card.querySelector('.saved-passage-details').hidden=!!isLive();
@@ -275,7 +277,7 @@ function renderLiveSegments() {
     let name=card.querySelector('.name-speaker');
     if(name && name.dataset.speaker!==segment.speaker){const next=speakerNameControl(segment.speaker);name.replaceWith(next);name=next;}
     const label=speakerLabel(segment.speaker);
-    if(name && name.textContent!==label){name.textContent=label;name.setAttribute('aria-label',segment.speaker==='unassigned'?label:`Name or remember voice for ${label}`);}
+    if(name && name.textContent!==label){name.textContent=label;name.setAttribute('aria-label',!isSpeakerTrack(segment.speaker)?label:`Name or remember voice for ${label}`);}
     updateSpeakerAvatar(card.querySelector('.speaker-avatar'),segment.speaker);
     card.classList.toggle('has-draft',!!draft);
     card.classList.toggle('has-new-words',!!draft && draft.revision!==segment.machine_revision);

@@ -154,3 +154,41 @@ test('native Command events stay uncancelled and dispatch only through the menu;
   assert.equal(await f.context.speakerdeskAction('new-meeting'),true);assert.equal(f.run('selected'),null);
   const repeat=app();assert.equal(repeat.key('n',{repeat:true}).defaultPrevented,true);await tick();assert.ok(repeat.run('selected'));
 });
+
+test('a downloaded update stays ready, and a blocked shutdown shows the cause',async()=>{
+  const f=app(),el=id=>f.document.getElementById(id);
+  f.status({id:2,state:'ready',version:'0.9.0',cancellable:true});await f.run('refreshUpdates()');
+  assert.equal(el('update-cancel').hidden,true);
+  assert.equal(el('update-install').hidden,false);
+  await f.run("dispatchAction('check-updates')");
+  assert.equal(f.calls.some(call=>call.body?.op==='check'),false);
+  assert.equal(el('setup').hidden,false);
+  f.status({id:2,state:'stopping',error:'Close the other window.',cancellable:true,reserved:true});
+  f.run('freezeForUpdate(true)');await f.run('refreshUpdates()');
+  assert.match(el('update-status').textContent,/Close the other window/);
+  assert.equal(el('update-cancel').hidden,false);
+  assert.equal(el('settings-close').disabled,true);
+});
+
+test('an update command refusal stays visible through a status poll and clears on retry',async()=>{
+  const f=app();f.status({id:1,state:'available',version:'0.9.0'});await f.run('refreshUpdates()');
+  const fetch=f.context.fetch;
+  f.context.fetch=async(url,options)=>options.method==='POST'?{ok:false,json:async()=>({error:'Processing a meeting.'})}:fetch(url,options);
+  await f.run("dispatchAction('download-update');");await f.run('refreshUpdates()');
+  assert.match(f.document.getElementById('update-error').textContent,/Processing a meeting/);
+  f.context.fetch=fetch;
+  await f.run("dispatchAction('download-update')");
+  assert.equal(f.document.getElementById('update-error').textContent,'');
+});
+
+test('a processing job blocks update download and install until the host reports idle',async()=>{
+  const f=app(),el=id=>f.document.getElementById(id);
+  for(const [state,action] of [['available','download'],['ready','install']]){
+    for(const busy of [true,false]){
+      f.status({id:4,state,version:'1.0.0',busy});await f.run('refreshUpdates()');
+      assert.equal(el('update-'+action).disabled,busy);
+      assert.equal(el('update-capture-note').hidden,!busy);
+      assert.equal(el('update-notice-action').disabled,busy);
+    }
+  }
+});

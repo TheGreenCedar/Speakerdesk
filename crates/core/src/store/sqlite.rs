@@ -4,6 +4,8 @@
 //! Other product fields (assignments, recovery, suggestions) live in `meeting`.
 //! Python `PRIVATE_FIELDS` live in `private` and are omitted from metadata reads.
 
+pub(super) mod notes;
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -659,10 +661,10 @@ fn recover_one(stored: StoredJob, active: &[&str]) -> Option<Job> {
             JobKind::Import => messages::IMPORT_INTERRUPTED.to_string(),
         };
         job.updated = unix_time();
-        if let Some(pause) = job.extra.get_mut("pause_flush") {
-            if pause["status"] == "pending" {
-                pause["status"] = Value::String("unavailable".into());
-            }
+        if let Some(pause) = job.extra.get_mut("pause_flush")
+            && pause["status"] == "pending"
+        {
+            pause["status"] = Value::String("unavailable".into());
         }
         changed = true;
     }

@@ -30,6 +30,20 @@ pub struct Output {
     broken: Arc<AtomicBool>,
 }
 impl Output {
+    #[cfg(test)]
+    pub fn test_queue(capacity: usize) -> (Self, mpsc::Receiver<Value>) {
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let (_, done) = mpsc::sync_channel(1);
+        (
+            Self {
+                sender: Some(sender),
+                done,
+                broken: Arc::new(AtomicBool::new(false)),
+            },
+            receiver,
+        )
+    }
+
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Value>(32);
         let (finished, done) = mpsc::sync_channel(1);
@@ -111,13 +125,7 @@ mod tests {
     use super::*;
     #[test]
     fn full_queue_retains_every_unsent_record_including_the_overflow_record() {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let (_finished, done) = mpsc::sync_channel(1);
-        let output = Output {
-            sender: Some(sender),
-            done,
-            broken: Arc::new(AtomicBool::new(false)),
-        };
+        let (output, receiver) = Output::test_queue(1);
         let failure = output
             .batch(VecDeque::from([
                 Value::from(1),

@@ -4,7 +4,7 @@
 //! uses acoustic cell identity and never writes normalized or matched spelling.
 use super::*;
 use crate::timing_policy::{
-    Descriptor, NORMALIZATION_POLICY_ID, TIMING_UNIT_POLICY_ID, UPSTREAM_NORMALIZATION_REVISION,
+    Descriptor, NANO, TIMING_UNIT_POLICY_ID, UPSTREAM_NORMALIZATION_REVISION,
 };
 use serde_json::json;
 use std::ops::Range;
@@ -12,8 +12,13 @@ use std::ops::Range;
 const MARGIN: i64 = 4_000;
 
 #[derive(PartialEq)]
+enum Token {
+    Ctc(i64),
+    Word(String),
+}
+#[derive(PartialEq)]
 struct Cell {
-    token: i64,
+    token: Token,
     start: i64,
     end: i64,
     chars: Range<usize>,
@@ -56,55 +61,83 @@ impl Context {
         let mut previous_frame = -1;
         let mut previous_start = 0;
         let mut previous_end = 0;
-        for c in result["characters"].as_array()? {
-            let a = usize::try_from(c["start_char"].as_u64()?).ok()?;
-            let b = usize::try_from(c["end_char"].as_u64()?).ok()?;
-            let frame = c["frame"].as_i64()?;
-            let score = c["log_probability"].as_f64()?;
-            let independent = c["independent_acoustic_timestamp"] != false;
-            let (status, start, end) = if independent {
-                (
-                    c["status"].as_str()?,
-                    c["start_sample"].as_i64()?,
-                    c["end_sample"].as_i64()?,
-                )
-            } else if c["text"] == " " && c["status"] == "not_independently_timed" {
-                // The adapter's Japanese prolonged-mark alias occupies a CTC
-                // separator cell, but cannot supply a word boundary by itself.
-                (
-                    c["acoustic_target_status"].as_str()?,
-                    c["target_cell_start_sample"].as_i64()?,
-                    c["target_cell_end_sample"].as_i64()?,
-                )
-            } else {
-                return None;
-            };
-            if a < previous_start
-                || b < previous_end
-                || b <= a
-                || b > raw.len()
-                || frame <= previous_frame
-                || !score.is_finite()
-                || !(-20. ..=0.).contains(&score)
-                || status != "aligned"
-                || c["raw_text"] != raw[a..b].iter().collect::<String>()
-                || start != request.start_sample.checked_add(frame.checked_mul(320)?)?
-                || end != start.checked_add(320)?
-                || start < request.start_sample
-                || end > request.end_sample
-            {
+        if descriptor == &NANO {
+            let units = timing::raw_units(&part.text, TIMING_UNIT_POLICY_ID).ok()?;
+            let words = result["words"].as_array()?;
+            if units.len() != words.len() {
                 return None;
             }
-            previous_frame = frame;
-            previous_start = a;
-            previous_end = b;
-            if independent && c["text"] != " " {
+            let mut previous = request.start_sample;
+            for (unit, word) in units.into_iter().zip(words) {
+                let start = word["start_sample"].as_i64()?;
+                let end = word["end_sample"].as_i64()?;
+                if start < previous
+                    || start >= end
+                    || end > request.end_sample
+                    || word["start_utf16"] != unit.start_utf16
+                    || word["end_utf16"] != unit.end_utf16
+                {
+                    return None;
+                }
+                previous = end;
                 cells.push(Cell {
-                    token: c["token_id"].as_i64()?,
+                    token: Token::Word(unit.text),
                     start,
                     end,
-                    chars: a..b,
+                    chars: unit.start_char..unit.end_char,
                 });
+            }
+        } else {
+            for c in result["characters"].as_array()? {
+                let a = usize::try_from(c["start_char"].as_u64()?).ok()?;
+                let b = usize::try_from(c["end_char"].as_u64()?).ok()?;
+                let frame = c["frame"].as_i64()?;
+                let score = c["log_probability"].as_f64()?;
+                let independent = c["independent_acoustic_timestamp"] != false;
+                let (status, start, end) = if independent {
+                    (
+                        c["status"].as_str()?,
+                        c["start_sample"].as_i64()?,
+                        c["end_sample"].as_i64()?,
+                    )
+                } else if c["text"] == " " && c["status"] == "not_independently_timed" {
+                    // The adapter's Japanese prolonged-mark alias occupies a CTC
+                    // separator cell, but cannot supply a word boundary by itself.
+                    (
+                        c["acoustic_target_status"].as_str()?,
+                        c["target_cell_start_sample"].as_i64()?,
+                        c["target_cell_end_sample"].as_i64()?,
+                    )
+                } else {
+                    return None;
+                };
+                if a < previous_start
+                    || b < previous_end
+                    || b <= a
+                    || b > raw.len()
+                    || frame <= previous_frame
+                    || !score.is_finite()
+                    || !(-20. ..=0.).contains(&score)
+                    || status != "aligned"
+                    || c["raw_text"] != raw[a..b].iter().collect::<String>()
+                    || start != request.start_sample.checked_add(frame.checked_mul(320)?)?
+                    || end != start.checked_add(320)?
+                    || start < request.start_sample
+                    || end > request.end_sample
+                {
+                    return None;
+                }
+                previous_frame = frame;
+                previous_start = a;
+                previous_end = b;
+                if independent && c["text"] != " " {
+                    cells.push(Cell {
+                        token: Token::Ctc(c["token_id"].as_i64()?),
+                        start,
+                        end,
+                        chars: a..b,
+                    });
+                }
             }
         }
         let mut words = Vec::new();
@@ -611,18 +644,26 @@ impl Refinement {
         let complete = assembly.words.iter().all(|w| w.start_sample.is_some());
         let descriptor = self.descriptor.expect("nonempty validated context plan");
         let calibration = descriptor.calibration_for_language(&language);
-        let alignment = json!({"raw_text":candidate.text,"text_sha256":sha256_hex(candidate.text.as_bytes()),
+        let mut alignment = json!({"raw_text":candidate.text,"text_sha256":sha256_hex(candidate.text.as_bytes()),
         "audio_anchor":{"start_sample":start,"end_sample":end},"audio_float32_sha256":hex::encode(std::mem::take(&mut self.audio_hash).finalize()),
         "schema_version":1,"text_source":"cohere","offset_unit":"unicode_codepoint","timing_kind":"ctc_emission_cell_envelope",
         "model_sha256":descriptor.model_sha256,"provider_id":descriptor.provider_id,"provider_identity_sha256":descriptor.provider_identity_sha256,
         "candidate_runtime":descriptor.candidate_runtime,
-        "language":language,"normalization_policy_id":NORMALIZATION_POLICY_ID,"timing_unit_policy_id":TIMING_UNIT_POLICY_ID,
+        "language":language,"normalization_policy_id":descriptor.normalization,"timing_unit_policy_id":TIMING_UNIT_POLICY_ID,
         "upstream_normalization_revision":UPSTREAM_NORMALIZATION_REVISION,"linguistic_word_claim":false,
         "frame_calibration_id":calibration,"score_calibration_id":calibration,
         "qualified_scope":if self.english_calibrated{"bounded_ami_english_coarse_envelopes"}else{"multilingual_functional_ctc_units"},
         "timing_accuracy_calibrated_languages":if self.english_calibrated{vec!["en"]}else{vec![]},
         "status":if complete{"aligned"}else{"partial"},"complete":complete,"words":words,
         "alignment_backend":"speakerdesk-rust-selected-context-ctc","assembly_policy":AUTHORITATIVE_POLICY});
+        if descriptor == &NANO {
+            alignment["timing_kind"] = json!("nano_word_boundary");
+            alignment["alignment_backend"] = json!("speakerdesk-selected-nano-context");
+            alignment
+                .as_object_mut()
+                .unwrap()
+                .remove("upstream_normalization_revision");
+        }
         crate::alignment::attach(&mut candidate, alignment);
         Ok(Some(candidate))
     }

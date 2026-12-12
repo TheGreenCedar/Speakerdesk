@@ -1,7 +1,7 @@
 //! Import planning, passage decoding and retry candidates.
 //!
 //! Diarization, speech admission, and transcription go through [`Models`].
-//! Optional supplied-text CTC timing uses the pinned vocabulary and original crop.
+//! Supplied-text timing uses the original words and audio crop.
 
 use std::collections::BTreeMap;
 
@@ -26,8 +26,10 @@ use crate::speech::{self, Admission, BlockedSpeech, SampleSpan, SpeechLedger};
 use crate::timing;
 use crate::transcript::{self, TranscriptError};
 
+#[cfg(all(test, any(target_os = "macos", windows)))]
+mod meeting_replay;
 mod pipeline;
-pub use pipeline::{ImportPlan, ImportProgress, ImportResume, import_reader};
+pub use pipeline::{ImportPlan, ImportProgress, ImportResume, import_reader, retry_speakers};
 
 /// Brief same-speaker pause that still belongs to one decode envelope.
 pub const TURN_GAP_SECONDS: f64 = 0.65;
@@ -109,6 +111,7 @@ pub struct PassageCandidate {
     pub text: String,
     pub language: String,
     pub review: bool,
+    pub partial: bool,
     pub transcription_review: Option<Value>,
     pub retry_parts: Vec<Value>,
 }
@@ -251,15 +254,15 @@ pub fn retry_passage<M: Models + ?Sized>(
     retry_passage_source(models, pcm, start, end, language, None)
 }
 
-/// A generated voice uses ordinary speech admission and its own Auto language decision.
-pub fn separated_passage<M: Models + ?Sized>(
+/// A dictated or separated voice needs speech and language detection, but no speaker analysis.
+pub fn single_voice_passage<M: Models + ?Sized>(
     models: &M,
     pcm: &[f32],
     language: &str,
 ) -> Result<PassageCandidate, ImportError> {
     LanguageChoice::parse(language).map_err(language_err)?;
     let end = pcm.len() as f64 / 16000.;
-    let parts = decode_passage_source(models, pcm, 0., end, language, None, None, None)?;
+    let parts = decode_passage_source(models, pcm, 0.0..end, language, None, None, None)?;
     let languages: std::collections::BTreeSet<_> = parts
         .iter()
         .filter(|p| !p.text.trim().is_empty())
@@ -290,8 +293,7 @@ pub fn retry_passage_source<M: Models + ?Sized>(
     let parts = decode_passage_source(
         models,
         pcm,
-        start,
-        end,
+        start..end,
         language,
         processed_microphone_catalog,
         None,
@@ -305,13 +307,13 @@ pub fn retry_passage_source<M: Models + ?Sized>(
 fn decode_passage_source<M: Models + ?Sized>(
     models: &M,
     pcm: &[f32],
-    start: f64,
-    end: f64,
+    range: std::ops::Range<f64>,
     language: &str,
     processed_microphone_catalog: Option<&str>,
     context_padding: Option<(u32, u32)>,
     language_context: Option<(crate::language::LanguageContext, i64)>,
 ) -> Result<Vec<Decoded>, ImportError> {
+    let std::ops::Range { start, end } = range;
     let duration = require_pcm(pcm)?;
     if !start.is_finite()
         || !end.is_finite()
@@ -416,8 +418,7 @@ pub(crate) fn refine_context_source<M: Models + ?Sized>(
     let parts = decode_passage_source(
         models,
         pcm,
-        0.,
-        samples_to_seconds(pcm.len() as i64),
+        0.0..samples_to_seconds(pcm.len() as i64),
         language_mode,
         processed_microphone_catalog,
         context_padding,
@@ -1088,7 +1089,7 @@ fn candidate_from_parts(
     }
     let partial = reviews
         .iter()
-        .any(|item| item.get("partial_text").and_then(Value::as_bool) == Some(true))
+        .any(|item| item["partial_text"] == true || item["decoder_reason"] == "token_limit")
         || parts.iter().any(|part| {
             part.text.trim().is_empty()
                 && !matches!(
@@ -1109,6 +1110,7 @@ fn candidate_from_parts(
         text: raws.join(" "),
         language: language.to_string(),
         review,
+        partial,
         transcription_review,
         retry_parts: parts
             .iter()
@@ -1127,6 +1129,17 @@ fn candidate_from_parts(
             })
             .collect(),
     }
+}
+
+fn speaker_activity(activity: &[ActivitySlice], observed: i64, revision: i64) -> Value {
+    json!({
+        "audio_revision":revision, "observed_end_sample":observed,
+        "regions":activity.iter().map(|region| json!({
+            "start_sample":(region.start * 16000.).round() as i64,
+            "end_sample":(region.end * 16000.).round() as i64,
+            "speakers":region.speakers,
+        })).collect::<Vec<_>>()
+    })
 }
 
 fn segment_from_row(
@@ -1214,14 +1227,11 @@ fn segment_from_row(
             }),
         );
     }
-    let speaker_activity = Some(json!({
-        "audio_revision":0, "observed_end_sample":((end * 16000.).round() as i64).min(observed),
-        "regions":activity.iter().map(|region| json!({
-            "start_sample":(region.start * 16000.).round() as i64,
-            "end_sample":(region.end * 16000.).round() as i64,
-            "speakers":region.speakers,
-        })).collect::<Vec<_>>()
-    }));
+    let speaker_activity = Some(speaker_activity(
+        &activity,
+        ((end * 16000.).round() as i64).min(observed),
+        0,
+    ));
     let canonical_utterance_id = Some(id.clone());
     let audio_revision = Some(0);
     Segment {
@@ -1701,6 +1711,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct Scripted<'a> {
+        pub(super) voice: Option<fn(&[f32]) -> ipc::VoiceEmbedding>,
         turns: Cow<'a, [Turn]>,
         speech: Vec<(usize, usize)>,
         token_count: u32,
@@ -1722,6 +1733,7 @@ pub(crate) mod tests {
     impl Scripted<'_> {
         pub(crate) fn new(turns: Vec<Turn>, speech: Vec<(usize, usize)>) -> Self {
             Self {
+                voice: None,
                 turns: turns.into(),
                 speech,
                 token_count: 1,
@@ -2381,6 +2393,9 @@ pub(crate) mod tests {
         }
         fn diarize_window(&self, _pcm: &[f32]) -> Result<Vec<Turn>, crate::error::ChildError> {
             self.events.lock().unwrap().push(Event::Diarize);
+            if let Some(("diarize", error)) = &self.failure {
+                return Err(error.clone());
+            }
             Ok(self.turns.to_vec())
         }
         fn language_probe(
@@ -2462,6 +2477,9 @@ pub(crate) mod tests {
             &self,
             pcm: &[f32],
         ) -> Result<crate::ipc::VoiceEmbedding, crate::error::ChildError> {
+            if let Some(voice) = self.voice {
+                return Ok(voice(pcm));
+            }
             UnimplementedModels.embed_voice(pcm)
         }
         fn setup_check(
@@ -2563,7 +2581,7 @@ pub(crate) mod tests {
                     vec![0.99, 0.01],
                 ]);
                 let result =
-                    super::decode_passage_source(&models, &pcm, 0., 9., "auto", None, None, None);
+                    super::decode_passage_source(&models, &pcm, 0.0..9.0, "auto", None, None, None);
                 let calls = models
                     .events()
                     .iter()
@@ -2741,6 +2759,68 @@ pub(crate) mod tests {
                 assert!(near(chunk.start, expected["start"].as_f64().unwrap()));
                 assert!(near(chunk.end, expected["end"].as_f64().unwrap()));
             }
+        }
+    }
+
+    #[test]
+    fn labels_can_fail_independently_of_words_but_child_loss_stops_import() {
+        use crate::error::ChildError;
+        for error in [
+            ChildError::Timeout,
+            ChildError::Cancelled,
+            ChildError::MetalUnavailable,
+            ChildError::ProcessLost {
+                message: "closed".into(),
+            },
+            ChildError::failed("speaker analysis failed", true),
+        ] {
+            let mut models = Scripted::new(vec![], vec![(0, 16000)]);
+            models.failure = Some(("diarize", error.clone()));
+            let result = import_recording(&models, &tone(16000), "en", None);
+            if error.is_lifecycle_failure() {
+                assert_eq!(result.unwrap_err().child_error(), Some(&error));
+                assert!(models.calls().is_empty());
+                continue;
+            }
+            let doc = result.unwrap();
+            assert_eq!(
+                doc.provenance.as_ref().unwrap()["speaker_analysis"],
+                "failed"
+            );
+            let row = doc.segments.iter().find(|s| !s.text.is_empty()).unwrap();
+            assert_eq!(row.text, "en:Hello");
+            assert_eq!(row.speaker, "unassigned");
+            assert_eq!(row.rest["voice_eligible"], false);
+            assert!(doc.diarization.is_empty());
+            let mut doc = doc;
+            doc.speakers.insert("speaker_0".into(), "Ada".into());
+            let row = doc
+                .segments
+                .iter_mut()
+                .find(|s| !s.text.is_empty())
+                .unwrap();
+            row.protected_fields = Some(vec!["text".into()]);
+            row.text = "My correction".into();
+            let turn = Turn {
+                start: 0.,
+                end: 1.,
+                speaker: "speaker_0".into(),
+            };
+            let evidence = vec![serde_json::json!({"start":0., "end":1., "speaker":"speaker_0"})];
+            super::pipeline::apply_speakers(&mut doc, vec![turn], evidence, 16000).unwrap();
+            let row = doc.segments.iter().find(|s| !s.text.is_empty()).unwrap();
+            assert_eq!(row.text, "My correction");
+            assert_eq!(row.speaker, "speaker_1");
+            assert_eq!(doc.speakers["speaker_0"], "Ada");
+            assert!(
+                doc.provenance
+                    .as_ref()
+                    .unwrap()
+                    .get("speaker_analysis")
+                    .is_none()
+            );
+            assert_eq!(doc.diarization[0]["speaker"], "speaker_1");
+            assert_eq!(models.calls().len(), 1);
         }
     }
 

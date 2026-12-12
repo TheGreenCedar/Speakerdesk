@@ -146,7 +146,7 @@ fn native_phases_preserve_public_outputs_and_allow_primary_work() {
         Request::SetupCheck {
             models: vec![
                 "silero-speech".into(),
-                "cohere-speech".into(),
+                speakerdesk_models::cohere::MODEL_ID.into(),
                 "mossformer2-16k".into(),
             ],
         },
@@ -229,9 +229,14 @@ fn native_phases_preserve_public_outputs_and_allow_primary_work() {
                 let expected = pcm16_bytes(&expected).unwrap();
                 let mut differences = bytes.len().abs_diff(expected.len()) / 2;
                 let mut max_abs = 0u16;
-                for (actual, prior) in bytes.chunks_exact(2).zip(expected.chunks_exact(2)) {
-                    let actual = i16::from_le_bytes(actual.try_into().unwrap());
-                    let prior = i16::from_le_bytes(prior.try_into().unwrap());
+                for (actual, prior) in bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<2>().0)
+                {
+                    let actual = i16::from_le_bytes(*actual);
+                    let prior = i16::from_le_bytes(*prior);
                     differences += usize::from(actual != prior);
                     max_abs = max_abs.max(actual.abs_diff(prior));
                 }
@@ -257,10 +262,8 @@ fn native_phases_preserve_public_outputs_and_allow_primary_work() {
                     },
                 )
                 .unwrap();
-                for sample in bytes.chunks_exact(2) {
-                    writer
-                        .write_sample(i16::from_le_bytes(sample.try_into().unwrap()))
-                        .unwrap();
+                for sample in bytes.as_chunks::<2>().0 {
+                    writer.write_sample(i16::from_le_bytes(*sample)).unwrap();
                 }
                 writer.finalize().unwrap();
                 channels.push(json!({"channel":channel,"path":path,"wav_sha256":sha256_hex(&fs::read(&path).unwrap()),"pcm_sha256":sha256_hex(&bytes),"samples":samples.len()}));

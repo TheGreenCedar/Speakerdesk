@@ -89,8 +89,10 @@ fn capture_actual_ctc_adapter_for_windows_functional_qualification() {
                     case["text_sha256"]
                 );
                 let pcm: Vec<_> = bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .collect();
                 let ids: Vec<i32> = serde_json::from_value(case["token_ids"].clone()).unwrap();
                 let started = Instant::now();
@@ -182,8 +184,10 @@ fn capture_actual_ctc_adapter_for_windows_functional_qualification() {
         let case = &cases[0];
         let bytes = fs::read(cases_dir.join(case["path"].as_str().unwrap())).unwrap();
         let pcm: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         let post_cancel = score(&mut network, &pcm, &first[0].token_ids, false);
         fs::write(

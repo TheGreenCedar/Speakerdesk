@@ -18,6 +18,7 @@ use crate::people::{
     reconcile_assignments, require_profile_consent, require_remember_consent,
 };
 
+pub(crate) mod meeting;
 pub mod separation;
 
 /// Caller-owned reuse bar. Matching or enrollment does not create a person id.
@@ -476,6 +477,9 @@ fn observed_audio_ranges(segment: &AudioSegment, track_id: &str, live: bool) -> 
         return Vec::new();
     }
     let observed = activity.observed_end_sample;
+    let Some(owners) = segment.speaker_candidates.as_deref() else {
+        return Vec::new();
+    };
     let mut ranges: Vec<(i64, i64)> = Vec::new();
     let mut cursor = start_sample;
     for region in &activity.regions {
@@ -485,14 +489,12 @@ fn observed_audio_ranges(segment: &AudioSegment, track_id: &str, live: bool) -> 
         {
             return Vec::new();
         }
-        let owned = if region.speakers.is_empty() {
-            false
-        } else if region.speakers.len() == 1 && region.speakers[0] == track_id {
-            true
-        } else {
+        if region.speakers.iter().any(|id| !owners.contains(id)) {
             return Vec::new();
-        };
-        if owned {
+        }
+        // Only this interval needs to be solo. Another voice elsewhere in
+        // the same passage cannot contribute samples or join two crops.
+        if matches!(region.speakers.as_slice(), [owner] if owner == track_id) {
             if let Some(last) = ranges
                 .last_mut()
                 .filter(|last| last.1 == region.start_sample)
@@ -519,9 +521,6 @@ fn crop_anchor(segment: &AudioSegment, track_id: &str, live: bool) -> Option<(i6
         || truthy(&segment.canonical_unresolved)
         || !live && segment.finalized == Some(false)
         || segment.canonical_utterance_id.as_deref() != Some(segment.id.as_str())
-        || !sole_owner(&segment.speaker_candidates, track_id)
-        || segment.source_speaker_candidates.is_some()
-            && !sole_owner(&segment.source_speaker_candidates, track_id)
         || segment
             .canonical_state
             .as_deref()
@@ -536,12 +535,21 @@ fn crop_anchor(segment: &AudioSegment, track_id: &str, live: bool) -> Option<(i6
     let (start, end) = if segment.canonical_state.as_deref() == Some("sealed")
         || live && segment.canonical_state.as_deref() == Some("open")
     {
-        if (segment.speaker != track_id && segment.speaker != "unassigned")
+        let owners = segment.source_speaker_candidates.as_deref()?;
+        let label_ok = match owners {
+            [only] => segment.speaker == *only || segment.speaker == "unassigned",
+            _ => matches!(
+                segment.speaker.as_str(),
+                "multiple_speakers" | "overlap" | "unassigned"
+            ),
+        };
+        if !label_ok
+            || !owners.iter().any(|id| id == track_id)
+            || segment.speaker_candidates.as_deref() != Some(owners)
             || segment.finalized != Some(true)
                 && !(live
                     && segment.canonical_state.as_deref() == Some("open")
                     && segment.finalized == Some(false))
-            || !sole_owner(&segment.source_speaker_candidates, track_id)
         {
             return None;
         }
@@ -552,6 +560,9 @@ fn crop_anchor(segment: &AudioSegment, track_id: &str, live: bool) -> Option<(i6
             anchor.policy.as_str(),
             "speech_utterance_tail_context_v1" | "speech_utterance_context_v2"
         ) || (segment.speaker != track_id && segment.speaker != "unassigned")
+            || !sole_owner(&segment.speaker_candidates, track_id)
+            || segment.source_speaker_candidates.is_some()
+                && !sole_owner(&segment.source_speaker_candidates, track_id)
         {
             return None;
         }
@@ -610,13 +621,25 @@ fn clip_choices(job: &RecognitionMeeting, track_id: &str, live: bool) -> Vec<(St
 }
 
 pub fn automatic_clips(job: &RecognitionMeeting, track_id: &str, minimum: usize) -> Vec<VoiceClip> {
-    select_automatic_clips(job, track_id, minimum, false)
+    select_automatic_clips(job, track_id, minimum, false, 0.)
+}
+
+/// A second view of an open clip must never count as new evidence.
+pub fn following_clips(
+    job: &RecognitionMeeting,
+    track_id: &str,
+    minimum: usize,
+    after: f64,
+    live: bool,
+) -> Vec<VoiceClip> {
+    select_automatic_clips(job, track_id, minimum, live, after)
 }
 fn select_automatic_clips(
     job: &RecognitionMeeting,
     track_id: &str,
     minimum: usize,
     live: bool,
+    after: f64,
 ) -> Vec<VoiceClip> {
     if !job.is_local() {
         return Vec::new();
@@ -636,7 +659,7 @@ fn select_automatic_clips(
             )
     });
     let mut chosen = Vec::new();
-    let mut last_end = -1.0;
+    let mut last_end = after;
     for clip in clips {
         if clip.start >= last_end {
             last_end = clip.end;
@@ -1050,7 +1073,7 @@ fn plan_checks_context(
         {
             continue;
         }
-        let clips = select_automatic_clips(job, track, calibration.minimum_clips, live);
+        let clips = select_automatic_clips(job, track, calibration.minimum_clips, live, 0.);
         if clips.is_empty() || !ctx.audio_available {
             continue;
         }
@@ -1804,6 +1827,38 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn sequential_speakers_offer_only_verified_solo_audio() {
+        let mut row = canonical_segment();
+        row.speaker = "multiple_speakers".into();
+        row.speaker_candidates = Some(vec!["speaker_0".into(), "speaker_1".into()]);
+        row.source_speaker_candidates = row.speaker_candidates.clone();
+        row.speaker_activity.as_mut().unwrap().regions[2].speakers = vec!["speaker_1".into()];
+        let job = RecognitionMeeting::local("test", vec![row.clone()]);
+        let clips = automatic_clips(&job, "speaker_0", 2);
+        assert_eq!(
+            clips.iter().map(|c| (c.start, c.end)).collect::<Vec<_>>(),
+            vec![(0.5, 3.5), (7.0, 10.0)]
+        );
+        assert_eq!(speaker_audio_ranges(&row, "speaker_1"), vec![(3.5, 7.)]);
+        assert!(clips_current(&job, &clips));
+        row.speaker_activity.as_mut().unwrap().regions[2]
+            .speakers
+            .push("speaker_0".into());
+        assert!(speaker_audio_ranges(&row, "speaker_1").is_empty());
+        assert_eq!(
+            speaker_audio_ranges(&row, "speaker_0"),
+            vec![(0.5, 3.5), (7.0, 10.0)]
+        );
+        row.finalized = Some(false);
+        row.canonical_state = Some("open".into());
+        let mut job = RecognitionMeeting::local("test", vec![row]);
+        assert!(live_clips_current(&job, &clips));
+        assert!(voice_clip_choices(&job, "speaker_0").is_empty());
+        job.segments[0].protected_fields.push("speaker".into());
+        assert!(!live_clips_current(&job, &clips));
     }
 
     fn canonical_segment() -> AudioSegment {

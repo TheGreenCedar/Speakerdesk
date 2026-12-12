@@ -170,8 +170,10 @@ fn read_audio(directory: &Path, case: &Value) -> Result<Vec<f32>, String> {
         return Err("Frozen PCM identity differs".into());
     }
     let audio = bytes
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect::<Vec<_>>();
     if audio.is_empty() || audio.iter().any(|value| !value.is_finite()) {
         return Err("Frozen PCM is empty or nonfinite".into());
@@ -350,10 +352,9 @@ fn capture(file: &mut fs::File, report: &mut Value) -> Result<(), String> {
                 .unwrap()
                 .iter()
                 .find(|c| c["id"] == id)
+                && row["core"] != expected["expected_core"]
             {
-                if row["core"] != expected["expected_core"] {
-                    return Err(format!("Original route contract changed: {id}"));
-                }
+                return Err(format!("Original route contract changed: {id}"));
             }
             report["active_case"] = Value::Null;
         }

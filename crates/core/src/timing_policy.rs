@@ -13,6 +13,7 @@ pub const CTC_WEIGHTS_DIR: &str = "mlx-f32-st-v1";
 pub struct Descriptor {
     pub model_sha256: &'static str,
     pub checkpoint: &'static str,
+    pub normalization: &'static str,
     pub provider_id: &'static str,
     pub provider_identity_sha256: &'static str,
     pub candidate_runtime: &'static str,
@@ -23,6 +24,7 @@ pub struct Descriptor {
 pub const MAC: Descriptor = Descriptor {
     model_sha256: crate::timing::MODEL,
     checkpoint: crate::alignment::CHECKPOINT,
+    normalization: NORMALIZATION_POLICY_ID,
     provider_id: PROVIDER_ID,
     provider_identity_sha256: crate::alignment::NATIVE_PROVIDER,
     candidate_runtime: "rust_mlx_dequantized_float32_GPU",
@@ -30,9 +32,21 @@ pub const MAC: Descriptor = Descriptor {
     accuracy_languages: &["en"],
 };
 
+pub const NANO: Descriptor = Descriptor {
+    model_sha256: "fe11567f40ac85715018c0f1cef9c47d864b1dc6c6a3eb1203452d5a6fc381a4",
+    checkpoint: "mlx-community/cohere-transcribe-2.0-nano-6bit@bcfe9cf6e6e81ee292267957db51aca8709ed5f6",
+    normalization: "nano-nfkc-casefold-tokenizer-v1",
+    provider_id: "cohere-transcribe-2-nano-supplied-text-v1",
+    provider_identity_sha256: "bb19230db0bc9bc9c02f3f68a372f1ca0efec227bcda64c992a84a8922591d52",
+    candidate_runtime: "rust_mlx_cohere_nano_6bit",
+    functional_policy_id: "nano-boundary-10ms-v1",
+    accuracy_languages: &[],
+};
+
 pub const WINDOWS: Descriptor = Descriptor {
     model_sha256: "233ac8980dab9c142ef9fe91ab1d3b5d6309a9549f59a284e50199f7b1081699",
     checkpoint: "omnilingual-ctc-windowsml-f32-v1-233ac8980dab",
+    normalization: NORMALIZATION_POLICY_ID,
     provider_id: "omnilingual-ctc-windowsml-supplied-text-v1",
     // SHA-256 of provider/model/runtime/functional-policy strings, newline joined.
     provider_identity_sha256: "b69323bac5488fc9908ff0849629ef91937411633ed3de2cb09932d8e15c93b1",
@@ -42,7 +56,7 @@ pub const WINDOWS: Descriptor = Descriptor {
 };
 
 pub fn descriptor_for_model(model: &str) -> Option<&'static Descriptor> {
-    [&MAC, &WINDOWS]
+    [&NANO, &MAC, &WINDOWS]
         .into_iter()
         .find(|descriptor| descriptor.model_sha256 == model)
 }

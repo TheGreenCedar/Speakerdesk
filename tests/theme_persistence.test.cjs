@@ -18,3 +18,18 @@ test('invalid host preference uses System without trusting per-port browser stor
   const context={document:{documentElement:{dataset:{hostTheme:'invalid'},style:{}}},matchMedia:()=>({matches:true,addEventListener(){}}),localStorage:{getItem(){throw Error('Must not depend on port-scoped storage');}}};context.window=context;
   vm.runInNewContext(source,context);assert.equal(context.speakerdeskTheme.get(),'system');assert.equal(context.document.documentElement.dataset.theme,'dark');
 });
+test('a saved palette survives system changes, and old mode-only preferences open in Montréal',()=>{
+  const root={dataset:{hostTheme:'ember:system'},style:{}};
+  let refresh;
+  const media={matches:true,addEventListener(_,fn){refresh=fn;}};
+  const context={document:{documentElement:root},matchMedia:()=>media};context.window=context;
+  vm.runInNewContext(source,context);
+  assert.equal(root.dataset.palette,'ember');
+  assert.equal(root.dataset.theme,'dark');
+  media.matches=false;refresh();
+  assert.equal(root.dataset.theme,'light');
+  assert.equal(root.dataset.palette,'ember');
+  context.speakerdeskTheme.set('dark');
+  assert.equal(root.dataset.palette,'montreal');
+  assert.equal(root.dataset.theme,'dark');
+});

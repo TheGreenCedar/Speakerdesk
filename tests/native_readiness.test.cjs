@@ -22,16 +22,16 @@ test('required alignment on the existing runtime still blocks import until ready
   assert.equal(f.document.getElementById('run').disabled, false);
 });
 
-test('first setup keeps native diagnostics in Details and failures stay recoverable', async () => {
+test('first setup hides expected missing files and failures stay recoverable', async () => {
   const raw='Speech detection: Silero: No such file or directory (os error 2) Speaker diarization: Nemotron: No such file or directory (os error 2) Transcription: Cohere: No such file or directory (os error 2)';
   for(const [status,download_required,error,expected,action,supported=true] of [
-    ['missing',true,raw,'Download the local models once. Meetings are transcribed offline on this Mac.','Download models · 2.2 GB'],
-    ['failed',true,'HTTP 503 while downloading model weights','Model setup did not finish. Try again, or open Details for more information.','Retry setup'],
-    ['failed',true,'Model checksum differs from the pinned artifact','Model setup did not finish. Try again, or open Details for more information.','Retry setup'],
-    ['failed',true,'No space left on device (os error 28)','Model setup did not finish. Try again, or open Details for more information.','Retry setup'],
-    ['failed',true,'Model setup cancelled. Downloaded files can be resumed.','Model setup did not finish. Try again, or open Details for more information.','Retry setup'],
-    ['failed',false,'Metal model initialization failed','Model setup did not finish. Try again, or open Details for more information.','Retry setup'],
-    ['missing',true,raw,'This Mac can’t run the local models. Speakerdesk needs Apple Silicon and macOS 15 or later.','Download models · 2.2 GB',false],
+    ['missing',true,raw,'Download models once to transcribe offline on this Mac.','Download models'],
+    ['failed',true,'HTTP 503 while downloading model weights','Model setup did not finish.','Retry setup'],
+    ['failed',true,'Model checksum differs from the pinned artifact','Model setup did not finish.','Retry setup'],
+    ['failed',true,'No space left on device (os error 28)','Model setup did not finish.','Retry setup'],
+    ['failed',true,'Model setup cancelled. Downloaded files can be resumed.','Model setup did not finish.','Retry setup'],
+    ['failed',false,'Metal model initialization failed','Model setup did not finish.','Retry setup'],
+    ['missing',true,raw,'This Mac can’t run the local models. Speakerdesk needs Apple Silicon and macOS 15 or later.','Download models',false],
   ]) {
     const f=frontend(path.resolve(__dirname,'..'));f.seed(0,'uploaded');
     f.document.getElementById('setup-card-install').append(f.document.createElement('span'));
@@ -42,13 +42,16 @@ test('first setup keeps native diagnostics in Details and failures stay recovera
     await f.run('refreshSetup()');
     const el=id=>f.document.getElementById(id);
     assert.equal(el('setup-card-text').textContent,expected,status);
-    assert.equal(el('setup-card-status').textContent,'',status);
-    assert.equal(el('model-status').textContent,expected,status);
+    const cost=supported && download_required?'Up to 2.2 GB download':'';
+    assert.equal(el('setup-card-status').textContent,cost,status);
+    assert.equal(el('setup-disk-note').textContent,cost,status);
+    assert.equal(el('model-status').textContent,supported && status==='missing'?'':expected,status);
     assert.equal(el('setup-card-install').querySelector('span').textContent,action,status);
     assert.equal(el('install-models').textContent,action,status);
     assert.equal(el('setup-card-install').disabled,!supported,status);
-    assert.equal(el('model-error').textContent,error,status);
-    assert.equal(el('model-error-details').hidden,false,status);
+    assert.equal(el('model-error').textContent,status==='missing'?'':error,status);
+    assert.equal(el('model-details').hidden,false,status);
+    assert.equal(el('install-models').hidden,!supported,status);
     assert.equal(el('start-meeting').disabled,true,status);
   }
 });
@@ -71,13 +74,12 @@ test('model loading hides download actions and progress across the start card an
   assert.equal(el('setup-card').hidden,true);
   assert.equal(el('setup-card-install').hidden,true);
   assert.equal(el('install-models').hidden,true);
-  assert.equal(el('install-alignment').hidden,true);
-  for(const id of ['model-progress','alignment-progress','setup-disk-note','alignment-cost'])
+  for(const id of ['model-progress','setup-disk-note','alignment-cost'])
     assert.equal(el(id).hidden,true,id);
   for(const id of ['start-hint','alignment-status'])
     assert.match(el(id).textContent,/Loading models…/,id);
   assert.equal(el('model-status').textContent,state.phase);
-  assert.doesNotMatch(el('alignment-message').textContent,/download/i);
+  assert.doesNotMatch(el('alignment-status').textContent,/download/i);
   assert.match(el('model-list').textContent,/Loading/);
   assert.equal(el('start-meeting').disabled,true);
   f.run('setStatus()');
@@ -97,7 +99,8 @@ test('model loading hides download actions and progress across the start card an
   state.alignment.phase=state.phase;
   await f.run('refreshSetup()');
   assert.equal(el('setup-card').hidden,false);
-  assert.equal(el('install-models').hidden,false);
+  assert.equal(el('install-models').hidden,true);
+  assert.equal(el('cancel-model-setup').hidden,false);
   assert.equal(el('setup-card-install').hidden,false);
   assert.equal(el('model-progress').hidden,false);
   assert.equal(el('model-progress').value,25);
@@ -118,8 +121,8 @@ test('model loading hides download actions and progress across the start card an
   // A catalog presence check can positively distinguish a missing download from a load failure.
   Object.assign(state,{status:'missing',download_required:true,error:'Required model files are missing.'});
   await f.run('refreshSetup()');
-  assert.match(el('install-models').textContent,/^Download models · /);
-  assert.match(el('setup-card-install').querySelector('span').textContent,/^Download models · /);
+  assert.match(el('install-models').textContent,/^Download models$/);
+  assert.match(el('setup-card-install').querySelector('span').textContent,/^Download models$/);
   assert.equal(el('setup-disk-note').hidden,false);
 
   Object.assign(state,{status:'ready',error:null,core_ready:true,ready:true,download_required:false});
@@ -145,7 +148,7 @@ test('setup polling enables native import after initialization with no download 
   }:{languages:{en:'English',auto:'Automatic'},default_language:'en',
     readiness:{configured:true,automatic_language:false,word_alignment:false,live_capture:false}}});
   await f.run('refreshSetup()');
-  assert.equal(f.document.getElementById('model-status').textContent,'Ready to transcribe on this Mac.');
+  assert.equal(f.document.getElementById('model-state').textContent,'Ready');
   assert.equal(f.document.getElementById('run').disabled,false);
   assert.equal(progress.value,0);
   assert.equal(f.document.getElementById('install-models').hidden,true);

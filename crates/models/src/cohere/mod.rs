@@ -1,25 +1,35 @@
-//! Cohere Transcribe 4-bit. Upstream: `appautomaton/mlx-speech@4577ad28`.
-//! Weights: `spokedotso/cohere-transcribe-03-2026-mlx-4bit@064e51e`.
+//! Mac runs Transcribe 2 Nano. Windows keeps its qualified March ONNX graphs.
 use speakerdesk_core::error::ChildError;
 use speakerdesk_core::ipc::AsrText;
 
 mod greedy;
 mod preemphasis;
 
-#[cfg(target_os = "macos")]
+// The earlier MLX graph remains a reproducible, test-only comparison.
+#[cfg(all(target_os = "macos", test))]
 mod decoder;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 mod encoder;
 #[cfg(target_os = "macos")]
 mod features;
 #[cfg(target_os = "macos")]
 mod layers;
+#[cfg(all(target_os = "macos", test))]
+mod march;
 #[cfg(target_os = "macos")]
 pub mod network;
 
 pub use greedy::EOS_TOKEN_ID;
 pub use preemphasis::PREEMPHASIS;
 
+#[cfg(target_os = "macos")]
+pub const MODEL_ID: &str = "cohere-nano";
+#[cfg(windows)]
+pub const MODEL_ID: &str = "cohere-speech";
+
+#[cfg(target_os = "macos")]
+pub const WEIGHT_PIN: &str = speakerdesk_core::timing_policy::NANO.checkpoint;
+#[cfg(not(target_os = "macos"))]
 pub const WEIGHT_PIN: &str =
     "spokedotso/cohere-transcribe-03-2026-mlx-4bit@064e51eab6db47066cbeaa85e2894b5691bd8d12";
 

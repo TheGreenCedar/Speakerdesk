@@ -398,17 +398,10 @@ async fn required_separation_repair_preserves_saved_work_and_legacy_setup_histor
     let storage = models.join("native");
     let legacy = storage.join("recordings/jobs.sqlite");
     seed_legacy(&legacy);
-    std::fs::write(models.join("fixture-ctc"), b"timing setup replay").unwrap();
     std::fs::write(models.join("fixture-voice"), b"voice setup replay").unwrap();
     std::fs::write(
         models.join("fixture-separation-error"),
         b"missing on upgrade",
-    )
-    .unwrap();
-    std::fs::create_dir(models.join("coarse-alignment")).unwrap();
-    std::fs::write(
-        models.join("coarse-alignment/tokens.txt"),
-        include_str!("testdata/ctc-tokens.txt"),
     )
     .unwrap();
     let state = AppState::open(&storage).unwrap();
@@ -436,7 +429,12 @@ async fn required_separation_repair_preserves_saved_work_and_legacy_setup_histor
     }
     let host = Host::start(&storage, models).await;
     let missing = settled(&host).await;
-    assert_eq!(missing["models"].as_array().unwrap().len(), 7);
+    let models_list = missing["models"].as_array().unwrap();
+    assert_eq!(models_list.len(), 6);
+    assert!(!models_list.iter().any(|m| m["id"] == "coarse-alignment"));
+    assert_eq!(missing["alignment"]["id"], "cohere-nano");
+    assert_eq!(missing["alignment"]["total_bytes"], 0);
+    assert_eq!(missing["remaining_bytes"], missing["separation"]["bytes"]);
     assert_eq!(missing["core_ready"], false);
     assert_eq!(missing["ready"], false);
     assert_eq!(missing["status"], "missing");

@@ -9,14 +9,19 @@ const [chromium,output]=process.argv.slice(2);
 assert(chromium && output,'Pass an existing Chrome executable and private evidence directory.');
 const root=resolve(__dirname,'..'),out=resolve(output);mkdirSync(out,{recursive:true,mode:0o700});
 const read=file=>readFileSync(join(root,file),'utf8');
-const page=read('speakerdesk/templates/index.html').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'').replace(/<link\b[^>]*>/g,'').replace('{{token}}','synthetic-keycaps-only');
-const script=[read('speakerdesk/static/lucide.js'),read('speakerdesk/static/people.js'),read('speakerdesk/static/live_editor.js'),read('speakerdesk/static/app.js').replace(/\ninit\(\);\s*$/,'\n')].join('\n');
+const template=read('speakerdesk/templates/index.html');
+const page=template.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'').replace(/<link\b[^>]*>/g,'').replace('{{token}}','synthetic-keycaps-only');
+const script=Array.from(template.matchAll(/<script src="(\/static\/[\w.]+)"/g),([,src])=>
+  read('speakerdesk'+src).replace(/\ninit\(\);\s*$/,'\n')).join('\n');
 const reports=[];
 for(const [name,width,theme,platform] of [['desktop',1280,'light','MacIntel'],['narrow',700,'light','MacIntel'],['dark',1000,'dark','MacIntel'],['control',900,'light','Win32']]){
   const test=`(async()=>{const checks=[];const check=(ok,message)=>{if(!ok)throw Error(message);checks.push(message);};
     Object.defineProperty(navigator,'platform',{value:${JSON.stringify(platform)}});
     document.documentElement.dataset.theme=${JSON.stringify(theme)};
-    window.fetch=async()=>{throw Error('No network allowed in shortcut visual fixture');};window.loadPeople=async()=>{};
+    window.fetch=async path=>{
+      if(path.endsWith('/identity-suggestions'))return Response.json({revision:1,suggestions:[]});
+      throw Error('No network allowed in shortcut visual fixture');
+    };
     config={languages:{auto:'Automatic',en:'English'},readiness:{configured:true,automatic_language:true},default_language:'en',capture:{available:false}};
     const fixture={id:'${'c'.repeat(32)}',name:'Design sync',created:1791468000,status:'ready',language:'en',duration:32,revision:1,refinement_status:'complete',message:'',
       document:{schema_version:1,speakers:{s0:'Maya',s1:'Lee'},segments:[
@@ -53,7 +58,8 @@ for(const [name,width,theme,platform] of [['desktop',1280,'light','MacIntel'],['
     const result={pass:true,width:innerWidth,height:innerHeight,theme:${JSON.stringify(theme)},platform:${JSON.stringify(platform)},checks,layout,synthetic:true,nativeWebview:false,network:false};
     const proof=document.createElement('pre');proof.id='shortcut-browser-result';proof.hidden=true;proof.textContent=JSON.stringify(result);document.body.append(proof);
   })().catch(error=>{const proof=document.createElement('pre');proof.id='shortcut-browser-result';proof.hidden=true;proof.textContent=JSON.stringify({pass:false,error:error.stack});document.body.append(proof);});`;
-  const html=page.replace('</head>',`<style>${read('speakerdesk/static/style.css')}</style></head>`).replace('</body>',`<script>${script}</script><script>${test}</script></body>`);
+  // Keep dollar signs in bundled identifiers literal during substitution.
+  const html=page.replace('</head>',()=>`<style>${read('speakerdesk/static/style.css')}</style></head>`).replace('</body>',()=>`<script>${script}</script><script>${test}</script></body>`);
   const fixture=join(out,`${name}-fixture.html`);writeFileSync(fixture,html);const profile=mkdtempSync(join(out,'chrome-profile-'));
   try{
     const proc=spawnSync(chromium,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--disable-sync',

@@ -24,11 +24,11 @@ const NAMING_BUSY: &[&str] = &["preparing", "queued", "processing", "finishing"]
 const VOICE_READY: &str = "Saved voices can recognize speakers in new recordings. Confirm a speaker before saving their voice.";
 pub(crate) const VOICE_SETUP_PENDING: &str =
     "Voice recognition setup is in progress. Saved voices and names are kept.";
-const VOICE_UNQUALIFIED: &str = "Voice recognition needs a qualified GPU/ANE runtime. Saved names and voices are kept. Install a Speakerdesk update with qualified voice recognition.";
+const VOICE_UNQUALIFIED: &str = "Voice recognition is unavailable. Check model setup.";
 mod automatic;
 mod voice_http;
-pub(crate) use automatic::Checks as LiveVoiceChecks;
 pub(crate) use automatic::check_saved_voices;
+pub(crate) use automatic::{Checks as LiveVoiceChecks, VoiceWatches};
 
 const PROFILE_KEPT: &str = "Your saved voice is kept. Voice recognition is currently unavailable.";
 
@@ -279,7 +279,7 @@ fn readiness_fields(available: bool, pending_setup: Option<&str>) -> Value {
             "voice_available": false,
             "voice_message": VOICE_UNQUALIFIED,
             "readiness_code": "runtime_unqualified",
-            "next_action": "updates",
+            "next_action": "models",
         })
     }
 }
@@ -914,6 +914,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copying_one_recording_to_two_positions_cannot_enroll_a_voice() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::open(root.path()).unwrap();
+        state.set_models(std::sync::Arc::new(VoiceReplay::default()));
+        let jid = "7".repeat(32);
+        voice_job(&state, &jid);
+        let mut audio = speakerdesk_core::audio::RecordingWriter::create(
+            root.path().join(&jid).join("audio.wav"),
+        )
+        .unwrap();
+        let repeated: Vec<_> = (0..9 * 16000).map(|i| (i % 16) as f32 / 128.).collect();
+        audio.write_samples(&repeated).unwrap();
+        drop(audio);
+        let running = voice_server(&state).await;
+        let pid = enroll_person(&running, &jid).await;
+        let response=running.client.post(running.url(&format!("/api/people/{pid}/voice")))
+            .json(&json!({"revision":1,"meeting_id":jid,"track_id":"speaker_0","segment_ids":["a","b"],"consent":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert!(state.store().voice_profiles().unwrap().is_empty());
+        running.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn voice_editor_routes_publish_check_and_reopen_one_store() {
         let root = tempfile::tempdir().unwrap();
         let state = AppState::open(root.path()).unwrap();
@@ -1355,11 +1379,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_import_checks_saved_voices_once_without_enrollment() {
+    async fn completed_import_checks_saved_voices_without_enrollment() {
         use speakerdesk_core::{ids::JobId, store::JobStore};
         use std::sync::{Arc, atomic::Ordering};
         for case in [
             "match",
+            "swapped",
+            "unseen_later",
+            "weak_later",
+            "weak_start",
+            "different_start",
+            "weak_again",
+            "unknown",
+            "deleted",
             "disabled",
             "checked",
             "incompatible",
@@ -1379,6 +1411,21 @@ mod tests {
             assert_eq!(saved.status(), 200);
             if case == "disabled" {
                 state.store().set_recognition(false).unwrap();
+            }
+            if case == "swapped" {
+                // Two clean Ada clips followed by two clean Ben clips, all
+                // labelled speaker_0 by the diarizer.
+                let ben = "a".repeat(32);
+                voice_job(&state, &ben);
+                state.set_models(Arc::new(VoiceReplay {
+                    ben_from: Some(0),
+                    ..Default::default()
+                }));
+                let ben_id = enroll_named_person(&running, &ben, "Ben").await;
+                let saved = running.client.post(running.url(&format!("/api/people/{ben_id}/voice")))
+                    .json(&json!({"revision":1,"meeting_id":ben,"track_id":"speaker_0","segment_ids":["a","b"],"consent":true}))
+                    .send().await.unwrap();
+                assert_eq!(saved.status(), 200);
             }
             if case == "incompatible" {
                 let mut profile = state.store().voice_profiles().unwrap()[&pid].clone();
@@ -1403,8 +1450,50 @@ mod tests {
             let id = JobId::parse(&jid).unwrap();
             let mut job = state.store().get(&id, false).unwrap().unwrap();
             let mut document = job.document.take().unwrap();
+            if matches!(
+                case,
+                "swapped"
+                    | "unseen_later"
+                    | "weak_later"
+                    | "weak_start"
+                    | "unknown"
+                    | "different_start"
+                    | "weak_again"
+            ) {
+                job.duration = Some(18.);
+                let mut wav = hound::WavWriter::create(
+                    root.path().join(&jid).join("audio.wav"),
+                    hound::WavSpec {
+                        channels: 1,
+                        sample_rate: 16000,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .unwrap();
+                document.segments.clear();
+                for i in 0..6 {
+                    let start = f64::from(i) * 3.;
+                    document.segments.push(
+                        serde_json::from_value(json!({
+                            "id":format!("part{i}"),"speaker":"speaker_0","start":start,
+                            "end":start+3.,"text":"A solo turn.","review":false
+                        }))
+                        .unwrap(),
+                    );
+                    for _ in 0..48000 {
+                        wav.write_sample(1000i16).unwrap();
+                    }
+                }
+                wav.finalize().unwrap();
+            }
             if case == "introduction" {
                 document.segments[0].text = "My name is Priya.".into();
+            }
+            if case == "deleted" {
+                document.segments[0]
+                    .rest
+                    .insert("deleted".into(), json!(true));
             }
             if case == "checked" {
                 job.extra.insert(
@@ -1417,6 +1506,15 @@ mod tests {
             state.insert_job(job);
             let replay = Arc::new(VoiceReplay {
                 document: Some(document),
+                ben_from: matches!(case, "swapped" | "unseen_later").then_some(2),
+                weak_samples: match case {
+                    "weak_start" => &[0],
+                    "weak_later" => &[2],
+                    "weak_again" => &[0, 2],
+                    "different_start" => &[0, 1],
+                    "unknown" => &[0, 1, 2, 3, 4, 5],
+                    _ => &[],
+                },
                 ..Default::default()
             });
             state.set_models(replay.clone());
@@ -1438,10 +1536,18 @@ mod tests {
                 .unwrap();
             let job = state.store().get(&id, false).unwrap().unwrap();
             let checks = &job.extra.get("voice_checks").cloned().unwrap_or_default();
-            let expected_calls = if matches!(case, "match" | "introduction") {
-                2
-            } else {
-                0
+            if case == "swapped" {
+                assert_ne!(
+                    job.document.as_ref().unwrap().speakers["speaker_0"],
+                    "Ada",
+                    "A confident first pair must not give Ben Ada’s name."
+                );
+            }
+            let expected_calls = match case {
+                "match" | "introduction" | "unknown" | "different_start" => 2,
+                "swapped" | "unseen_later" | "weak_again" => 4,
+                "weak_start" | "weak_later" => 6,
+                _ => 0,
             };
             assert_eq!(
                 replay.calls.load(Ordering::SeqCst),
@@ -1449,7 +1555,7 @@ mod tests {
                 "case {case}"
             );
             assert_eq!(job.status, "ready");
-            if case == "match" {
+            if matches!(case, "match" | "weak_start" | "weak_later") {
                 let assignment = &job.extra["speaker_assignments"]["speaker_0"];
                 assert_eq!(assignment["person_id"], pid);
                 assert_eq!(assignment["source"], "automatic_voice");
@@ -1457,14 +1563,27 @@ mod tests {
                 assert_eq!(assignment["evidence"]["clips"].as_array().unwrap().len(), 2);
                 assert_eq!(job.document.as_ref().unwrap().speakers["speaker_0"], "Ada");
                 assert_eq!(checks["speaker_0"]["status"], "matched");
-                assert_eq!(job.revision, 4); // processing, transcript, checking, decision
+                if case == "weak_start" {
+                    assert_eq!(assignment["evidence"]["clips"][0]["segment_id"], "part2");
+                    assert_eq!(assignment["evidence"]["clips"][1]["segment_id"], "part3");
+                } else {
+                    assert_eq!(job.revision, 4);
+                }
             } else {
                 assert!(job.extra.get("speaker_assignments").is_none());
                 assert_eq!(
                     job.document.as_ref().unwrap().speakers["speaker_0"],
                     "Speaker 1"
                 );
-                if case == "introduction" {
+                if matches!(
+                    case,
+                    "swapped"
+                        | "unseen_later"
+                        | "introduction"
+                        | "unknown"
+                        | "different_start"
+                        | "weak_again"
+                ) {
                     assert_eq!(checks["speaker_0"]["status"], "unknown");
                 }
                 if case == "checked" {
@@ -1486,6 +1605,171 @@ mod tests {
             assert_eq!(replay.calls.load(Ordering::SeqCst), expected_calls);
             running.shutdown().await;
         }
+    }
+
+    #[test]
+    fn finished_tracks_cannot_publish_over_a_new_edit_or_cancelled_operation() {
+        use speakerdesk_core::{ids::JobId, store::JobStore};
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::open(root.path()).unwrap();
+        let jid = "e".repeat(32);
+        voice_job(&state, &jid);
+        let id = JobId::parse(&jid).unwrap();
+        let mut store = state.store();
+        let mut job = store.get(&id, false).unwrap().unwrap();
+        job.kind = speakerdesk_core::document::JobKind::Meeting;
+        let operation = state
+            .begin_recording_operation(&mut store, &mut job)
+            .unwrap();
+        let original = store.get(&id, false).unwrap().unwrap();
+        let mut proposal = original.document.clone().unwrap();
+        proposal.segments[0].speaker = "speaker_8".into();
+        proposal
+            .speakers
+            .insert("speaker_8".into(), "Speaker 9".into());
+        let publish = |store: &mut _, snapshot: &_| {
+            super::automatic::publish_tracks(store, &operation, snapshot, proposal.clone())
+        };
+        let mut revised = original.clone();
+        revised.document.as_mut().unwrap().segments[0].text = "Saved correction".into();
+        store.put(&revised, None).unwrap();
+        assert!(publish(&mut store, &original).is_err());
+        let current = store.get(&id, false).unwrap().unwrap();
+        operation.cancellation.cancel();
+        assert!(publish(&mut store, &current).is_err());
+        let saved = store.get(&id, false).unwrap().unwrap();
+        let row = &saved.document.as_ref().unwrap().segments[0];
+        assert_eq!(row.text, "Saved correction");
+        assert_eq!(row.speaker, "speaker_0");
+        drop(store);
+    }
+
+    #[tokio::test]
+    async fn late_channel_reuse_withdraws_only_unconfirmed_names_before_export() {
+        use speakerdesk_core::{export::export, ids::JobId, store::JobStore};
+        use std::sync::{Arc, atomic::Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::open(root.path()).unwrap();
+        state.set_issues(Vec::new());
+        let running = voice_server(&state).await;
+        for (key, name) in [("7", "Ada"), ("8", "Ben")] {
+            let enrollment = key.repeat(32);
+            voice_job(&state, &enrollment);
+            state.set_models(Arc::new(VoiceReplay {
+                ben_from: (name == "Ben").then_some(0),
+                ..Default::default()
+            }));
+            let pid = enroll_named_person(&running, &enrollment, name).await;
+            let saved = running.client.post(running.url(&format!("/api/people/{pid}/voice")))
+                .json(&json!({"revision":1,"meeting_id":enrollment,"track_id":"speaker_0","segment_ids":["a","b"],"consent":true}))
+                .send().await.unwrap();
+            assert_eq!(saved.status(), 200);
+        }
+        let profiles = state.store().voice_profiles().unwrap();
+        for (key, manual, stopped_early) in
+            [("a", false, false), ("b", true, false), ("c", false, true)]
+        {
+            let jid = key.repeat(32);
+            voice_job(&state, &jid);
+            let id = JobId::parse(&jid).unwrap();
+            let mut job = state.store().get(&id, false).unwrap().unwrap();
+            let mut audio = speakerdesk_core::audio::RecordingWriter::create(
+                root.path().join(&jid).join("audio.wav"),
+            )
+            .unwrap();
+            audio
+                .write_samples(
+                    &(0..12 * 16000)
+                        .map(|i| (i % 29) as f32 / 128.)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            drop(audio);
+            job.kind = speakerdesk_core::document::JobKind::Meeting;
+            job.duration = Some(12.);
+            job.status = "recording".into();
+            let rows = &mut job.document.as_mut().unwrap().segments;
+            rows[1].start = 3.;
+            rows[1].end = 6.;
+            let operation = state
+                .begin_recording_operation(&mut state.store(), &mut job)
+                .unwrap();
+            let replay = VoiceReplay {
+                ben_from: Some(2),
+                ..Default::default()
+            };
+            let mut checks = super::LiveVoiceChecks::new(true);
+            let run = |checks: &mut super::LiveVoiceChecks| {
+                for _ in 0..16 {
+                    if !operation
+                        .check_live_voice_step(checks, &replay, &job)
+                        .unwrap()
+                    {
+                        return;
+                    }
+                }
+                panic!("voice checks did not drain");
+            };
+            run(&mut checks);
+            let mut first = state.store().get(&id, false).unwrap().unwrap();
+            assert_eq!(
+                first.document.as_ref().unwrap().speakers["speaker_0"],
+                "Ada"
+            );
+            assert_eq!(
+                first.extra["speaker_assignments"]["speaker_0"]["confirmed"],
+                false
+            );
+            first.status = "finishing".into();
+            for (row, start) in [("c", 6.), ("d", 9.)] {
+                first.document.as_mut().unwrap().segments.push(serde_json::from_value(json!({
+                    "id":row,"speaker":"speaker_0","start":start,"end":start+3.,"text":"New speaker.","review":false
+                })).unwrap());
+            }
+            if stopped_early {
+                checks.interrupt(&mut state.store());
+                first.status = "ready".into();
+                state.insert_job(first);
+                operation.check_saved_voices(&replay);
+            } else {
+                state.insert_job(first);
+                checks.changed();
+                assert!(
+                    operation
+                        .check_live_voice_step(&mut checks, &replay, &job)
+                        .unwrap()
+                );
+                if manual {
+                    let mut confirmed = state.store().get(&id, false).unwrap().unwrap();
+                    confirmed.extra["speaker_assignments"]["speaker_0"]["confirmed"] = json!(true);
+                    confirmed.extra["voice_checks"]["speaker_0"]["status"] = json!("manual");
+                    state.insert_job(confirmed);
+                }
+                run(&mut checks);
+            }
+            let mut stopped = state.store().get(&id, false).unwrap().unwrap();
+            assert_eq!(
+                replay.calls.load(Ordering::SeqCst),
+                if manual { 2 } else { 4 }
+            );
+            assert_eq!(
+                stopped.extra["voice_checks"]["speaker_0"]["status"],
+                if manual { "manual" } else { "unknown" }
+            );
+            stopped.status = "ready".into();
+            state.insert_job(stopped);
+            drop(operation);
+            let reopened = state.store().get(&id, false).unwrap().unwrap();
+            for format in ["txt", "srt", "vtt", "json"] {
+                let body = export(reopened.document.as_ref().unwrap(), format)
+                    .unwrap()
+                    .body;
+                assert_eq!(body.contains("Ada"), manual, "{format}: {body}");
+                assert!(body.contains("New speaker."));
+            }
+        }
+        assert_eq!(state.store().voice_profiles().unwrap(), profiles);
+        running.shutdown().await;
     }
 
     #[tokio::test]
@@ -1795,6 +2079,8 @@ mod tests {
     #[derive(Default)]
     // Deterministic model double: exercises HTTP/store races, never acoustic quality.
     struct VoiceReplay {
+        ben_from: Option<usize>,
+        weak_samples: &'static [usize],
         document: Option<speakerdesk_core::document::Document>,
         calls: std::sync::atomic::AtomicUsize,
         starts: std::sync::Mutex<Vec<f32>>,
@@ -1842,7 +2128,11 @@ mod tests {
                 );
             }
             let mut vector = vec![0.; 192];
-            vector[0] = 1.;
+            vector[usize::from(self.ben_from.is_some_and(|start| count >= start))] = 1.;
+            if self.weak_samples.contains(&count) {
+                vector[0] = 0.7;
+                vector[1] = 0.51_f64.sqrt();
+            }
             let mut model = crate::native::native_voice_policy().unwrap().model;
             if self.wrong_identity {
                 model.revision = "changed".into();
@@ -1995,10 +2285,14 @@ mod tests {
         running
     }
     async fn enroll_person(running: &Running, jid: &str) -> String {
+        enroll_named_person(running, jid, "Ada").await
+    }
+
+    async fn enroll_named_person(running: &Running, jid: &str, name: &str) -> String {
         let person: Value = running
             .client
             .post(running.url("/api/people"))
-            .json(&json!({"name":"Ada"}))
+            .json(&json!({"name":name}))
             .send()
             .await
             .unwrap()
@@ -2458,7 +2752,7 @@ mod tests {
         assert_eq!(listed["people"][1]["id"], pid);
         assert_eq!(listed["voice_available"], false);
         assert_eq!(listed["readiness_code"], "runtime_unqualified");
-        assert_eq!(listed["next_action"], "updates");
+        assert_eq!(listed["next_action"], "models");
         assert_eq!(listed["people"][1]["voice_saved"], false);
         assert_eq!(listed["people"][1]["voice_profile_state"], "none");
         assert!(listed["people"][1]["voice_profile_message"].is_null());

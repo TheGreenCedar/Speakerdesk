@@ -17,6 +17,7 @@ pub enum Activity {
         paused: bool,
     },
     Setup,
+    Dictation,
     Import,
     Refinement,
     PendingExport,
@@ -100,13 +101,14 @@ impl Admission {
         if state.reservation.is_some() || state.shutting_down {
             return Err(AdmissionError::Reserved);
         }
-        if (activity == Activity::Setup
+        // Short dictation runs immediately on the idle child or returns busy.
+        // Never queue a message behind an import or interrupt a meeting.
+        let exclusive = |work| matches!(work, Activity::Setup | Activity::Dictation);
+        if activity != Activity::Mutation
             && state
                 .leases
                 .values()
-                .any(|held| *held != Activity::Mutation))
-            || (activity != Activity::Mutation
-                && state.leases.values().any(|held| *held == Activity::Setup))
+                .any(|&held| held != Activity::Mutation && (exclusive(activity) || exclusive(held)))
         {
             return Err(AdmissionError::Busy);
         }
@@ -248,6 +250,26 @@ impl Drop for ActivityLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_excludes_other_model_work_in_both_directions() {
+        let admission = Admission::new();
+        for activity in [
+            Activity::Dictation,
+            Activity::Setup,
+            Activity::recording(),
+            Activity::paused_recording(),
+            Activity::Import,
+            Activity::Refinement,
+        ] {
+            let active = admission.lease(activity).unwrap();
+            assert!(admission.lease(Activity::Dictation).is_err());
+            drop(active);
+            let _dictating = admission.lease(Activity::Dictation).unwrap();
+            assert!(admission.lease(activity).is_err());
+            assert!(admission.lease(Activity::Mutation).is_ok());
+        }
+    }
 
     #[test]
     fn setup_excludes_work_in_both_directions_and_releases_after_cleanup() {

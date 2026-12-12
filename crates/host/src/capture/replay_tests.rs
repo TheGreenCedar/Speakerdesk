@@ -1095,7 +1095,10 @@ fn windows_microphone_reference_stays_private_through_pause_late_repair_failure_
             "Windows protocol identity; native host DSP replay, no devices",
         );
         let mut cfg = config(folder.path(), false);
-        let owned_library = folder.path().join("echo.dylib");
+        // The app resources live outside the recording folder. Keep the same
+        // boundary here so the privacy check covers every recording file.
+        let resources = TempDir::new().unwrap();
+        let owned_library = resources.path().join("echo.dylib");
         cfg.echo_library = Some(if case == "rebuild-failure" {
             fs::copy(&library, &owned_library).unwrap();
             fs::copy(
@@ -1267,4 +1270,150 @@ async fn windows_microphone_only_requests_a_private_system_reference_from_the_he
     );
     assert!(!folder.path().join("system.wav").exists());
     assert!(!result.levels.contains_key("system"));
+}
+
+#[test]
+fn quiet_microphone_and_idle_system_keep_recording_across_pause() {
+    let folder = TempDir::new().unwrap();
+    let path = helper(folder.path(), true, "qualified protocol replay");
+    let mut writer =
+        SourceWriter::create(config(folder.path(), true), Helper::inspect(&path).unwrap()).unwrap();
+    let original = receipt(&path);
+    for (index, value) in [0.0, 0.00001].into_iter().enumerate() {
+        if index != 0 {
+            // A stale clock while paused cannot count as five seconds of loss.
+            accept(&mut writer, &json!({"type":"clock", "time":600.0})).unwrap();
+            writer.resume().unwrap();
+        }
+        accept(&mut writer, &original).unwrap();
+        accept(&mut writer, &json!({"type":"recording"})).unwrap();
+        for second in 0..6 {
+            let start = (index * 6 + second) as f64;
+            accept(
+                &mut writer,
+                &audio("microphone", start * 16000., &vec![value; 16000], 1),
+            )
+            .unwrap();
+            accept(&mut writer, &json!({"type":"clock","time":start+1.})).unwrap();
+        }
+        accept(&mut writer, &json!({"type":"paused","time":(index+1)*6})).unwrap();
+    }
+    accept(&mut writer, &json!({"type":"stopped","time":12.})).unwrap();
+    let saved = writer.finish();
+    assert_eq!(saved.error, None);
+    assert_eq!(saved.source_end_samples["microphone"], 192000);
+    assert_eq!(saved.source_end_samples["system"], 0);
+}
+
+#[test]
+fn empty_packets_padding_and_prior_epochs_cannot_establish_microphone_progress() {
+    for boundary in ["clock", "paused", "stopped"] {
+        let folder = TempDir::new().unwrap();
+        let path = helper(folder.path(), true, "microphone only replay");
+        let mut writer = SourceWriter::create(
+            config(folder.path(), false),
+            Helper::inspect(&path).unwrap(),
+        )
+        .unwrap();
+        accept(&mut writer, &json!({"type":"recording"})).unwrap();
+        accept(&mut writer, &audio("microphone", 0., &[0.0; 4000], 1)).unwrap();
+        accept(&mut writer, &json!({"type":"paused","time":4.0})).unwrap();
+        writer.resume().unwrap();
+        accept(&mut writer, &json!({"type":"recording"})).unwrap();
+        for second in 5..9 {
+            accept(
+                &mut writer,
+                &audio("microphone", f64::from(second) * 16000., &[], 1),
+            )
+            .unwrap();
+            accept(&mut writer, &json!({"type":"clock","time":second})).unwrap();
+            assert!(writer.snapshot.error.is_none());
+        }
+        accept(&mut writer, &json!({"type":boundary,"time":9.})).unwrap();
+        let saved = writer.finish();
+        assert!(saved.error.unwrap().contains("Microphone"));
+        assert_eq!(saved.source_end_samples.len(), 1);
+        assert_eq!(saved.source_end_samples["microphone"], 4000);
+    }
+}
+
+#[test]
+fn an_accepted_tail_at_the_clock_jump_limit_survives_helper_loss() {
+    let folder = TempDir::new().unwrap();
+    let path = helper(folder.path(), false, "helper exits before Stop");
+    let mut writer = SourceWriter::create(
+        config(folder.path(), false),
+        Helper::inspect(&path).unwrap(),
+    )
+    .unwrap();
+    accept(&mut writer, &json!({"type":"recording"})).unwrap();
+    // The timestamp is still admissible. The packet *ends* beyond five seconds.
+    accept(&mut writer, &audio("microphone", 80_000., &[0.25; 160], 1)).unwrap();
+    let result = writer.finish();
+    assert!(result.error.unwrap().contains("Microphone"));
+    assert_eq!(result.raw_sample, 80_160);
+    assert_eq!(
+        &pcm(&folder.path().join("audio.wav"))[160_000..],
+        [0, 32].repeat(160)
+    );
+}
+
+#[test]
+fn stop_keeps_the_whole_accepted_packet_when_the_device_clock_leads() {
+    let folder = TempDir::new().unwrap();
+    let path = helper(folder.path(), true, "sample clock ahead of Stop");
+    let mut writer =
+        SourceWriter::create(config(folder.path(), true), Helper::inspect(&path).unwrap()).unwrap();
+    accept(&mut writer, &receipt(&path)).unwrap();
+    accept(&mut writer, &json!({"type":"recording"})).unwrap();
+    accept(&mut writer, &audio("microphone", 0., &[0.25; 513], 1)).unwrap();
+    accept(&mut writer, &audio("system", 0., &[0.5; 1024], 2)).unwrap();
+    accept(&mut writer, &json!({"type":"stopped","time":511./16000.})).unwrap();
+    let saved = writer.finish();
+    assert_eq!(saved.error, None);
+    assert_eq!(saved.source_end_samples["microphone"], 513);
+    assert_eq!(saved.raw_sample, 513);
+    assert_eq!(saved.committed_sample, 513);
+    assert_eq!(
+        pcm(&folder.path().join("microphone.wav")),
+        [0, 32].repeat(513)
+    );
+    let mut mixed = [0, 96].repeat(512);
+    mixed.extend([0, 32]);
+    assert_eq!(pcm(&folder.path().join("audio.wav")), mixed);
+}
+
+#[test]
+fn a_returning_microphone_between_clock_ticks_cannot_hide_a_five_second_gap() {
+    for gap in [79_999, 80_000] {
+        let folder = TempDir::new().unwrap();
+        let path = helper(folder.path(), true, "microphone restarts before next clock");
+        let mut writer = SourceWriter::create(
+            config(folder.path(), false),
+            Helper::inspect(&path).unwrap(),
+        )
+        .unwrap();
+        accept(&mut writer, &json!({"type":"recording"})).unwrap();
+        accept(&mut writer, &audio("microphone", 0., &[0.0; 160], 1)).unwrap();
+        accept(&mut writer, &json!({"type":"clock","time":4.9})).unwrap();
+        let restart = 160 + gap;
+        accept(
+            &mut writer,
+            &audio("microphone", f64::from(restart), &[0.25; 160], 1),
+        )
+        .unwrap();
+        let end = restart + 160;
+        accept(
+            &mut writer,
+            &json!({"type":"stopped","time":f64::from(end)/16000.}),
+        )
+        .unwrap();
+        let result = writer.finish();
+        assert_eq!(result.error.is_some(), gap == 80_000);
+        assert_eq!(result.committed_sample, end);
+        assert_eq!(
+            &pcm(&folder.path().join("audio.wav"))[restart as usize * 2..],
+            [0, 32].repeat(160)
+        );
+    }
 }

@@ -1,0 +1,270 @@
+//! Only a system shortcut press can arm a destination outside the editor.
+//! The page signals completion without putting words in a URL or window title.
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac::Target;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Target;
+
+mod shortcut;
+pub use shortcut::menu_item;
+
+use global_hotkey::HotKeyState;
+use std::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicU32, Ordering},
+    time::Instant,
+};
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+#[derive(PartialEq, Eq)]
+enum Delivery {
+    Copy,
+    Inserted,
+    Unconfirmed,
+}
+
+struct Session {
+    id: u32,
+    port: u16,
+    target: Target,
+    started: Instant,
+    released: bool,
+}
+
+// Accessibility objects stay on the UI thread for their entire lifetime.
+thread_local! {
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static HELD: Cell<Option<Hold>> = const { Cell::new(None) };
+}
+
+pub(crate) fn local_port(window: &WebviewWindow) -> Option<u16> {
+    let url = window.url().ok()?;
+    let port = window
+        .try_state::<crate::RuntimeSettings>()?
+        .port
+        .load(Ordering::Relaxed);
+    (port != 0
+        && url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port() == Some(port)
+        && url.path() == "/")
+        .then_some(port)
+}
+
+fn report(window: &WebviewWindow, message: &str) {
+    if local_port(window).is_some() {
+        let _ = window.eval(format!("notice({},true)", serde_json::json!(message)));
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+// Remember the destination until key-up even if focus moves, a dialog
+// opens or capture fails. Repeated key-downs cannot start another session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Hold {
+    port: u16,
+    local: bool,
+}
+
+fn route(
+    state: HotKeyState,
+    port: Option<u16>,
+    focus: impl FnOnce() -> Option<bool>,
+) -> Option<Hold> {
+    if state == HotKeyState::Released {
+        return HELD.take().filter(|hold| Some(hold.port) == port);
+    }
+    let port = port?;
+    if HELD.get().is_some_and(|hold| hold.port == port) {
+        return None;
+    }
+    let hold = Hold {
+        port,
+        local: focus()?,
+    };
+    HELD.set(Some(hold));
+    Some(hold)
+}
+
+fn disable(window: &WebviewWindow) {
+    let port = local_port(window);
+    if HELD
+        .take()
+        .is_some_and(|hold| hold.local && Some(hold.port) == port)
+    {
+        let _ = window.eval("window.speakerdeskGlobal?.note(false)");
+    }
+    if let Some(session) = SESSION.take() {
+        if port == Some(session.port) {
+            let _ = window.eval(format!("window.speakerdeskGlobal?.cancel({})", session.id));
+        }
+    }
+}
+
+fn handle_key(app: &AppHandle, state: HotKeyState) {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(Hold { port, local }) = route(state, local_port(&window), || window.is_focused().ok())
+    else {
+        return;
+    };
+    if local {
+        // Only the editor can tell whether a note actually has keyboard focus.
+        let down = state == HotKeyState::Pressed;
+        let _ = window.eval(format!("window.speakerdeskGlobal?.note({down})"));
+        return;
+    }
+    if state == HotKeyState::Released {
+        let id = SESSION.with_borrow_mut(|slot| {
+            let session = slot.as_mut().filter(|s| s.port == port && !s.released)?;
+            session.released = true;
+            Some(session.id)
+        });
+        if let Some(id) = id {
+            let _ = window.eval(format!("window.speakerdeskGlobal?.finish({id})"));
+        }
+        return;
+    }
+    if SESSION.with_borrow(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.port == port && s.started.elapsed().as_secs() < 90)
+    }) {
+        return;
+    }
+    if !crate::permissions::can_type() {
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.eval("window.speakerdeskGlobal?.typingBlocked()");
+        return;
+    }
+    let target = match Target::capture() {
+        Ok(target) => target,
+        Err(message) => return report(&window, message),
+    };
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    SESSION.set(Some(Session {
+        id,
+        port,
+        target,
+        started: Instant::now(),
+        released: false,
+    }));
+    if window
+        .eval(format!("window.speakerdeskGlobal?.begin({id})"))
+        .is_err()
+    {
+        SESSION.take();
+        report(&window, "Open Speakerdesk and try again.");
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ResultText {
+    text: String,
+    partial: bool,
+}
+
+pub fn title_changed(window: WebviewWindow, title: String) {
+    if let Some(action) = title.strip_prefix("Speakerdesk · Shortcut ") {
+        shortcut::request(window, action);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if local_port(&window).is_some() {
+        let badge = if title.starts_with("Speakerdesk · Listening") {
+            Some("Listening".into())
+        } else if title == "Speakerdesk · Transcribing…" {
+            Some("…".into())
+        } else {
+            None
+        };
+        let _ = window.set_badge_label(badge);
+    }
+    if title != "Speakerdesk · Dictation ready" {
+        return;
+    }
+    let app = window.app_handle().clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(port) = local_port(&window) else {
+            return;
+        };
+        let Some(id) = SESSION.with_borrow(|s| s.as_ref().filter(|s| s.port == port).map(|s| s.id))
+        else {
+            return;
+        };
+        let handle = window.app_handle().clone();
+        let _ = window.eval_with_callback(
+            format!("window.speakerdeskGlobal?.read({id})"),
+            move |raw| {
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || deliver(&app, id, &raw));
+            },
+        );
+    });
+}
+
+fn deliver(app: &AppHandle, id: u32, raw: &str) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(port) = local_port(&window) else {
+        return;
+    };
+    let Some(s) = SESSION.with_borrow_mut(|slot| slot.take_if(|s| s.id == id && s.port == port))
+    else {
+        return;
+    };
+    let outcome = match serde_json::from_str::<ResultText>(raw) {
+        Ok(result)
+            if s.released
+                && s.started.elapsed().as_secs() < 90
+                && !result.partial
+                && !result.text.trim().is_empty()
+                && !result.text.chars().any(char::is_control) =>
+        {
+            s.target.insert(&result.text)
+        }
+        _ => Delivery::Copy,
+    };
+    let message = match outcome {
+        Delivery::Inserted => "inserted",
+        Delivery::Unconfirmed => "unconfirmed",
+        Delivery::Copy => "copy",
+    };
+    let _ = window.eval(format!(
+        "window.speakerdeskGlobal?.resolve({id},'{message}')"
+    ));
+    if outcome != Delivery::Inserted {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use HotKeyState::{Pressed, Released};
+
+    #[test]
+    fn one_release_reaches_the_original_destination_across_focus_changes() {
+        let port = Some(1234);
+        for local in [true, false] {
+            let first = route(Pressed, port, || Some(local)).unwrap();
+            assert_eq!(first.local, local);
+            assert_eq!(route(Pressed, port, || Some(!local)), None);
+            assert_eq!(route(Released, port, || Some(!local)), Some(first));
+            assert_eq!(route(Released, port, || Some(local)), None);
+        }
+        assert!(route(Pressed, port, || None).is_none());
+        assert!(route(Pressed, port, || Some(true)).is_some());
+        assert_eq!(route(Released, Some(5678), || Some(true)), None);
+        assert_eq!(route(Released, port, || Some(true)), None);
+    }
+}

@@ -3,12 +3,12 @@ use crate::inference::ChildModels;
 use speakerdesk_core::{error::ChildError, ipc::*, models::Models};
 use std::sync::Mutex;
 
-pub(super) struct Cooperative<F> {
+pub(crate) struct Cooperative<F> {
     models: ChildModels,
     pump: Mutex<F>,
 }
 impl<F: FnMut() -> Result<(), ChildError> + Send> Cooperative<F> {
-    pub(super) fn new(models: ChildModels, pump: F) -> Self {
+    pub(crate) fn new(models: ChildModels, pump: F) -> Self {
         Self {
             models,
             pump: Mutex::new(pump),
@@ -49,6 +49,10 @@ impl<F: FnMut() -> Result<(), ChildError> + Send> Models for Cooperative<F> {
     fn language_probe(&self, pcm: &[f32]) -> Result<LanguageProbeOut, ChildError> {
         self.yield_live()?;
         self.models.language_probe(pcm)
+    }
+    fn align_text(&self, pcm: &[f32], text: &str) -> Result<Vec<TimedUnit>, ChildError> {
+        self.yield_live()?;
+        self.models.align_text(pcm, text)
     }
     fn ctc_scores(&self, pcm: &[f32], token_ids: &[i32]) -> Result<CtcScoresOut, ChildError> {
         self.yield_live()?;

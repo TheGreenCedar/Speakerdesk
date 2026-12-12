@@ -57,6 +57,7 @@ impl RuntimeUpdates {
 
     fn view(&self, admission: &Admission) -> Value {
         let mut value = self.status.clone();
+        value["busy"] = json!(admission.busy());
         value["reserved"] = json!(admission.reserved() || value["reserved"] == true);
         value
     }
@@ -387,8 +388,10 @@ mod tests {
             json!({"op":"status","id":1,"state":"available"}),
         );
         let lease = admission.lease(Activity::Import).unwrap();
+        assert_eq!(updates.view(&admission)["busy"], true);
         assert!(updates.request(&admission, operation("download")).is_err());
         drop(lease);
+        assert_eq!(updates.view(&admission)["busy"], false);
         updates.request(&admission, operation("download")).unwrap();
         updates.handle(&admission, json!({"op":"status","id":1,"state":"ready"}));
         updates.request(&admission, operation("install")).unwrap();

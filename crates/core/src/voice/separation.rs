@@ -299,7 +299,7 @@ mod tests {
                 &policy.separator_model,
                 &policy.calibration.model,
                 &[vec![vec![1., 0., 0.], vec![0., 1., 0.]], unknown.clone()],
-                &[known.clone()]
+                std::slice::from_ref(&known)
             )
             .unwrap(),
             [None, None]

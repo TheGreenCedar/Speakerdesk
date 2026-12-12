@@ -105,14 +105,7 @@ impl ApplicationModels for NativeModels {
         pcm: &[f32],
         language: &str,
         cancellation: &CancellationToken,
-    ) -> Result<
-        (
-            speakerdesk_core::ipc::SeparatedAudio,
-            [speakerdesk_core::separation::CandidateVoice; 2],
-            [Vec<(usize, usize)>; 2],
-        ),
-        String,
-    > {
+    ) -> Result<speakerdesk_core::separation::SeparatedVoices, String> {
         speakerdesk_core::separation::run_with_evidence(
             &self.supervisor.models(cancellation.clone()),
             pcm,
@@ -316,7 +309,7 @@ impl NativeModels {
         let mut ordinary_errors = true;
         let mut alignment = None;
         let mut voice = None;
-        for (index, artifact) in artifacts.iter().enumerate() {
+        for artifact in &artifacts {
             if cancel.is_cancelled() {
                 return Err("Model setup cancelled".into());
             }
@@ -339,7 +332,9 @@ impl NativeModels {
                 if loaded.len() != 1 || !loaded[0].ok || loaded[0].model != identity {
                     return Err("Model initialization returned an unexpected identity".into());
                 }
-                if artifact.id == "coarse-alignment" {
+                if artifact.id == "cohere-nano" {
+                    alignment = Some(Arc::new(speakerdesk_core::alignment::Vocabulary::Nano));
+                } else if artifact.id == "coarse-alignment" {
                     let tokens = std::fs::read_to_string(
                         self.model_root.join("coarse-alignment/tokens.txt"),
                     )
@@ -366,7 +361,10 @@ impl NativeModels {
                 Err(error) => {
                     ordinary_errors &= ordinary_error;
                     let message = format!("{}: {error}", artifact.name);
-                    if index < 3 || artifact.id == "mossformer2-16k" {
+                    if !matches!(
+                        artifact.id.as_str(),
+                        "whisper-language" | "coarse-alignment" | "redimnet2-b6"
+                    ) {
                         core_failures.push(message.clone());
                     }
                     failures.push(message);
@@ -485,7 +483,7 @@ fn native_alignment_descriptor() -> &'static speakerdesk_core::timing_policy::De
     }
     #[cfg(not(windows))]
     {
-        &speakerdesk_core::timing_policy::MAC
+        &speakerdesk_core::timing_policy::NANO
     }
 }
 
@@ -1115,18 +1113,28 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/notices", get(notices))
 }
 
-async fn index(State(app): State<AppState>) -> Html<String> {
-    let theme = app
-        .store()
+fn valid_theme(theme: &str) -> bool {
+    // Earlier releases saved the mode alone. Keep those preferences intact.
+    let (family, mode) = theme.split_once(':').unwrap_or(("montreal", theme));
+    matches!(family, "montreal" | "cave" | "aurora" | "ember" | "canopy")
+        && matches!(mode, "system" | "light" | "dark")
+}
+
+pub(crate) fn stored_theme(app: &AppState) -> String {
+    app.store()
         .preference("theme")
         .ok()
         .flatten()
-        .filter(|theme| matches!(theme.as_str(), "system" | "light" | "dark"))
-        .unwrap_or_else(|| "system".into());
+        .filter(|theme| valid_theme(theme))
+        .unwrap_or_else(|| "system".into())
+}
+
+async fn index(State(app): State<AppState>) -> Html<String> {
     Html(
         include_str!("../../../speakerdesk/templates/index.html")
             .replace("{{token}}", app.token())
-            .replace("{{theme}}", &theme)
+            .replace("{{theme}}", &stored_theme(&app))
+            .replace("{{version}}", env!("CARGO_PKG_VERSION"))
             .replace("{{platform}}", std::env::consts::OS),
     )
 }
@@ -1145,11 +1153,11 @@ async fn preferences(State(app): State<AppState>, body: Bytes) -> Response {
     let Some(theme) = value
         .get("theme")
         .and_then(serde_json::Value::as_str)
-        .filter(|theme| matches!(*theme, "system" | "light" | "dark"))
+        .filter(|theme| valid_theme(theme))
     else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error":"Choose System, Light or Dark."})),
+            Json(json!({"error":"Choose a theme and appearance from Settings."})),
         )
             .into_response();
     };
@@ -1256,7 +1264,9 @@ async fn setup(State(app): State<AppState>) -> Response {
         let can_download = supported && app.native.get().is_some() && !app.admission.busy() && !app.admission.closed() && !app.admission.reserved();
         let catalog = crate::setup::artifacts();
         let models: Vec<_> = catalog.iter().enumerate().map(|(index, model)| json!({"id":model.id,"name":model.name,"installed":reports.get(index).is_some_and(|r| r.ok),"bytes":model.download_bytes(),"checkpoint":reports.get(index).map(|r| &r.model)})).collect();
-        let alignment = &catalog[4];
+        let remaining = catalog.iter().zip(&models).filter(|(_,row)| row["installed"] != true).map(|(model,_)| model);
+        let alignment = catalog.iter().find(|m| m.id == "coarse-alignment");
+        let timing_bytes = alignment.map_or(0, crate::setup::ModelArtifact::stored_bytes);
         let timing_languages = native_alignment_descriptor().accuracy_languages;
         let timing_accuracy = if timing_languages.is_empty() { "Word times are uncalibrated estimates." } else { "Non-English word times are uncalibrated estimates." };
         let separation = crate::setup::separation_artifact();
@@ -1264,15 +1274,17 @@ async fn setup(State(app): State<AppState>) -> Response {
         let separation_installed = app.native.get().is_some_and(|native|separation.present(&native.model_root));
         let status = if busy || progress.status == "missing" {progress.status} else if progress.error.is_some() {"failed"} else if ready {"ready"} else {"idle"};
         Json(json!({
-            "supported":supported,"ready":ready,"core_ready":core_ready,"automatic_language":automatic,"operation":operation,"setup_history":history,
+            "supported":supported,"setup_available":app.native.get().is_some(),"ready":ready,"core_ready":core_ready,"automatic_language":automatic,"operation":operation,"setup_history":history,
             "status":status,"phase":progress.phase,"error":progress.error,
             "download_required":progress.download_required,
+            "remaining_bytes":remaining.clone().map(|m|m.download_bytes()).sum::<u64>(),
+            "remaining_storage":remaining.map(|m|m.stored_bytes()).sum::<u64>(),
             "models":models,"total_bytes":catalog.iter().map(|m| m.download_bytes()).sum::<u64>(),
             "separation":{"installed":separation_installed,"ready":app.models().separation_available(),"bytes":separation.download_bytes(),"can_download":can_download,"active":separation_setup && busy},
             "downloaded_bytes":progress.downloaded_bytes,"required_free_bytes":catalog.iter().map(|m| m.stored_bytes()).sum::<u64>(),
             "can_download":can_download,"can_cancel":busy && app.native.get().is_some(),
-            "alignment":{"id":alignment.id,"status":if busy {progress.status}else if timing {"ready"}else {"idle"},"ready":timing,"can_download":false,
-                "supported_languages":languages::LANGUAGES.iter().map(|(code,_)| *code).collect::<Vec<_>>(),"timing_accuracy_calibrated_languages":timing_languages,"total_bytes":alignment.download_bytes(),"stored_bytes":alignment.stored_bytes(),"required_free_bytes":alignment.stored_bytes(),
+            "alignment":{"embedded":alignment.is_none(),"id":alignment.map_or("cohere-nano", |m| m.id.as_str()),"status":if busy {progress.status}else if timing {"ready"}else {"idle"},"ready":timing,"can_download":false,
+                "supported_languages":languages::LANGUAGES.iter().map(|(code,_)| *code).collect::<Vec<_>>(),"timing_accuracy_calibrated_languages":timing_languages,"total_bytes":alignment.map_or(0, crate::setup::ModelArtifact::download_bytes),"stored_bytes":timing_bytes,"required_free_bytes":timing_bytes,
                 "message":"Supplied-text timing preserves authoritative transcript words. Use Download models below to finish setup for all local models.","phase":progress.phase,"downloaded_bytes":0},
             "voice":{"status":if voice {"ready"}else if busy {progress.status}else {"unavailable"},"enabled":enabled,"available":voice,"released":false,
                 "message":if voice {"Native voice enrollment and manual and automatic checks are available."}else if busy {crate::people_routes::VOICE_SETUP_PENDING}else {"The native voice model did not initialize. Saved voices and names are kept."}},
@@ -1734,7 +1746,7 @@ mod setup_tests {
             .await
             .unwrap();
         assert_eq!(failed_people["readiness_code"], "runtime_unqualified");
-        assert_eq!(failed_people["next_action"], "updates");
+        assert_eq!(failed_people["next_action"], "models");
         assert_eq!(failed["can_cancel"], false);
         assert_eq!(failed["operation"]["target"], "models");
         assert_eq!(failed["operation"]["status"], "failed");

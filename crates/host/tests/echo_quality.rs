@@ -146,8 +146,7 @@ fn native_echo_quality_on_frozen_simulated_room() {
         };
         let near: Vec<f32> = near_source
             .iter()
-            .enumerate()
-            .map(|(_, &v)| if far_only { 0. } else { v })
+            .map(|&v| if far_only { 0. } else { v })
             .collect();
         let echo: Vec<f32> = (0..SAMPLES)
             .map(|index| {

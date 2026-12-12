@@ -40,6 +40,7 @@ impl ApplicationModels for Replay {
             text: "Bonjour tout le monde.".into(),
             language: language.into(),
             review: false,
+            partial: false,
             transcription_review: None,
             retry_parts: vec![json!({"start":0.,"end":1.,"text":"Bonjour tout le monde."})],
         })
