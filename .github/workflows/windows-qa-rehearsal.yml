@@ -1,0 +1,52 @@
+name: Windows installed QA rehearsal
+on:
+  push:
+    branches: [codex/windows-cloud-build-080]
+    paths:
+      - .github/workflows/windows-qa-rehearsal.yml
+      - .github/windows-qa/**
+permissions:
+  contents: read
+jobs:
+  rehearse:
+    if: github.actor == 'TheGreenCedar' && github.repository == 'TheGreenCedar/Speakerdesk'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rehearse the upgrade baseline using the public 0.7.9 installer
+        shell: powershell
+        env:
+          SDQA_HOST_TYPE: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'sd-079-rehearsal'
+          New-Item -Path $folder -ItemType Directory | Out-Null
+          $manifest = 'https://github.com/TheGreenCedar/Speakerdesk/releases/download/v0.7.9/artifact-manifest-windows-x86_64.json'
+          Invoke-WebRequest -UseBasicParsing -Uri $manifest -OutFile "$folder\artifact-manifest.json" -TimeoutSec 90
+          $file = 'Speakerdesk_0.7.9_x64-setup.exe'
+          $uri = "https://rootandruntime.com/downloads/speakerdesk/releases/0.7.9/$file"
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile "$folder\$file" -TimeoutSec 100
+          if ((Get-FileHash -LiteralPath "$folder\$file").Hash -ne 'c070a5b03c5a09766ff51c4978995555694b41e99909bf85a9d3c0a82afdc2bd') {
+              throw 'Public installer differs from the verified 0.7.9 local candidate.'
+          }
+          $qa = @{
+              Candidate = $folder
+              ManifestSHA256 = '872aab7ee1326bfd4d6ac6de4b89bc707300606523ca58c1bb64df82b7a32052'
+              SourceCommit = '9218d56b6273b1188c2fb13e3cd8d9d06e4180e3'
+              Version = '0.7.9'
+              Proof = "$env:RUNNER_TEMP\sd-079-proof"
+          }
+          & ".github\windows-qa\Invoke-HostedQA.ps1" @qa
+      - name: Preserve observations only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-079-qa-rehearsal
+          path: |
+            ${{ runner.temp }}/sd-079-proof/runner.json
+            ${{ runner.temp }}/sd-079-proof/verification.json
+          retention-days: 1
+          if-no-files-found: warn
