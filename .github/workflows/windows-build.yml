@@ -52,9 +52,11 @@ jobs:
           if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.0' -or $m.public_ready -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected package identity' }
           $file = Join-Path $out $m.installer.name
           if ((Get-FileHash $file).Hash -ne $m.installer.sha256) { throw 'Unexpected installer digest' }
-          $dest = Join-Path $env:RUNNER_TEMP test-install
-          $proc = Start-Process -FilePath $file -ArgumentList '/S', '/CURRENTUSER', "/D=$dest" -Wait -PassThru
+          $proc = Start-Process -FilePath $file -ArgumentList '/S', '/CurrentUser', '/NS' -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
+          $key = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Speakerdesk'
+          $dest = $key.InstallLocation.Trim('"')
+          if (!$dest.StartsWith("$env:LOCALAPPDATA\", [StringComparison]::OrdinalIgnoreCase) -or $key.DisplayVersion -ne $m.version -or $key.CurrentUser -ne '1') { throw 'Invalid per-user installation' }
           foreach ($item in $m.installed_payloads.psobject.Properties) {
             if ((Get-FileHash (Join-Path $dest $item.Name)).Hash -ne $item.Value) { throw "Installed file mismatch $($item.Name)" }
           }
