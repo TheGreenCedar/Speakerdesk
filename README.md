@@ -6,7 +6,7 @@ Speakerdesk records meetings, labels speakers and lets you write or dictate note
 
 [Build and run the experimental Linux desktop app on Fedora x86-64](docs/linux.md)
 
-## Meetings and notes in 0.8.0
+## Meetings and notes
 
 Choose **New meeting** to record or **Import audio** to transcribe a file. Click a timestamp to hear that passage. Open the speaker count under the title to name someone. **Remember voice** is optional and needs your approval before Speakerdesk saves a voice for future meetings.
 
@@ -24,13 +24,15 @@ Click **New note** to write on its own or beside a meeting. The first line becom
 
 ## Dictate in a note or another app
 
-1. Open **Dictation** in the sidebar. To use another app, turn on **Use in other apps** and allow any access Speakerdesk requests.
+1. Open **Dictation** in the sidebar and allow any access Speakerdesk needs. **Use in other apps** starts on.
 2. Click where you want the words. Hold **Ctrl + Shift + Space**, wait for **Listening**, then speak for up to 24 seconds. Release to insert or press **Esc** to cancel.
-3. To change the shortcut, click the keys in **Dictation** and press your preferred combination. The same shortcut works in notes and other apps. Speakerdesk remembers the keys. Turn on access to other apps each time you open Speakerdesk.
+3. To change the shortcut, click the keys in **Dictation** and press your preferred combination. The same shortcut works in notes and other apps. Speakerdesk remembers the keys and whether you want them to work in other apps.
 
 In a note you can also hold the microphone button. If your cursor moves, check the field before copying a draft. Speakerdesk never presses Send.
 
 ## Speakers and appearance
+
+After recording or importing, Speakerdesk can separate two or three people talking at once. When it finds distinct voices with usable words, each gets an editable line. Click the timestamp to hear just that voice. To go back, open the first line’s details and choose **Undo separation** before editing. If the split is unclear, Speakerdesk keeps the original.
 
 Speakerdesk can follow more than eight people taking turns when it hears enough clear speech from each person. Check the names before sharing. If someone has the wrong name, open the speaker list and select the pencil beside their name.
 
@@ -43,9 +45,9 @@ Choose from five palettes in **Settings → Appearance**. Each works in light mo
 
 ## Setup and upgrades
 
-On Apple Silicon with macOS 15 or later, 0.8.0 uses Cohere Transcribe 2 Nano for speech and word timing. Choose **Download models** after upgrading. A fully set-up 0.7.9 library needs about 468 MB for Nano. A fresh setup downloads about 1.44 GB. Older model files stay on disk. Opening a library in 0.8.0 adds support for notes. Downgrading that library is unsupported.
+Upgrading a fully set-up 0.8.0 installation adds a three-voice model. Choose **Download models** in **Settings** for about 225 MB of downloads and 449 MB of additional disk space. Your existing model files stay in place.
 
-Windows x64 uses a separate timing model alongside the March Cohere model. A fresh setup downloads about 3.22 GB. Both platforms use Whisper tiny for language detection. Allow additional space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
+Apple Silicon with macOS 15 or later uses Cohere Transcribe 2 Nano for speech and word timing. A fresh setup downloads about 1.67 GB. Windows x64 uses a separate timing model alongside the March Cohere model and downloads about 3.45 GB. Both platforms use Whisper tiny for language detection. Allow additional space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
 
 ## Development
 

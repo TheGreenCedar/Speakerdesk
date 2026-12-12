@@ -26,6 +26,22 @@ const JOB: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const INTERRUPTED: &str = "cccccccccccccccccccccccccccccccc";
 const SEPARATION_STOPPED: &str = "Voice separation stopped. Existing words and audio are retained.";
 
+const ORIGINAL: &str = "send the draft after lunch";
+const PAIR: [&str; 2] = ["send the draft", "after lunch"];
+const TRIO: [&str; 3] = ["send the draft", "after lunch", "sounds good"];
+
+// Different tones on the PCM16 grid let us check exact crops after a WAV round trip.
+fn tone(channel: usize, i: usize) -> f32 {
+    let hz = [173., 293., 389.][channel];
+    let phase = std::f64::consts::TAU * hz * i as f64 / 16000.;
+    let gain = if channel == 0 { -8192. } else { 8192. };
+    (phase.cos() * gain).round() as f32 / 32768.
+}
+
+fn track(channel: usize, len: usize) -> Vec<f32> {
+    (0..len).map(|i| tone(channel, i)).collect()
+}
+
 struct Replay {
     entered: AtomicBool,
     release: (Mutex<bool>, Condvar),
@@ -34,6 +50,7 @@ struct Replay {
     document: Option<Document>,
     available: bool,
     empty_voice: bool,
+    missing_speech: bool,
     calls: AtomicUsize,
     identity: Option<Arc<IdentityReplay>>,
 }
@@ -72,13 +89,17 @@ impl Replay {
             document: None,
             available: true,
             empty_voice: false,
+            missing_speech: false,
             calls: AtomicUsize::new(0),
             identity: None,
         }
     }
-    fn release(&self) {
+    fn release_separation(&self) {
         *self.release.0.lock().unwrap() = true;
         self.release.1.notify_all();
+    }
+    fn release(&self) {
+        self.release_separation();
         if let Some(identity) = &self.identity {
             *identity.release.0.lock().unwrap() = true;
             identity.release.1.notify_all();
@@ -107,11 +128,10 @@ impl ApplicationModels for Replay {
     ) -> Result<speakerdesk_core::separation::SeparatedVoices, String> {
         self.separate_passage(pcm, language, cancellation)
             .map(|(audio, voices)| {
-                let ranges = if self.identity.is_some() {
-                    [vec![(0, pcm.len())], vec![(0, pcm.len())]]
-                } else {
-                    [Vec::new(), Vec::new()]
-                };
+                let mut ranges = std::array::from_fn(|_| vec![(0, pcm.len())]);
+                if self.missing_speech {
+                    ranges[1].clear();
+                }
                 (audio, voices, ranges)
             })
     }
@@ -138,7 +158,7 @@ impl ApplicationModels for Replay {
             model: separated_policy().calibration.model,
             clip: voice::ClipEmbedding {
                 clean: true,
-                vector: if pcm[0] < 0.4 {
+                vector: if pcm[0] < 0. {
                     vec![1., 0., 0.]
                 } else {
                     vec![0., 1., 0.]
@@ -156,10 +176,14 @@ impl ApplicationModels for Replay {
         Ok((
             SeparatedAudio {
                 model: speakerdesk_core::separation::THREE_MODEL.into(),
-                channels: std::array::from_fn(|i| vec![(i + 1) as f32 / 4.; pcm.len()]),
+                channels: std::array::from_fn(|i| track(i, pcm.len())),
             },
             std::array::from_fn(|i| CandidateVoice {
-                text: format!("estimate {i}"),
+                text: if self.empty_voice && i == 2 {
+                    String::new()
+                } else {
+                    TRIO[i].into()
+                },
                 language: language.into(),
                 review: false,
                 transcription_review: None,
@@ -187,13 +211,13 @@ impl ApplicationModels for Replay {
         Ok((
             SeparatedAudio {
                 model: MODEL.into(),
-                channels: [vec![0.25; pcm.len()], vec![0.5; pcm.len()]],
+                channels: std::array::from_fn(|i| track(i, pcm.len())),
             },
             std::array::from_fn(|channel| CandidateVoice {
                 text: if self.empty_voice && channel == 1 {
                     String::new()
                 } else {
-                    format!("estimated voice {channel}")
+                    PAIR[channel].into()
                 },
                 language: "en".into(),
                 review: false,
@@ -210,7 +234,7 @@ impl ApplicationModels for Replay {
     ) -> Result<PassageCandidate, String> {
         assert_eq!(
             pcm,
-            vec![0.25; 16000],
+            &track(0, 32000)[40000 - 32062..56000 - 32062],
             "retry must crop Voice A, using its local clock"
         );
         self.retried.store(true, Ordering::SeqCst);
@@ -307,6 +331,32 @@ impl Host {
         assert_eq!(response.status(), expected, "{}", suffix);
         response.json().await.unwrap()
     }
+    async fn check_exports(&self, words: &[&str]) {
+        for kind in ["txt", "srt", "vtt", "json"] {
+            let body = self
+                .request(reqwest::Method::GET, &format!("/export/{kind}"), None)
+                .await
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!body.contains(ORIGINAL), "{kind}");
+            assert!(!body.contains("[Needs review"), "{kind}");
+            let mut remaining = body.as_str();
+            for (label, text) in ["Voice A", "Voice B", "Voice C"].iter().zip(words) {
+                let expected = if kind == "json" {
+                    text.to_string()
+                } else {
+                    format!("{label}: {text}")
+                };
+                remaining = remaining
+                    .split_once(&expected)
+                    .unwrap_or_else(|| panic!("{kind} missing {expected} in order"))
+                    .1;
+            }
+        }
+    }
     async fn stop(self) {
         let _ = self.shutdown.send(());
         tokio::time::timeout(Duration::from_secs(3), self.server)
@@ -317,7 +367,7 @@ impl Host {
     }
 }
 
-fn fixture(root: &Path, half_sample_start: bool) -> AppState {
+fn fixture(root: &Path, half_sample_start: bool, voices: usize) -> AppState {
     let state = AppState::open(root).unwrap();
     let start = if half_sample_start {
         2. + 1. / 256.
@@ -325,13 +375,57 @@ fn fixture(root: &Path, half_sample_start: bool) -> AppState {
         2.
     };
     let end = start + 2.;
-    let job: Job = serde_json::from_value(json!({"id":JOB,"name":"overlap","status":"ready","language":"en","duration":6.,"created":0.,"updated":0.,"revision":7,"document":{"speakers":{"speaker_0":"Ada","speaker_1":"Bea","multiple_speakers":"Overlapping speakers"},"segments":[{"id":"mixed","start":start,"end":end,"speaker":"multiple_speakers","text":"protected original words","protected_fields":["text"],"machine_revision":2,"audio_revision":0,"alignment":{"mixed":"never copy"},"reading_turns":[{"mixed":"never copy"}],"speaker_activity":{"audio_revision":0,"observed_end_sample":65000,"regions":[{"start_sample":32000,"end_sample":65000,"speakers":["speaker_0","speaker_1"]}]}},{"id":"adjacent","start":4.1,"end":6.,"speaker":"speaker_0","text":"adjacent words"}]}})).unwrap();
+    let origin = (start * 16000_f64).round_ties_even() as usize;
+    let limit = origin + 32000;
+    let job: Job = serde_json::from_value(json!({
+        "id":JOB,"name":"overlap","status":"ready","language":"en","duration":6.,
+        "created":0.,"updated":0.,"revision":7,"document":{
+            "speakers":{"speaker_0":"Ada","speaker_1":"Bea","multiple_speakers":"Overlapping speakers"},
+            "segments":[{
+                "id":"mixed","start":start,"end":end,"speaker":"multiple_speakers","text":ORIGINAL,
+                "machine_revision":2,"audio_revision":0,
+                "speaker_activity":{"audio_revision":0,"observed_end_sample":limit,"regions":[{
+                    "start_sample":origin,"end_sample":limit,"speakers":["speaker_0","speaker_1"]
+                }]}
+            },{"id":"adjacent","start":4.1,"end":6.,"speaker":"speaker_0","text":"adjacent words"}]
+        }
+    })).unwrap();
     let folder = root.join(JOB);
     std::fs::create_dir_all(&folder).unwrap();
     let mut writer = audio::RecordingWriter::create(folder.join("audio.wav")).unwrap();
-    writer.write_samples(&vec![0.125; 96000]).unwrap();
+    let mut recording = track(0, 96000);
+    for (i, sample) in recording[origin..limit].iter_mut().enumerate() {
+        *sample = (0..voices).map(|channel| tone(channel, i)).sum();
+    }
+    writer.write_samples(&recording).unwrap();
     state.insert_job(job);
     state
+}
+
+fn published<'a>(job: &'a Value, words: &[&str]) -> &'a str {
+    let rows = job["document"]["segments"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.get("separation_candidate").is_none())
+    );
+    assert_eq!(rows.len(), words.len() + 1);
+    assert!(job.get("separation_error").is_none());
+    let episode = rows[0]["separation"]["episode_id"].as_str().unwrap();
+    for (channel, text) in words.iter().enumerate() {
+        let row = &rows[channel];
+        assert_eq!(row["separation"]["episode_id"], episode);
+        assert_eq!(row["separation"]["channel"], channel);
+        assert_eq!(row["separation"]["original_id"], "mixed");
+        assert_eq!(row["text"], *text);
+        assert_eq!(row["speaker"], "unassigned");
+        assert_eq!(row["review"], false);
+        assert_eq!(row["voice_eligible"], false);
+        assert!(row.get("speaker_activity").is_none());
+        assert!(row.get("alignment").is_none());
+        assert!(row.get("reading_turns").is_none());
+    }
+    assert_eq!(rows.last().unwrap()["id"], "adjacent");
+    episode
 }
 
 fn segment<'a>(job: &'a Value, id: &str) -> &'a Value {
@@ -352,12 +446,11 @@ fn stored(root: &Path) -> Job {
 }
 
 fn automatic_fixture(root: &Path, blocked: bool, mode: &str) -> (AppState, Arc<Replay>) {
-    let state = fixture(root, false);
+    let state = fixture(root, false, 2);
     let mut job = stored(root);
     let mut document = job.document.take().unwrap();
-    document.segments[0].text = "original mixed words".into();
-    if mode != "protected" {
-        document.segments[0].protected_fields = None;
+    if mode == "protected" {
+        document.segments[0].protected_fields = Some(vec!["text".into()]);
     }
     job.status = "uploaded".into();
     state.insert_job(job);
@@ -365,6 +458,7 @@ fn automatic_fixture(root: &Path, blocked: bool, mode: &str) -> (AppState, Arc<R
     let mut replay = Replay::new(blocked, mode == "failure");
     replay.document = Some(document);
     replay.available = mode != "unavailable";
+    replay.missing_speech = mode == "missing_speech";
     replay.empty_voice = mode == "empty_voice";
     let replay = Arc::new(replay);
     state.set_models(replay.clone());
@@ -391,6 +485,7 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
         "stale_generation",
         "failure",
         "empty_voice",
+        "missing_speech",
         "unrelated",
     ] {
         let temp = tempfile::tempdir().unwrap();
@@ -445,7 +540,7 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
         assert!(finished.get("passage_separation").is_none(), "{mode}");
         if mode == "stale_generation" {
             assert_eq!(finished["message"], "A newer operation owns this message.");
-        } else if matches!(mode, "edit" | "cancel" | "failure" | "empty_voice") {
+        } else if matches!(mode, "edit" | "cancel" | "failure") {
             assert!(
                 finished["separation_error"]
                     .as_str()
@@ -462,29 +557,30 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
             usize::from(!skip),
             "{mode}"
         );
-        let candidate = &finished["document"]["segments"][0]["separation_candidate"];
-        assert_eq!(candidate.is_object(), mode == "unrelated", "{mode}");
         if mode == "unrelated" {
-            let rows = finished["document"]["segments"].as_array().unwrap();
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0]["id"], "mixed");
-            assert_eq!(rows[0]["text"], "original mixed words");
-            assert_eq!(candidate["voices"][0]["text"], "estimated voice 0");
-            assert_eq!(candidate["voices"][1]["text"], "estimated voice 1");
-            assert_eq!(rows[1]["id"], "adjacent");
-            assert_eq!(rows[1]["text"], "my neighbouring correction");
+            published(&finished, &PAIR);
+            assert_eq!(
+                segment(&finished, "adjacent")["text"],
+                "my neighbouring correction"
+            );
             assert_eq!(finished["document"]["speakers"]["speaker_0"], "Renamed Ada");
-            assert!(rows.iter().all(|row| row["separation"].is_null()));
         } else {
             let rows = finished["document"]["segments"].as_array().unwrap();
             assert_eq!(rows.len(), 2, "{mode}");
+            assert!(rows[0].get("separation_candidate").is_none(), "{mode}");
+            assert!(rows[0].get("separation").is_none(), "{mode}");
+            if matches!(mode, "empty_voice" | "missing_speech") {
+                assert!(finished.get("separation_error").is_none());
+                assert!(finished.get("separation_error_segment_id").is_none());
+                assert_ne!(finished["message"], SEPARATION_STOPPED);
+            }
             assert_eq!(rows[0]["id"], "mixed", "{mode}");
             assert_eq!(
                 rows[0]["text"],
                 if mode == "edit" {
                     "my concurrent correction"
                 } else {
-                    "original mixed words"
+                    ORIGINAL
                 },
                 "{mode}"
             );
@@ -500,7 +596,7 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
         }
         assert!(temp.path().join(JOB).join("audio.wav").is_file());
         host.stop().await;
-        if matches!(mode, "cancel" | "failure") {
+        if matches!(mode, "cancel" | "failure" | "empty_voice") {
             let state = AppState::open(temp.path()).unwrap();
             let mut previous = stored(temp.path());
             let mut replay = Replay::new(false, false);
@@ -520,7 +616,7 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
             );
             assert_eq!(
                 host.job().await["document"]["segments"][0]["text"],
-                "original mixed words"
+                ORIGINAL
             );
             host.stop().await;
         }
@@ -528,31 +624,39 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
 }
 
 #[tokio::test]
-async fn automatic_estimates_cannot_replace_a_subsequent_original_text_edit() {
+async fn manual_separation_cannot_replace_protected_words_even_with_a_voice_count_override() {
     let temp = tempfile::tempdir().unwrap();
-    let (state, _) = automatic_fixture(temp.path(), false, "ordinary");
+    let state = fixture(temp.path(), false, 2);
+    let replay = Arc::new(Replay::new(false, false));
+    state.set_models(replay.clone());
     let host = Host::start(state).await;
-    host.post("/run", 202).await;
-    host.state.drain();
-    let pending = host.job().await;
-    let row = &pending["document"]["segments"][0];
-    let episode = row["separation_candidate"]["id"].as_str().unwrap();
-    let edited = host.request(reqwest::Method::PATCH, "/segments/mixed",
-        Some(json!({"segment_revision":row["machine_revision"],"changes":{"text":"My reviewed original words."}})))
+    let edited = host
+        .request(
+            reqwest::Method::PATCH,
+            "/segments/mixed",
+            Some(json!({"segment_revision":2,"changes":{"text":"My reviewed original words."}})),
+        )
         .await;
     assert_eq!(edited.status(), 200);
-    host.post(&format!("/separation/{episode}/accept"), 409)
-        .await;
-    let retained = host.job().await;
-    assert_eq!(
-        retained["document"]["segments"][0]["text"],
-        "My reviewed original words."
+    let before = host.job().await;
+    assert!(
+        segment(&before, "mixed")["protected_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("text"))
     );
-    assert_eq!(
-        retained["document"]["segments"].as_array().unwrap().len(),
-        2
-    );
-    assert!(retained["document"]["segments"][0]["separation"].is_null());
+    for request in [
+        json!({"revision":before["revision"],"segment_id":"mixed"}),
+        json!({"revision":before["revision"],"segment_id":"mixed","voices":3}),
+    ] {
+        let response = host
+            .request(reqwest::Method::POST, "/separation", Some(request))
+            .await;
+        assert_eq!(response.status(), 409);
+    }
+    host.state.drain();
+    assert_eq!(replay.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(host.job().await["document"], before["document"]);
     host.stop().await;
 }
 
@@ -564,53 +668,19 @@ async fn automatic_rows_export_restart_restore_and_do_not_repeat_the_same_source
     let host = Host::start(state).await;
     host.post("/run", 202).await;
     host.state.drain();
-    let pending = host.job().await;
-    let original = &pending["document"]["segments"][0];
-    assert_eq!(original["id"], "mixed");
-    assert_eq!(original["text"], "original mixed words");
-    assert!(original["separation"].is_null());
-    let episode = original["separation_candidate"]["id"]
-        .as_str()
-        .expect("automatic estimates must remain reviewable until explicit acceptance")
-        .to_owned();
-    for kind in ["txt", "srt", "vtt"] {
-        let body = host
-            .request(reqwest::Method::GET, &format!("/export/{kind}"), None)
-            .await
-            .text()
-            .await
-            .unwrap();
-        assert!(body.contains("original mixed words"));
-        assert!(!body.contains("estimated voice 0"));
-    }
-    host.stop().await;
-    let state = AppState::open(temp.path()).unwrap();
-    state.set_models(replay.clone());
-    let host = Host::start(state).await;
-    assert_eq!(host.job().await["document"], pending["document"]);
-    assert_eq!(replay.calls.load(Ordering::SeqCst), 1);
-    let split = host
-        .post(&format!("/separation/{episode}/accept"), 200)
-        .await;
+    let split = host.job().await;
+    let episode = published(&split, &PAIR);
     let rows = split["document"]["segments"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
-    let episode = rows[0]["separation"]["episode_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     for (channel, row) in rows.iter().enumerate().take(2) {
-        assert_eq!(row["separation"]["channel"], channel);
         assert_eq!(row["separation"]["origin_sample"], 32000);
         assert_eq!(row["separation"]["length_samples"], 32000);
-        assert!(row.get("alignment").is_none());
-        assert!(row.get("reading_turns").is_none());
         let asset = temp
             .path()
             .join(JOB)
             .join("separated")
             .join(format!("{episode}-{channel}.wav"));
         let samples = audio::read_pcm16(asset).unwrap();
-        assert_eq!(samples, vec![if channel == 0 { 0.25 } else { 0.5 }; 32000]);
+        assert_eq!(samples, track(channel, 32000));
         let response = host
             .request(
                 reqwest::Method::GET,
@@ -621,18 +691,7 @@ async fn automatic_rows_export_restart_restore_and_do_not_repeat_the_same_source
         assert_eq!(response.status(), 200);
         assert!(response.bytes().await.unwrap().len() > 44);
     }
-    for kind in ["txt", "srt", "vtt", "json"] {
-        let response = host
-            .request(reqwest::Method::GET, &format!("/export/{kind}"), None)
-            .await;
-        assert_eq!(response.status(), 200);
-        let body = response.text().await.unwrap();
-        assert!(body.find("estimated voice 0").unwrap() < body.find("estimated voice 1").unwrap());
-        assert!(!body.contains("original mixed words"));
-        if kind != "json" {
-            assert!(body.contains("Voice A") && body.contains("Voice B"));
-        }
-    }
+    host.check_exports(&PAIR).await;
     assert_eq!(replay.calls.load(Ordering::SeqCst), 1);
     host.stop().await;
 
@@ -644,10 +703,7 @@ async fn automatic_rows_export_restart_restore_and_do_not_repeat_the_same_source
     let restored = host
         .post(&format!("/separation/{episode}/restore"), 200)
         .await;
-    assert_eq!(
-        restored["document"]["segments"][0]["text"],
-        "original mixed words"
-    );
+    assert_eq!(restored["document"]["segments"][0]["text"], ORIGINAL);
     for _ in 0..2 {
         let current = host.job().await;
         let response = host
@@ -694,10 +750,7 @@ async fn automatic_rows_export_restart_restore_and_do_not_repeat_the_same_source
         finished["document"]["segments"].as_array().unwrap().len(),
         2
     );
-    assert_eq!(
-        finished["document"]["segments"][0]["text"],
-        "original mixed words"
-    );
+    assert_eq!(finished["document"]["segments"][0]["text"], ORIGINAL);
     assert_eq!(
         std::fs::read(temp.path().join(JOB).join("audio.wav")).unwrap(),
         original_audio
@@ -706,7 +759,7 @@ async fn automatic_rows_export_restart_restore_and_do_not_repeat_the_same_source
 }
 
 #[tokio::test]
-async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_receipts() {
+async fn published_rows_get_identity_checks_without_blocking_edits_or_overriding_newer_work() {
     for mode in [
         "match",
         "cancel",
@@ -717,7 +770,7 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
         "profile",
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let (state, mut replay) = automatic_fixture(temp.path(), false, "ordinary");
+        let (state, mut replay) = automatic_fixture(temp.path(), true, "ordinary");
         state.set_models(Arc::new(speakerdesk_host::routes::UnavailableModels));
         let replay_mut = Arc::get_mut(&mut replay).unwrap();
         replay_mut.document.as_mut().unwrap().provenance = Some(json!({"kind":"local_inference"}));
@@ -759,23 +812,9 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
         let profiles_before = store.voice_profiles().unwrap();
         let host = Host::start(state).await;
         host.post("/run", 202).await;
-        host.state.drain();
-        let pending = host.job().await;
-        assert_eq!(pending["document"]["segments"][0]["id"], "mixed");
-        assert_eq!(
-            pending["document"]["segments"][0]["text"],
-            "original mixed words"
-        );
-        assert!(
-            !identity.entered.load(Ordering::SeqCst),
-            "unaccepted estimates cannot run identity work"
-        );
-        let episode = pending["document"]["segments"][0]["separation_candidate"]["id"]
-            .as_str()
-            .unwrap();
-        let accepted = host
-            .post(&format!("/separation/{episode}/accept"), 200)
-            .await;
+        wait_separation(&replay).await;
+        let separating = stored(temp.path());
+        replay.release_separation();
         tokio::time::timeout(Duration::from_secs(3), async {
             while !identity.entered.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -783,12 +822,20 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
         })
         .await
         .unwrap();
+        let split = host.job().await;
+        let episode = published(&split, &PAIR);
+        let recognizing = stored(temp.path());
         assert_eq!(
-            stored(temp.path()).extra["voice_checks"]
-                .as_object()
-                .unwrap()
-                .len(),
-            2
+            recognizing.extra["operation_generation"],
+            separating.extra["operation_generation"]
+        );
+        assert_eq!(separating.extra["passage_separation"]["id"], episode);
+        let checks = recognizing.extra["voice_checks"].as_object().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(
+            checks.values().all(
+                |check| check["separation_episode"] == episode && check["status"] == "checking"
+            )
         );
         match mode {
             "cancel" => {
@@ -803,10 +850,10 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
                 host.state.insert_job(job);
             }
             "edit" => {
-                let row = &accepted["document"]["segments"][0];
+                let row = &split["document"]["segments"][0];
                 let response = host.request(reqwest::Method::PATCH,
                     &format!("/segments/{}", row["id"].as_str().unwrap()),
-                    Some(json!({"segment_revision":row["machine_revision"],"changes":{"text":"Reviewed accepted words."}}))).await;
+                    Some(json!({"segment_revision":row["machine_revision"],"changes":{"text":"Corrected words."}}))).await;
                 assert_eq!(response.status(), 200);
             }
             "preference" => {
@@ -852,7 +899,7 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
                 .text()
                 .await
                 .unwrap();
-            assert!(exported.contains("Lin") && exported.contains("estimated voice 0"));
+            assert!(exported.contains("Lin") && exported.contains(PAIR[0]));
             host.stop().await;
             let _reopened = AppState::open(temp.path()).unwrap();
             assert_eq!(stored(temp.path()).document, durable.document);
@@ -865,9 +912,9 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
             assert_eq!(
                 finished["document"]["segments"][0]["text"],
                 if mode == "edit" {
-                    "Reviewed accepted words."
+                    "Corrected words."
                 } else {
-                    "estimated voice 0"
+                    PAIR[0]
                 },
                 "{mode}"
             );
@@ -889,57 +936,21 @@ async fn accepted_identity_checks_keep_unknown_siblings_and_reject_superseded_re
 }
 
 #[tokio::test]
-async fn candidate_accept_restart_edit_retry_and_exports_keep_the_two_audio_clocks() {
+async fn manual_separation_restart_edit_retry_and_exports_keep_the_two_audio_clocks() {
     let temp = tempfile::tempdir().unwrap();
-    let state = fixture(temp.path(), true);
+    let state = fixture(temp.path(), true, 2);
     state.set_models(Arc::new(Replay::new(false, false)));
     let host = Host::start(state).await;
     let original = host.job().await["document"]["segments"][0].clone();
     host.begin().await;
     host.state.drain();
-    let pending = host.job().await;
-    let episode = pending["document"]["segments"][0]["separation_candidate"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(pending["document"]["segments"][0]["text"], original["text"]);
-    for kind in ["txt", "srt", "vtt", "json"] {
-        let body = host
-            .request(reqwest::Method::GET, &format!("/export/{kind}"), None)
-            .await
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(body.contains("protected original words"));
-        assert!(
-            !body.contains("estimated voice"),
-            "pending candidates cannot become {kind} export content"
-        );
-    }
-    host.stop().await;
-    let host = Host::start(AppState::open(temp.path()).unwrap()).await;
-    assert_eq!(
-        host.job().await["document"]["segments"][0]["separation_candidate"]["id"],
-        episode
-    );
-    let accepted = host
-        .post(&format!("/separation/{episode}/accept"), 200)
-        .await;
-    assert_eq!(accepted["message"], "Separated voices saved.");
-    let rows = accepted["document"]["segments"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[2]["id"], "adjacent");
+    let split = host.job().await;
+    let episode = published(&split, &PAIR);
+    assert_eq!(split["message"], "Separated voices saved.");
+    let rows = split["document"]["segments"].as_array().unwrap();
     assert_eq!(rows[0]["separation"]["origin_sample"], 32062);
     assert_eq!(rows[1]["separation"]["length_samples"], 32000);
-    assert_eq!(rows[0]["speaker"], "unassigned");
-    assert!(
-        rows[..2]
-            .iter()
-            .all(|row| row.get("alignment").is_none() && row.get("reading_turns").is_none())
-    );
-    let mut forged = accepted["document"].clone();
+    let mut forged = split["document"].clone();
     forged["segments"][0]["separation"]["channel"] = json!(1);
     forged["segments"][0]["separation"]["origin_sample"] = json!(0);
     forged["segments"][1]
@@ -951,7 +962,7 @@ async fn candidate_accept_restart_edit_retry_and_exports_keep_the_two_audio_cloc
         .request(
             reqwest::Method::PUT,
             "/transcript",
-            Some(json!({"revision":accepted["revision"],"document":forged})),
+            Some(json!({"revision":split["revision"],"document":forged})),
         )
         .await;
     assert_eq!(
@@ -966,29 +977,16 @@ async fn candidate_accept_restart_edit_retry_and_exports_keep_the_two_audio_cloc
             rows[channel]["separation"]
         );
     }
-    for kind in ["txt", "srt", "vtt", "json"] {
-        let body = host
-            .request(reqwest::Method::GET, &format!("/export/{kind}"), None)
-            .await
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(!body.contains("protected original words"));
-        assert!(body.find("estimated voice 0").unwrap() < body.find("estimated voice 1").unwrap());
-        if kind != "json" {
-            assert!(body.contains("Voice A") && body.contains("Voice B"));
-        }
-    }
+    host.check_exports(&PAIR).await;
     host.stop().await;
     let state = AppState::open(temp.path()).unwrap();
     let replay = Arc::new(Replay::new(false, false));
     state.set_models(replay.clone());
     let host = Host::start(state).await;
-    let accepted = host.job().await;
-    let row_id = accepted["document"]["segments"][0]["id"].as_str().unwrap();
-    let sibling = accepted["document"]["segments"][1].clone();
+    let split = host.job().await;
+    assert_eq!(split["document"], saved["document"]);
+    let row_id = split["document"]["segments"][0]["id"].as_str().unwrap();
+    let sibling = split["document"]["segments"][1].clone();
     let sibling_id = sibling["id"].as_str().unwrap();
     let response = host.request(reqwest::Method::PATCH, &format!("/segments/{row_id}"), Some(json!({"segment_revision":0,"changes":{"text":"my correction","speaker":"speaker_0","start":2.5,"end":3.5}}))).await;
     assert_eq!(response.status(), 200);
@@ -1035,34 +1033,41 @@ async fn candidate_accept_restart_edit_retry_and_exports_keep_the_two_audio_cloc
 
 #[tokio::test]
 async fn edited_cancelled_and_failed_attempts_never_publish_assets_or_replace_words() {
-    for mode in ["edit", "cancel", "failure"] {
+    for mode in ["edit", "cancel", "failure", "second_asset", "empty_voice"] {
         let temp = tempfile::tempdir().unwrap();
-        let state = fixture(temp.path(), false);
-        let replay = Arc::new(Replay::new(true, mode == "failure"));
+        let state = fixture(temp.path(), false, 2);
+        let mut replay = Replay::new(true, mode == "failure");
+        replay.empty_voice = mode == "empty_voice";
+        let replay = Arc::new(replay);
         let _release_on_failure = ReleaseOnDrop(replay.clone());
         state.set_models(replay.clone());
         let host = Host::start(state).await;
         let started = host.begin().await;
         let episode = started["passage_separation"]["id"].as_str().unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !replay.entered.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_separation(&replay).await;
         if mode == "edit" {
             let response = host.request(reqwest::Method::PATCH, "/segments/mixed", Some(json!({"segment_revision":2,"changes":{"text":"changed during separation"}}))).await;
             assert_eq!(response.status(), 200);
         } else if mode == "cancel" {
             host.post("/cancel", 200).await;
+        } else if mode == "second_asset" {
+            // Make the second write fail after the first channel has been saved.
+            let directory = temp.path().join(JOB).join("separated");
+            std::fs::create_dir_all(directory.join(format!("{episode}-1.part"))).unwrap();
         }
         replay.release();
         host.state.drain();
         let stopped = host.job().await;
         assert_eq!(stopped["status"], "ready");
         assert!(stopped.get("passage_separation").is_none());
-        assert!(stopped.get("separation_error").is_some());
+        assert_eq!(
+            stopped.get("separation_error").is_some(),
+            mode != "empty_voice",
+            "{mode}"
+        );
+        assert_eq!(stopped["document"]["segments"].as_array().unwrap().len(), 2);
+        assert_eq!(stopped["document"]["segments"][0]["id"], "mixed");
+        assert!(!stored(temp.path()).extra.contains_key("separation_history"));
         assert!(
             stopped["document"]["segments"][0]
                 .get("separation_candidate")
@@ -1073,7 +1078,7 @@ async fn edited_cancelled_and_failed_attempts_never_publish_assets_or_replace_wo
             if mode == "edit" {
                 "changed during separation"
             } else {
-                "protected original words"
+                ORIGINAL
             }
         );
         for channel in 0..2 {
@@ -1092,17 +1097,16 @@ async fn edited_cancelled_and_failed_attempts_never_publish_assets_or_replace_wo
 }
 
 #[tokio::test]
-async fn missing_generated_asset_blocks_atomic_acceptance() {
+async fn missing_generated_audio_still_allows_restoring_the_original() {
     let temp = tempfile::tempdir().unwrap();
-    let state = fixture(temp.path(), false);
+    let state = fixture(temp.path(), false, 2);
     state.set_models(Arc::new(Replay::new(false, false)));
     let host = Host::start(state).await;
+    let before = host.job().await;
     host.begin().await;
     host.state.drain();
-    let before = host.job().await;
-    let episode = before["document"]["segments"][0]["separation_candidate"]["id"]
-        .as_str()
-        .unwrap();
+    let split = host.job().await;
+    let episode = published(&split, &PAIR);
     std::fs::remove_file(
         temp.path()
             .join(JOB)
@@ -1110,9 +1114,6 @@ async fn missing_generated_asset_blocks_atomic_acceptance() {
             .join(format!("{episode}-1.wav")),
     )
     .unwrap();
-    host.post(&format!("/separation/{episode}/accept"), 409)
-        .await;
-    assert_eq!(host.job().await["document"], before["document"]);
     let playback = host
         .request(
             reqwest::Method::GET,
@@ -1121,35 +1122,25 @@ async fn missing_generated_asset_blocks_atomic_acceptance() {
         )
         .await;
     assert_eq!(playback.status(), 404);
-    let kept = host
-        .post(&format!("/separation/{episode}/discard"), 200)
+    let original = host
+        .request(
+            reqwest::Method::GET,
+            &format!("/separation/{episode}/original/audio"),
+            None,
+        )
         .await;
-    assert_eq!(kept["message"], "Original passage kept.");
+    assert_eq!(original.status(), 200);
     assert_eq!(
-        kept["document"]["segments"][0]["text"],
-        "protected original words"
+        original.bytes().await.unwrap(),
+        std::fs::read(temp.path().join(JOB).join("audio.wav")).unwrap()
     );
-    host.begin().await;
-    host.state.drain();
-    let pending = host.job().await;
-    let next_episode = pending["document"]["segments"][0]["separation_candidate"]["id"]
-        .as_str()
-        .unwrap();
-    let accepted = host
-        .post(&format!("/separation/{next_episode}/accept"), 200)
-        .await;
-    assert_eq!(accepted["message"], "Separated voices saved.");
     let restored = host
-        .post(&format!("/separation/{next_episode}/restore"), 200)
+        .post(&format!("/separation/{episode}/restore"), 200)
         .await;
     assert_eq!(restored["message"], "Original passage restored.");
     assert_eq!(
-        restored["document"]["segments"][0],
-        before["document"]["segments"][0]["separation_candidate"]["original"]
-    );
-    assert_eq!(
-        restored["document"]["segments"][1],
-        before["document"]["segments"][1]
+        restored["document"]["segments"],
+        before["document"]["segments"]
     );
     host.stop().await;
 }
@@ -1157,7 +1148,7 @@ async fn missing_generated_asset_blocks_atomic_acceptance() {
 #[tokio::test]
 async fn restart_stops_only_the_interrupted_attempt_and_keeps_original_audio() {
     let temp = tempfile::tempdir().unwrap();
-    let state = fixture(temp.path(), false);
+    let state = fixture(temp.path(), false, 2);
     let initial = Host::start(state.clone()).await;
     let mut stored: Job = serde_json::from_value(initial.job().await).unwrap();
     initial.stop().await;
@@ -1195,24 +1186,23 @@ async fn restart_stops_only_the_interrupted_attempt_and_keeps_original_audio() {
 }
 
 #[tokio::test]
-async fn three_voices_compare_play_accept_reopen_and_restore_as_one_passage() {
-    for detected in [true, false] {
+async fn three_voices_publish_play_reopen_and_restore_as_one_passage() {
+    for (detected, empty_voice) in [(true, false), (false, false), (true, true), (false, true)] {
         let temp = tempfile::tempdir().unwrap();
-        let state = fixture(temp.path(), false);
+        let state = fixture(temp.path(), false, 3);
         let mut job = stored(temp.path());
         let doc = job.document.as_mut().unwrap();
         let row = &mut doc.segments[0];
         if detected {
             row.speaker_activity.as_mut().unwrap()["regions"][0]["speakers"] =
                 json!(["speaker_0", "speaker_1", "speaker_2"]);
-            row.protected_fields = None;
             doc.speakers.insert("speaker_2".into(), "Clay".into());
         } else {
             row.speaker_activity = None;
         }
         let before = serde_json::to_value(&*doc).unwrap();
         let mut models = Replay::new(false, false);
-        models.available = true;
+        models.empty_voice = empty_voice;
         if detected {
             models.document = job.document.take();
             job.status = "uploaded".into();
@@ -1232,12 +1222,20 @@ async fn three_voices_compare_play_accept_reopen_and_restore_as_one_passage() {
             }
         }
         host.state.drain();
-        let comparison = host.job().await;
-        let src = segment(&comparison, "mixed");
-        assert_eq!(src["text"], before["segments"][0]["text"]);
-        let c = &src["separation_candidate"];
-        assert_eq!(c["voices"].as_array().unwrap().len(), 3);
-        let id = c["id"].as_str().unwrap();
+        let split = host.job().await;
+        if empty_voice {
+            assert_eq!(replay.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(split["document"]["segments"], before["segments"]);
+            assert!(split.get("separation_error").is_none());
+            assert!(split.get("passage_separation").is_none());
+            let directory = temp.path().join(JOB).join("separated");
+            assert!(!directory.exists() || std::fs::read_dir(directory).unwrap().next().is_none());
+            host.stop().await;
+            continue;
+        }
+        let id = published(&split, &TRIO);
+        host.check_exports(&TRIO).await;
+        let original = &before["segments"][0];
         for i in 0..=3 {
             let audio = host
                 .request(
@@ -1248,26 +1246,14 @@ async fn three_voices_compare_play_accept_reopen_and_restore_as_one_passage() {
                 .await;
             assert_eq!(audio.status(), if i == 3 { 404 } else { 200 });
         }
-        let split = host.post(&format!("/separation/{id}/accept"), 200).await;
-        assert_eq!(split["document"]["segments"].as_array().unwrap().len(), 4);
-        for i in 0..3 {
-            let row = &split["document"]["segments"][i];
-            assert_eq!(row["separation"]["channel"], i);
-            assert_eq!(row["text"], format!("estimate {i}"));
-            assert_eq!(row["voice_eligible"], false);
-            assert_eq!(row["speaker"], "unassigned");
-        }
         host.stop().await;
         let state = AppState::open(temp.path()).unwrap();
         state.set_models(replay.clone());
         let host = Host::start(state).await;
         assert_eq!(host.job().await["document"], split["document"]);
         let restored = host.post(&format!("/separation/{id}/restore"), 200).await;
-        assert_eq!(segment(&restored, "mixed"), &c["original"]);
-        assert_eq!(
-            segment(&restored, "adjacent"),
-            segment(&comparison, "adjacent")
-        );
+        assert_eq!(segment(&restored, "mixed"), original);
+        assert_eq!(segment(&restored, "adjacent"), segment(&split, "adjacent"));
         assert_eq!(replay.calls.load(Ordering::SeqCst), 1);
         host.stop().await;
     }

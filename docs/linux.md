@@ -9,7 +9,7 @@ Open **Speakerdesk** from the application menu. Choose **New meeting**, **Import
 - Select the microphone and output in **System Settings → Sound** before recording. PipeWire with its Pulse server or PulseAudio must be running. Switching defaults interrupts the meeting. **System audio** includes all apps on the default output. Microphone-only meetings use the output privately for echo cancellation.
 - **Auto** can misidentify short speech and live text can lag behind the recording. For a single-language meeting or note, set that language in Settings. After Stop, wait for the saved transcript to finish.
 - In a note, hold **Ctrl+Shift+Space** or the microphone button and wait for **Listening**. **Dictation → Use in other apps** is on by default. The desktop may ask you to approve the shortcut. Speakerdesk remembers if you turn it off. Use a standard accessible text field with no selection. Check the original field if delivery is uncertain.
-- After Stop, Speakerdesk can match speakers within the same recording using clear solo speech. Choosing **Use both voices** can also match the estimates with a saved voice. For three voices, listen to all three estimates and choose **Use all three voices** or **Keep original**. Accepted trios start unnamed. Separated audio cannot teach Speakerdesk a voice.
+- After Stop, Speakerdesk can match speakers within the same recording using clear solo speech. When two or three voices overlap, Speakerdesk saves a usable split automatically. Click a timestamp to hear one voice. **Undo separation** restores an unchanged group. Pairs can match saved voices. Trios start unnamed. Separated audio cannot teach Speakerdesk a voice.
 
 ## Recognize a speaker in later meetings
 
@@ -35,7 +35,7 @@ From the checkout root, use a new app folder without spaces. Both staging and la
 
 ```bash
 bash scripts/build_linux.sh
-app="$HOME/.local/opt/speakerdesk-fedora-0.8.0"
+app="$HOME/.local/opt/speakerdesk-fedora-0.8.1"
 mkdir -p "$HOME/.local/opt"
 bash scripts/stage_linux.sh "$app"
 bash scripts/register_linux.sh "$app"

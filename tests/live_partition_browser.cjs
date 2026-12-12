@@ -20,6 +20,7 @@ async function main(){
   let recoveryReceipt={schema_version:1,snapshot:{schema_version:1,job_id:jid,name:'Recovery fixture',revision:1,has_unsaved:true,document:{segments:[{start:0,speaker:'Speaker 1',text:'Exact recovered human words.'}]},passage_drafts:[],recoverable_drafts:[],timing_drafts:[]}};
   const recoveryId='a'.repeat(32)+'-'+jid;
   const mutations=[];
+  let separationHistory;
   // Silent audio keeps the real player usable without touching a recording.
   const pcm=Buffer.alloc(44+60*16000*2);pcm.write('RIFF',0);pcm.writeUInt32LE(pcm.length-8,4);pcm.write('WAVEfmt ',8);pcm.writeUInt32LE(16,16);pcm.writeUInt16LE(1,20);pcm.writeUInt16LE(1,22);pcm.writeUInt32LE(16000,24);pcm.writeUInt32LE(32000,28);pcm.writeUInt16LE(2,32);pcm.writeUInt16LE(16,34);pcm.write('data',36);pcm.writeUInt32LE(pcm.length-44,40);
   let holdNext=false,held=null;
@@ -44,6 +45,13 @@ async function main(){
         if(holdNext){holdNext=false;held={res,snapshot};return;}
         if(Number(url.searchParams.get('known_revision'))===job.revision){delete snapshot.document;snapshot.unchanged=true;}
         send(snapshot);return;
+      }
+      if(mode==='--overlap-setup') {
+        if(url.pathname==='/api/notes'){send(req.method==='POST'?{id:'note',revision:1,body:{text:'',links:[]}}:[]);return;}
+        if(url.pathname===`/api/jobs/${jid}/separation/episode/history`){send(separationHistory);return;}
+        if(url.pathname===`/api/jobs/${jid}/separation/episode/restore` && req.method==='POST'){
+          mutations.push('restore');job.document.segments=[separationHistory.original];job.revision++;send(job);return;
+        }
       }
       if(url.pathname==='/api/meeting'){send({status:'idle',duration:0,levels:{microphone:0,system:0},sources:[]});return;}
       if(url.pathname==='/api/people'){send({people:[],voice_available:false});return;}
@@ -98,7 +106,7 @@ async function main(){
     await send('Runtime.enable');await send('Page.enable');await send('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
     await send('Page.navigate',{url:`${base}/?meeting=${jid}`});await wait('typeof selected!=="undefined" && selected?.id && !polling && !meetingPoll');
     const checks=[],measurements=[],source={sha256:{}};
-    for(const file of ['speakerdesk/static/app.js','speakerdesk/static/live_editor.js','speakerdesk/static/style.css','speakerdesk/static/recovery.js','speakerdesk/static/theme.js','speakerdesk/templates/index.html'])source.sha256[file]=createHash('sha256').update(await readFile(join(root,file))).digest('hex');
+    for(const file of ['speakerdesk/static/app.js','speakerdesk/static/live_editor.js','speakerdesk/static/notes.js','speakerdesk/static/style.css','speakerdesk/static/recovery.js','speakerdesk/static/theme.js','speakerdesk/templates/index.html'])source.sha256[file]=createHash('sha256').update(await readFile(join(root,file))).digest('hex');
     if(mode==='--hover-layout') {
       const failures=[];
       for(const state of ['saved','rolling','live'])for(const width of [1280,760]) {
@@ -216,37 +224,65 @@ async function main(){
         measurements.push({width,...placement});await screenshot(`overlap-setup-${width}.png`);
       }
       await evaluate("$('install-models').click()");await wait('retryRoutes.length===1');assert.deepEqual(await evaluate('retryRoutes'),['/api/setup']);checks.push('Visible required-model setup retry above explanation at desktop and narrow widths');
-      await evaluate(`closeSettings();jobFixture=null;doc.speakers={multiple_speakers:'Multiple speakers',speaker_0:'Voice One',speaker_1:'Voice Two'};let offset=0;const words=['First original sentence. ','Second original sentence. ','Third original sentence.'];const row={id:'r0',start:0,end:10,text:words.join(''),speaker:'multiple_speakers',language:'en',refinement_state:'refined',machine_revision:1,reading_turns:words.map((text,i)=>{const start_offset=offset;offset+=text.length;return {text,start_offset,end_offset:offset,start:i,end:i+1,speaker:'speaker_'+(i%2),attribution:'single'};})};row.separation_candidate={id:'estimate',original:structuredClone(row),voices:[{text:'First voice estimate.',language:'en'},{text:'Second voice estimate.',language:'en'}]};doc.segments=[row];selected.status='recording';selected.document=structuredClone(doc);renderEditor();`);
-      for(const width of [1280,760]) {
-        await send('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
-        const state=await evaluate(`(()=>{const c=$('segments').firstElementChild,result=c.querySelector('.separation-comparison');return {comparisonOpen:result.open,turns:c.querySelectorAll('.reading-turn').length,labels:Array.from(c.querySelectorAll('.reading-turn-speaker')).map(e=>e.textContent),play:Array.from(result.querySelectorAll('button')).map(b=>b.textContent),acceptDisabled:Array.from(result.querySelectorAll('button')).find(b=>b.textContent==='Use both voices').disabled,diagnostics:Array.from(c.querySelectorAll('.passage-evidence')).map(d=>({open:d.open,label:d.querySelector('summary').textContent})),overflow:document.body.scrollWidth>innerWidth};})()`);
-        assert.equal(state.comparisonOpen,false);assert.equal(state.turns,3);assert(state.play.includes('Play Voice A') && state.play.includes('Play Voice B') && state.play.includes('Play Original recording'));assert.equal(state.acceptDisabled,true);assert(state.diagnostics.every(d=>!d.open && d.label==='Technical diagnostics'));assert.equal(state.overflow,false);measurements.push({width,...state});await screenshot(`overlap-candidate-${width}.png`);await evaluate("$('segments').querySelector('.separation-comparison').open=true");await screenshot(`overlap-comparison-${width}.png`);await evaluate("$('segments').querySelector('.separation-comparison').open=false");
+      await evaluate("closeSettings();browserSetup.status='ready';browserSetup.separation.ready=true;browserSetup.ready=browserSetup.core_ready=true;refreshSetup()");
+      const words=['First original sentence. ','Second original sentence. ','Third original sentence.'];
+      let offset=0;
+      const original={id:'r0',start:0,end:10,text:words.join(''),speaker:'multiple_speakers',language:'en',refinement_state:'refined',machine_revision:1,
+        reading_turns:words.map((text,i)=>{const start_offset=offset;offset+=text.length;return {text,start_offset,end_offset:offset,start:i,end:i+1,speaker:'speaker_'+(i%2),attribution:'single'};})};
+      const publish=async rows=>{job.document.segments=rows;job.revision++;await evaluate('poll()');};
+      job.document.speakers={multiple_speakers:'Multiple speakers',speaker_0:'Voice One',speaker_1:'Voice Two',unassigned:'Unassigned'};
+      await publish([{...original,separation_candidate:{id:'old',original,voices:[{text:'Old estimate',language:'en'},{text:'Old estimate',language:'en'}]}}]);
+      assert.equal(await evaluate("$('segments').querySelectorAll('.reading-turn').length"),3);
+      assert.doesNotMatch(await evaluate("$('segments').textContent"),/Old estimate|Compare voice|Use both voices|Keep original/);
+      assert.equal(await evaluate("Array.from($('segments').querySelectorAll('.passage-evidence')).every(d=>!d.open && d.querySelector('summary').textContent==='Technical diagnostics')"),true);
+      checks.push('Live speaker paragraphs stay intact with legacy estimates and diagnostics out of the reading view.');
+      job.status='ready';job.refinement_status='complete';job.inference_owned=true;job.passage_separation={segment_id:'r0',phase:'Separating voices…'};
+      await publish([original]);
+      assert.match(await evaluate("$('segments').innerText"),/Separating voices/);
+      await evaluate("$('new-note').click()");await wait("!$('note-pane').hidden");
+      await evaluate("$('note-suggest').click()");await wait("$('quotes').open");
+      assert.match(await evaluate("$('note-suggestions').textContent"),/First original sentence/);
+      delete job.passage_separation;job.inference_owned=false;
+      const lines=['Can we meet tomorrow?','I can do nine.','That works for me.'];
+      for(const count of [2,3]) {
+        const accepted=lines.slice(0,count).map((text,channel)=>({id:'episode-'+channel,start:0,end:10,text,language:'en',speaker:channel===2?'unassigned':'speaker_'+channel,
+          refinement_state:'separated',machine_revision:0,separation:{episode_id:'episode',channel,origin_sample:0,length_samples:160000}}));
+        separationHistory={original,accepted};
+        await publish(accepted);
+        if(count===2) {
+          assert.match(await evaluate("$('note-suggestions').textContent"),/transcript changed/i);
+          await evaluate("$('quotes').close()");await wait("!$('note-suggestions').childElementCount");
+          await evaluate("$('note-suggest').click()");
+          assert.deepEqual(await evaluate("Array.from($('note-suggestions').querySelectorAll('article .quiet'),b=>b.textContent)"),lines.slice(0,count));
+          assert.equal(await evaluate("$('note-text').value"),'');
+          await evaluate("$('quotes').close();$('note-close').click()");await wait("$('note-pane').hidden");
+          checks.push('Publication invalidates open quotes. Reopening lists the published words and leaves the note untouched.');
+        }
+        for(const width of [1280,760]) {
+          await send('Emulation.setDeviceMetricsOverride',{width,height:860,deviceScaleFactor:1,mobile:false});
+          const state=await evaluate(`(()=>{const host=$('segments');return {texts:Array.from(host.querySelectorAll('.segment-body > textarea'),t=>t.readOnly?null:t.value),
+            actions:host.innerText,buttons:Array.from(host.querySelectorAll('.seek'),b=>b.getAttribute('aria-label')),overflow:document.body.scrollWidth>innerWidth};})()`);
+          assert.deepEqual(state.texts,lines.slice(0,count));assert.equal(state.overflow,false);
+          assert.doesNotMatch(state.actions,/Check separated|Compare voice|Use both voices|Use all three voices|Keep original|Review/);
+          assert.equal(state.buttons.length,count);assert(state.buttons.every(label=>label.startsWith('Play separated passage')));
+          measurements.push({width,count,...state});await screenshot(`overlap-${count}-${width}.png`);
+        }
+        await send('Runtime.evaluate',{expression:"window.voiceRow=$('segments').lastElementChild;window.voicePlayback=voiceRow.querySelector('audio');voiceRow.querySelector('.seek').click()",userGesture:true});
+        await wait("!voicePlayback.paused && voicePlayback.currentTime>0 && voiceRow.querySelector('.seek').getAttribute('aria-label').startsWith('Pause')");
+        assert.ok((await evaluate("voicePlayback.currentSrc")).endsWith('/'+(count-1)+'/audio'));
+        await evaluate("voiceRow.querySelector('.seek').click()");await wait("voicePlayback.paused");
+        assert.deepEqual(mutations,[]);
+        checks.push(`${count} editable passages appear directly and the last timestamp plays and pauses its own channel.`);
       }
-      checks.push('Original speaker paragraphs retained beside live candidate playback; acceptance disabled while recording; diagnostics collapsed');
-      await send('Runtime.evaluate',{expression:"$('segments').querySelector('.separation-comparison').open=true;window.voicePlayback=$('segments').querySelectorAll('.separation-playback')[1];voicePlayback.querySelector('button').click()",userGesture:true});
-      await wait("voicePlayback.querySelector('button').textContent==='Pause Voice A' && !voicePlayback.querySelector('audio').paused");
-      await evaluate("voicePlayback.querySelector('button').click()");
-      await wait("voicePlayback.querySelector('button').textContent==='Play Voice A' && voicePlayback.querySelector('audio').paused");
-      checks.push('Generated voice playback can be started and paused from its visible button');
-      await evaluate(`selected.status='ready';selected.refinement_status='complete';jobs.find(job=>job.id===selected.id).status='ready';doc.segments[0].separation_candidate.voices.push({text:'Third voice estimate.',language:'en'});selected.document=structuredClone(doc);setStatus();renderJobs();renderEditor();`);
-      for(const width of [1280,760]) {
-        await send('Emulation.setDeviceMetricsOverride',{width,height:1200,deviceScaleFactor:1,mobile:false});
-        const state=await evaluate(`(()=>{const result=$('segments').querySelector('.separation-comparison');result.open=true;
-          const use=result.querySelector('.primary');return {play:Array.from(result.querySelectorAll('.separation-playback button'),b=>b.textContent),label:use.textContent,disabled:use.disabled,overflow:result.scrollWidth>result.clientWidth || document.body.scrollWidth>innerWidth};})()`);
-        assert.deepEqual(state.play,['Play Original recording','Play Voice A','Play Voice B','Play Voice C']);
-        assert.equal(state.label,'Use all three voices');assert.equal(state.disabled,false);assert.equal(state.overflow,false);
-        measurements.push({width,...state});await screenshot(`overlap-three-${width}.png`);
-      }
-      await send('Runtime.evaluate',{expression:"window.voicePlayback=$('segments').querySelectorAll('.separation-playback')[3];voicePlayback.querySelector('button').click()",userGesture:true});
-      await wait("voicePlayback.querySelector('button').textContent==='Pause Voice C' && !voicePlayback.querySelector('audio').paused");
-      assert.match(await evaluate("voicePlayback.querySelector('audio').currentSrc"),/\/2\/audio$/);
-      await evaluate("voicePlayback.querySelector('button').click()");
-      await wait("voicePlayback.querySelector('button').textContent==='Play Voice C' && voicePlayback.querySelector('audio').paused");
-      assert.doesNotMatch(await evaluate("$('notice').textContent"),/interrupted by a call to pause/);
-      checks.push('Saved three-voice comparison offers all channels and plays Voice C from its own audio route.');
-      await evaluate("delete doc.segments[0].separation_candidate;selected.document=structuredClone(doc);renderEditor();$('segments').querySelector('.passage-details-toggle').click()");
+      await evaluate("$('segments').querySelector('.passage-details-toggle').click()");
+      await wait("Array.from($('segment-details').querySelectorAll('button')).some(b=>b.textContent==='Undo separation' && b.checkVisibility())");
+      await screenshot('overlap-undo.png');
+      await evaluate("Array.from($('segment-details').querySelectorAll('button')).find(b=>b.textContent==='Undo separation').click()");
+      await wait("!retrying && $('segments').querySelectorAll('.reading-turn').length===3");
+      assert.deepEqual(mutations,['restore']);
+      await evaluate("$('segments').querySelector('.passage-details-toggle').click()");
       assert.equal(await evaluate("Array.from($('segment-details').querySelectorAll('button')).some(b=>b.textContent==='Try separating three voices' && b.checkVisibility() && !b.disabled)"),true);
-      await screenshot('overlap-three-details.png');checks.push('Saved Details offers a manual three-voice request without speaker observations.');
+      await screenshot('overlap-three-details.png');checks.push('One Undo separation restores all speaker turns. Details still offers manual three-voice recovery.');
       assert.deepEqual(errors,[]);await writeFile(join(output,'overlap-browser-report.json'),JSON.stringify({fixture:'Synthetic setup and transcript in disposable headless Chrome',modelsOrCaptureExecuted:false,source,checks,measurements,pageErrors:errors},null,2));return;
     }
     if(mode==='--unknown-speakers') {

@@ -257,8 +257,8 @@ pub fn accept(
             row.language = Some(voice.language.clone());
             row.language_detection = None;
             row.transcription_review = voice.transcription_review.clone();
-            row.review = Some(true);
-            row.review_resolution = Some("separated_estimate".into());
+            row.review = Some(voice.review);
+            row.review_resolution = None;
             row.protected_fields = None;
             row.machine_revision = Some(0);
             row.refinement_state = Some("separated".into());

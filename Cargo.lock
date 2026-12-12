@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "speakerdesk"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "accessibility-sys",
  "block2",
@@ -5222,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "speakerdesk-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "fs4",
@@ -5248,7 +5248,7 @@ dependencies = [
 
 [[package]]
 name = "speakerdesk-echo"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -5258,7 +5258,7 @@ dependencies = [
 
 [[package]]
 name = "speakerdesk-host"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5288,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "speakerdesk-models"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "block2",
  "bytemuck",
@@ -7754,7 +7754,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "clap",

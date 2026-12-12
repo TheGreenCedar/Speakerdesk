@@ -4852,12 +4852,7 @@ async fn live_words_and_eof_precede_separation_and_both_generated_decodes() {
         fs::remove_file(root.join(hold)).unwrap();
         let finished = host
             .wait(&path, |job| {
-                job["status"] == "ready"
-                    && job["inference_owned"] == false
-                    && job["document"]["segments"].as_array().is_some_and(|rows| {
-                        rows.iter()
-                            .any(|row| row["separation_candidate"].is_object())
-                    })
+                job["status"] == "ready" && job["inference_owned"] == false
             })
             .await;
         assert_eq!(finished["canonical_observed_sample"], 224513);
@@ -4866,14 +4861,14 @@ async fn live_words_and_eof_precede_separation_and_both_generated_decodes() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|row| row["separation"].is_null())
+                .all(|row| row["separation"].is_null() && row["separation_candidate"].is_null())
         );
         host.close(root).await;
     }
 }
 
 #[tokio::test]
-async fn saved_overlap_keeps_original_on_child_loss_or_edit_and_supports_comparison() {
+async fn saved_overlap_keeps_original_on_child_loss_edit_or_duplicate_decodes() {
     for mode in ["normal", "child_loss", "edit"] {
         let child_loss = mode == "child_loss";
         let temp = tempfile::tempdir().unwrap();
@@ -4983,57 +4978,27 @@ async fn saved_overlap_keeps_original_on_child_loss_or_edit_and_supports_compari
             host.close(root).await;
             continue;
         }
+        // Both generated channels return the exact same words in this replay.
+        // Do not duplicate them in the transcript or queue a listening task.
         let saved = host
             .wait(&path, |v| {
-                v["document"]["segments"].as_array().is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row["separation_candidate"].is_object())
-                })
+                v["status"] == "ready" && v["inference_owned"] == false
             })
             .await;
-        assert_eq!(saved["status"], "ready");
-        let original = saved["document"]["segments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["separation_candidate"].is_object())
-            .unwrap()
-            .clone();
-        assert!(original["separation"].is_null());
-        assert_ne!(original["text"], "Separated replay words");
-        let candidate = &original["separation_candidate"];
-        assert_eq!(candidate["original"]["text"], original["text"]);
+        assert!(saved["passage_separation"].is_null());
+        assert!(saved["separation_error"].is_null());
         assert!(
-            candidate["voices"]
+            saved["document"]["segments"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|voice| voice["text"] == "Separated replay words")
+                .all(|row| row["separation"].is_null()
+                    && row["separation_candidate"].is_null()
+                    && row["text"] != "Separated replay words")
         );
-        let episode = candidate["id"].as_str().unwrap();
-        for channel in 0..2 {
-            let response = host
-                .client
-                .get(format!(
-                    "{}{path}/separation/{episode}/{channel}/audio",
-                    host.url
-                ))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            assert!(response.bytes().await.unwrap().len() > 44);
-        }
-        let done = host.wait(&path, |j| j["inference_owned"] == false).await;
-        let saved = done["document"]["segments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == original["id"])
-            .expect("original passage survives Stop");
-        assert!(saved["separation"].is_null());
-        assert_eq!(saved["separation_candidate"]["id"], candidate["id"]);
-        assert_ne!(saved["text"], "Separated replay words");
+        assert!(!root.join("exit-separated-asr-once").exists());
+        let assets = root.join("data").join(&id).join("separated");
+        assert!(!assets.exists() || fs::read_dir(assets).unwrap().next().is_none());
         host.close(root).await;
     }
 }

@@ -1,8 +1,118 @@
-//! A saved candidate can become the reading copy only as a complete pair.
+//! Keep decisions about transcript quality independent of knowing a speaker’s name.
 //! All inference and tentative edits are private until the owner's transaction.
 use super::*;
 use crate::routes::{OperationGuard, readable_words};
 use speakerdesk_core::{separation::Candidate, timing, timing_policy::TIMING_UNIT_POLICY_ID};
+
+pub(crate) fn replaceable(source: &Segment) -> bool {
+    !(source.separation_candidate.is_some()
+        || source.retry_candidate.is_some()
+        || !readable_words(&source.text)
+        || source.review_resolution.is_some()
+        || source.refinement_state.as_deref() == Some("edited")
+        || source.rest.contains_key("refinement_issue")
+        || source.rest.contains_key("canonical_unresolved")
+        || source
+            .protected_fields
+            .as_ref()
+            .is_some_and(|p| !p.is_empty())
+        || source.rest.get("deleted") == Some(&Value::Bool(true))
+        || source.rest.get("finalized") == Some(&Value::Bool(false)))
+}
+
+/// A voice can have good words without a name. Require distinct speech with
+/// support in the original recording, and keep the group all-or-nothing.
+pub(crate) fn usable<const N: usize>(
+    candidate: &Candidate,
+    audio: &SeparatedAudio<N>,
+    pcm: &[f32],
+) -> bool {
+    let source = &candidate.original;
+    if !replaceable(source)
+        || candidate.voices.len() != N
+        || candidate.speech_ranges.len() != N
+        || candidate.model != audio.model
+        || candidate.voices.iter().any(|v| {
+            v.review
+                || v.transcription_review.is_some()
+                || !speakerdesk_core::languages::is_supported(&v.language)
+                || !readable_words(&v.text)
+        })
+    {
+        return false;
+    }
+    let channels: Vec<_> = candidate.voices.iter().map(|v| words(&v.text)).collect();
+    let original = words(&source.text);
+    let combined = channels.concat();
+    // An overlapped word may have been misheard. Retain a clear majority
+    // of the source and never trade a full line for a shorter fragment.
+    if original.is_empty()
+        || combined.len() < original.len()
+        || common_words(&combined, &original) * 3 < original.len() * 2
+    {
+        return false;
+    }
+    if source.rest.contains_key("reading_alignment")
+        || source.reading_turns.is_some()
+        || source.reading_turn_provenance.is_some()
+    {
+        if speakerdesk_core::live::turns::checked_words(source).is_none()
+            || source.rest["audio_float32_sha256"] != speakerdesk_core::alignment::pcm_sha256(pcm)
+        {
+            return false;
+        }
+        for turn in source
+            .reading_turns
+            .iter()
+            .filter_map(Value::as_array)
+            .flatten()
+        {
+            if turn["attribution"] != "single" {
+                continue;
+            }
+            let solo = words(turn["text"].as_str().unwrap_or_default());
+            if !channels.iter().any(|channel| {
+                let mut it = channel.iter();
+                solo.iter().all(|term| it.any(|word| word == term))
+            }) {
+                return false;
+            }
+        }
+    }
+    let mut masks = vec![0u8; pcm.len()];
+    for (i, ranges) in candidate.speech_ranges.iter().enumerate() {
+        for &(start, end) in ranges {
+            for mask in masks[start..end].iter_mut() {
+                *mask |= 1 << i;
+            }
+        }
+    }
+    let all = (1u8 << N) - 1;
+    for (i, a) in channels.iter().enumerate() {
+        let similarity = |other: &[f32], flag: u8| {
+            correlation(
+                audio.channels[i]
+                    .iter()
+                    .zip(other)
+                    .zip(&masks)
+                    .filter_map(|((&x, &y), mask)| (*mask & flag == flag).then_some((x, y))),
+            )
+        };
+        // Both a near-copy of the mixture and a channel unrelated to the
+        // recording are poor substitutes for the original.
+        if a.is_empty() || !similarity(pcm, 1 << i).is_some_and(|r| (0.1..0.99).contains(&r)) {
+            return false;
+        }
+        for (j, b) in channels[..i].iter().enumerate() {
+            if common_words(a, b) * 2 >= a.len().min(b.len())
+                || similarity(&audio.channels[j], all).is_none_or(|r| r >= 0.5)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 pub(crate) struct VerifiedPair {
     identity: Identity,
@@ -27,19 +137,7 @@ impl VerifiedPair {
             || operation.id != original.id
             || pending["id"] != candidate.id
             || pending["segment_id"] != source.id
-            || source.separation_candidate.is_some()
-            || source.retry_candidate.is_some()
-            || !readable_words(&source.text)
-            || source.review_resolution.is_some()
-            || source.refinement_state.as_deref() == Some("edited")
-            || source.rest.contains_key("refinement_issue")
-            || source.rest.contains_key("canonical_unresolved")
-            || source
-                .protected_fields
-                .as_ref()
-                .is_some_and(|p| !p.is_empty())
-            || source.rest.get("deleted") == Some(&Value::Bool(true))
-            || source.rest.get("finalized") == Some(&Value::Bool(false))
+            || !replaceable(source)
             || candidate.model != audio.model
             || pcm.len() != audio.channels[0].len()
             || !separation::fresh(original, candidate)
@@ -67,11 +165,9 @@ impl VerifiedPair {
             audio,
             candidate.speech_ranges.as_slice().try_into().ok()?,
         )?;
-        if audio
-            .channels
-            .iter()
-            .any(|channel| !independent(channel.iter().copied().zip(pcm.iter().copied()), 0.99))
-        {
+        if audio.channels.iter().any(|channel| {
+            correlation(channel.iter().copied().zip(pcm.iter().copied())).is_none_or(|r| r >= 0.99)
+        }) {
             return None;
         }
         loop {
@@ -322,13 +418,13 @@ pub(super) fn distinct_speech(
         .enumerate()
         .filter(|(_, flag)| *flag == 7)
         .map(|(i, _)| (audio.channels[0][i], audio.channels[1][i]));
-    independent(paired, 0.5)
+    correlation(paired).is_some_and(|r| r < 0.5)
 }
 
 // Conservative rejection checks, not a substitute for the model policy.
 // Require 100 ms above PCM16 silence. Use absolute Pearson correlation so
 // changing gain, polarity or DC cannot turn a duplicate into a second voice.
-fn independent(samples: impl Iterator<Item = (f32, f32)>, limit: f64) -> bool {
+fn correlation(samples: impl Iterator<Item = (f32, f32)>) -> Option<f64> {
     let mut n = 0.;
     let (mut x, mut y, mut xx, mut yy, mut xy) = (0., 0., 0., 0., 0.);
     for (a, b) in samples {
@@ -342,11 +438,11 @@ fn independent(samples: impl Iterator<Item = (f32, f32)>, limit: f64) -> bool {
         n += 1.;
     }
     if n < 1600. {
-        return false;
+        return None;
     }
     let x_var = xx / n - (x / n).powi(2);
     let y_var = yy / n - (y / n).powi(2);
     let cov = xy / n - x * y / (n * n);
     let floor = (1.0_f64 / 32768.).powi(2);
-    x_var > floor && y_var > floor && cov * cov < limit * limit * x_var * y_var
+    (x_var > floor && y_var > floor).then(|| cov.abs() / (x_var * y_var).sqrt())
 }

@@ -193,8 +193,8 @@ function liveCard(segment) {
     details.hidden=!details.hidden;details.open=!details.hidden;inspect.setAttribute('aria-expanded',String(details.open));
     if(details.open) {
       const current=doc.segments.find(row=>row.id===segment.id);
-      details.querySelector('.manual-separation')?.remove();
-      if(current)appendManualSeparation(details,current);
+      details.querySelector('.separation-details')?.remove();
+      if(current)appendSeparationDetails(details,current);
     }
   });
   details.addEventListener('toggle',()=>{if(!details.open)details.hidden=true;inspect.setAttribute('aria-expanded',String(details.open));});

@@ -15,7 +15,7 @@ use speakerdesk_core::{
 };
 
 mod automatic;
-pub(crate) use automatic::VerifiedPair;
+pub(crate) use automatic::{VerifiedPair, replaceable, usable};
 
 pub(crate) struct Snapshot {
     generation: Option<String>,
@@ -1226,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_meeting_reopens_with_both_verified_tracks_or_the_original_and_comparison() {
+    fn finished_meeting_publishes_verified_tracks_or_keeps_original_without_any_decision() {
         for distinct in [true, false] {
             let (root, app, operation, mut job, mut candidate, audio, _, mut model) =
                 automatic_fixture();
@@ -1262,7 +1262,8 @@ mod tests {
                 assert!(rows(&saved).is_empty());
                 let row = &saved.document.unwrap().segments[2];
                 assert_eq!(row.text, candidate.original.text);
-                assert!(row.separation_candidate.is_some());
+                assert!(row.separation_candidate.is_none());
+                assert!(!saved.extra.contains_key("separation_error"));
             }
         }
     }

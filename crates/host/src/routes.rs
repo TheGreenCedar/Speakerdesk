@@ -595,10 +595,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/jobs/{jid}/speakers/retry", post(speakers::retry))
         .route("/api/jobs/{jid}/separation", post(separation::begin))
         .route(
-            "/api/jobs/{jid}/separation/{episode}/accept",
-            post(separation::accept),
-        )
-        .route(
             "/api/jobs/{jid}/separation/{episode}/discard",
             post(separation::discard),
         )

@@ -58,10 +58,10 @@ fn start(app: &AppState, jid: &str, body: &[u8]) -> Result<Job, ApiError> {
             ));
         }
     };
-    if segment.separation_candidate.is_some() {
+    if !separation_identity::replaceable(&segment) {
         return Err(ApiError::new(
             409,
-            "Use or discard the existing voice estimates before trying again.",
+            "Separate an unchanged original passage with transcript text.",
         ));
     }
     crate::native::passage_recording_path(app.data_dir(), &job, &segment)
@@ -79,7 +79,7 @@ fn start(app: &AppState, jid: &str, body: &[u8]) -> Result<Job, ApiError> {
     let models = app.models();
     app.worker.enqueue(move || {
         let _lease = lease;
-        execute(&operation, models.as_ref(), &job, &segment, &episode, false);
+        execute(&operation, models.as_ref(), &job, &segment, &episode);
     });
     Ok(reply)
 }
@@ -88,11 +88,7 @@ fn unattempted(job: &Job, segment: &Segment) -> bool {
     let Ok(model) = domain::eligible(job, segment) else {
         return false;
     };
-    segment.separation_candidate.is_none()
-        && segment
-            .protected_fields
-            .as_ref()
-            .is_none_or(|fields| fields.is_empty())
+    separation_identity::replaceable(segment)
         && job
             .extra
             .get("separation_attempts")
@@ -219,7 +215,7 @@ fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids:
                 .entry(segment.id.clone())
                 .or_insert_with(|| json!({}))[&source_key] = json!(model);
             job.extra.remove("separation_error");
-    job.extra.remove("separation_error_segment_id");
+            job.extra.remove("separation_error_segment_id");
             job.extra.insert("passage_separation".into(), json!({"id":episode,"segment_id":segment.id,"model":model,"phase":"Separating voices and transcribing each estimate…"}));
             job.message = "Separating overlapping voices. Your original words remain editable.".into();
             Ok::<_, ApiError>(segment)
@@ -227,7 +223,7 @@ fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids:
         let Ok(Some((original, segment))) = started else {
             continue;
         };
-        execute(operation, models, &original, &segment, &episode, true);
+        execute(operation, models, &original, &segment, &episode);
     }
 }
 
@@ -340,7 +336,6 @@ fn execute(
     original: &Job,
     segment: &Segment,
     episode: &str,
-    automatic: bool,
 ) {
     let source_key = domain::source_key(original, segment);
     let result: Result<_, String> = (|| {
@@ -370,39 +365,42 @@ fn execute(
             let (audio, voices, ranges) =
                 models.separate_three_passage(&pcm, language, &operation.cancellation)?;
             audio.validate(pcm.len()).map_err(|e| e.to_string())?;
+            let candidate = build(
+                voices.into(),
+                &audio.model,
+                bounded_speech_ranges(ranges, pcm.len()).into(),
+            );
+            if !separation_identity::usable(&candidate, &audio, &pcm) {
+                return Ok(None);
+            }
             write_audio(root, original, episode, &audio, &operation.cancellation)?;
-            // The two-channel matching thresholds do not qualify this model.
-            // Keep the three estimates together for comparison and explicit acceptance.
-            return Ok((
-                build(
-                    voices.into(),
-                    &audio.model,
-                    bounded_speech_ranges(ranges, pcm.len()).into(),
-                ),
-                None,
-            ));
+            return Ok(Some((candidate, None, None)));
         }
         let (audio, voices, ranges) =
             models.separate_passage_with_evidence(&pcm, language, &operation.cancellation)?;
         audio.validate(pcm.len()).map_err(|e| e.to_string())?;
-        write_audio(root, original, episode, &audio, &operation.cancellation)?;
         let candidate = build(
             voices.into(),
             &audio.model,
             bounded_speech_ranges(ranges, pcm.len()).into(),
         );
-        let verified = if automatic && original.kind == JobKind::Meeting {
+        let verified = if original.kind == JobKind::Meeting {
             separation_identity::VerifiedPair::prepare(
                 operation, models, original, &candidate, &audio, &pcm,
             )
         } else {
             None
         };
-        Ok((candidate, verified))
+        if verified.is_none() && !separation_identity::usable(&candidate, &audio, &pcm) {
+            return Ok(None);
+        }
+        write_audio(root, original, episode, &audio, &operation.cancellation)?;
+        let recognize = verified.is_none().then_some(audio);
+        Ok(Some((candidate, verified, recognize)))
     })();
     let mut store = operation.shared.store.lock().expect("jobs");
     let snapshot = match &result {
-        Ok((_, Some(_))) => separation_identity::Snapshot::automatic(&store, models).ok(),
+        Ok(Some((_, Some(_), _))) => separation_identity::Snapshot::automatic(&store, models).ok(),
         _ => None,
     };
     let published = store.update_job(&original.id, |job| {
@@ -411,42 +409,56 @@ fn execute(
             return Err(ApiError::new(409,"Separation was cancelled or superseded."));
         }
         job.extra.remove("passage_separation");
-        job.extra.insert("separation_error_segment_id".into(),json!(segment.id));
         let current = job.document.as_ref().and_then(|d| d.segments.iter().find(|s|s.id == segment.id));
-        if current.is_none_or(|row| domain::source_key(job, row) != source_key
-            || automatic && row.protected_fields.as_ref().is_some_and(|fields| !fields.is_empty())) {
-            job.extra.insert("separation_error".into(),json!("The passage changed during separation. Your edits are retained. Retry the current passage."));
+        if current.is_none_or(|row| !separation_identity::replaceable(row)
+            || domain::source_key(job, row) != source_key
+            || row.reading_turns != segment.reading_turns
+            || row.reading_turn_provenance != segment.reading_turn_provenance
+            || row.rest.get("reading_alignment") != segment.rest.get("reading_alignment")) {
+            job.extra.insert("separation_error_segment_id".into(),json!(segment.id));
+            job.extra.insert("separation_error".into(),json!("The passage changed during separation. Your edits are retained."));
             job.message = RETAINED.into();
             return Ok(false);
         }
-        let (candidate, verified) = match result {
-            Ok(pair) => pair,
+        let (candidate, verified, _) = match &result {
+            Ok(Some(split)) => split,
+            Ok(None) => {
+                job.message = "Original passage kept.".into();
+                return Ok(false);
+            }
             Err(error) => {
                 tracing::warn!(%error,"saved separation failed");
+                job.extra.insert("separation_error_segment_id".into(),json!(segment.id));
                 job.extra.insert("separation_error".into(),json!("Separation did not finish. Original words and audio are retained. Check model setup and retry."));
                 job.message = RETAINED.into();
                 return Ok(false);
             }
         };
-        if automatic && candidate.voices.iter().any(|voice| !readable_words(&voice.text) || !languages::is_supported(&voice.language)) {
-            job.extra.insert("separation_error".into(), json!("Each voice estimate needs usable words. The original passage is retained."));
-            job.message = RETAINED.into();
+        // The tentative group exists only inside this transaction. Never expose a
+        // half-written group or persist a question for the user to resolve.
+        let rows=&mut job.document.as_mut().expect("current document").segments;
+        let index=rows.iter().position(|s| s.id==segment.id).expect("current passage");
+        let mut ready = candidate.clone();
+        ready.original = Box::new(rows[index].clone());
+        rows[index].separation_candidate=Some(Box::new(ready));
+        let saved=match verified {
+            Some(pair) => snapshot.as_ref().is_some_and(|state|pair.try_accept(job,state)),
+            None => domain::accept(job,&segment.id,episode).is_ok(),
+        };
+        if !saved {
+            job.document.as_mut().expect("current document").segments[index].separation_candidate=None;
+            job.message="Original passage kept.".into();
             return Ok(false);
         }
-        job.extra.remove("separation_error_segment_id");
-        let row = job.document.as_mut().expect("current document").segments.iter_mut()
-            .find(|s| s.id == segment.id).expect("current passage");
-        row.separation_candidate = Some(Box::new(candidate));
-        let accepted = verified.zip(snapshot).is_some_and(|(pair, current)| pair.try_accept(job, &current));
-        job.message = if accepted {
-            "Separated voices saved."
-        } else {
-            "Voice estimates ready. Compare them with the original recording."
-        }.into();
+        job.message="Separated voices saved.".into();
         Ok(true)
     });
     drop(store);
-    if !matches!(published, Ok(Some((_, true)))) {
+    if let Ok(Some((current, true))) = published {
+        if let Ok(Some((candidate, _, Some(audio)))) = result {
+            recognize_accepted(operation, models, &current, &candidate, audio);
+        }
+    } else {
         remove_assets(&operation.shared.data_dir, original, episode);
     }
 }
@@ -522,119 +534,6 @@ pub(super) fn interrupt(job: &mut Job) {
     }
 }
 
-pub(super) async fn accept(
-    State(app): State<AppState>,
-    AxumPath((jid, episode)): AxumPath<(String, String)>,
-) -> Response {
-    blocking(move || {
-        let result = (|| {
-            let id = require_job_id(&jid)?;
-            let job = load_job(&app.store(), &id, false)?;
-            let passage = job
-                .document
-                .as_ref()
-                .and_then(|d| {
-                    d.segments.iter().find(|s| {
-                        s.separation_candidate
-                            .as_ref()
-                            .is_some_and(|c| c.id == episode)
-                    })
-                })
-                .ok_or_else(|| ApiError::new(404, "Voice estimates are no longer available."))?;
-            let candidate = passage
-                .separation_candidate
-                .as_ref()
-                .expect("selected candidate")
-                .as_ref()
-                .clone();
-            let (start, end) = domain::sample_bounds(passage)?;
-            let count = candidate.voices.len();
-            if domain::model_for(count) != Some(candidate.model.as_str()) {
-                return Err(ApiError::new(
-                    409,
-                    "The voice estimates changed. Keep the original and retry.",
-                ));
-            }
-            let mut channels = Vec::with_capacity(count);
-            for channel in 0..count as u8 {
-                let path = asset_path(app.data_dir(), &job, &episode, channel).map_err(|_| {
-                    ApiError::new(
-                        409,
-                        "Separated audio unavailable. The original passage is retained.",
-                    )
-                })?;
-                let pcm = audio::read_pcm16(path).map_err(|_| {
-                    ApiError::new(
-                        409,
-                        "Separated audio unavailable. The original passage is retained.",
-                    )
-                })?;
-                if pcm.len() as u64 != end - start {
-                    return Err(ApiError::new(
-                        409,
-                        "Separated audio length changed. The original passage is retained.",
-                    ));
-                }
-                channels.push(pcm);
-            }
-            let passage_id = passage.id.clone();
-            let models = app.models();
-            let recognize = count == 2
-                && bounded_speech_ranges::<2>(
-                    candidate
-                        .speech_ranges
-                        .clone()
-                        .try_into()
-                        .unwrap_or_default(),
-                    channels[0].len(),
-                )
-                .iter()
-                .any(|ranges| !ranges.is_empty())
-                && models.automatic_track_policy().is_some()
-                && app.store().preference("voice_recognition")?.as_deref() != Some("false");
-            if !recognize {
-                return app
-                    .store()
-                    .update_job(&id, |current| {
-                        domain::accept(current, &passage_id, &episode)?;
-                        current.message = "Separated voices saved.".into();
-                        Ok::<_, ApiError>(())
-                    })?
-                    .map(|(job, _)| job)
-                    .ok_or_else(|| ApiError::new(404, NOT_FOUND));
-            }
-            let lease = app
-                .admission
-                .lease(Activity::Refinement)
-                .map_err(|e| ApiError::new(409, e.message()))?;
-            let mut store = app.store();
-            let mut current = load_job(&store, &id, false)?;
-            domain::accept(&mut current, &passage_id, &episode)?;
-            current.message = "Separated voices saved.".into();
-            current.revision += 1;
-            current.updated = unix_now();
-            let operation = app.begin_refinement_operation(&mut store, &mut current)?;
-            drop(store);
-            let reply = current.clone();
-            app.worker.enqueue(move || {
-                let _lease = lease;
-                recognize_accepted(
-                    &operation,
-                    models.as_ref(),
-                    &current,
-                    &candidate,
-                    speakerdesk_core::ipc::SeparatedAudio {
-                        model: candidate.model.clone(),
-                        channels: channels.try_into().expect("two channels"),
-                    },
-                );
-            });
-            Ok(reply)
-        })();
-        respond(result)
-    })
-    .await
-}
 fn recognize_accepted(
     operation: &OperationGuard,
     models: &dyn ApplicationModels,
