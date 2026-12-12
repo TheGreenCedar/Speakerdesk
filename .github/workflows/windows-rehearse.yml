@@ -106,7 +106,10 @@ jobs:
           $probe = $script.Substring(0,$script.IndexOf('if($classification.disposition'))
           $probe += @'
           if ($classification.disposition -eq 'owned_signed' -and $authenticode.Status -ne 'NotSigned') { throw 'Expected unsigned input' }
-          Write-FreshJson (Join-Path $env:SPEAKERDESK_SIGNING_RECEIPTS ($classification.role+'.json')) @{role=$classification.role;sha256=$before;rehearsal=$true}
+          $receipt = Join-Path $env:SPEAKERDESK_SIGNING_RECEIPTS ($classification.role+'.json')
+          if (Test-Path $receipt) {
+            if ((Get-Content $receipt -Raw | ConvertFrom-Json).sha256 -ne $before) { throw 'Rehearsal input changed' }
+          } else { Write-FreshJson $receipt @{role=$classification.role;sha256=$before;rehearsal=$true} }
           '@
           if ($probe.Contains('signtool sign ')) { throw 'No signing permitted' }
           $signer = "$PWD\scripts\probe.ps1"
