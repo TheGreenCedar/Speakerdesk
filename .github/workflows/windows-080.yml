@@ -9,7 +9,7 @@ permissions:
 jobs:
   release:
     if: github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
-    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@fdb7f882f7d389ad787df2d4668dc3fdde65e6ca
+    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@76baab9d7ea694b2a37e7fe5a67da0fec162436f
     secrets:
       SD_CLIENT: ${{ secrets.SD_CLIENT }}
       SD_TENANT: ${{ secrets.SD_TENANT }}
