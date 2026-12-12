@@ -67,7 +67,7 @@ struct Layers {
 }
 impl Layers {
     fn new(tensors: &[TensorProto], adapter: &wgpu::Adapter) -> Result<Self, ChildError> {
-        let gpu = Gpu::new(adapter, u64::from(FRAMES) * 2048 * 4)?;
+        let gpu = Gpu::new(adapter, u64::from(FRAMES) * 2048 * 4, NEMOTRON_LIMITS)?;
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::include_wgsl!("nemotron.wgsl"));
         let entries: Vec<_> = (0..7)

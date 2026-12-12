@@ -10,6 +10,10 @@
 #include "api/environment/environment_factory.h"
 #include "modules/audio_processing/aec3/echo_canceller3.h"
 
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+extern "C" int speakerdesk_has_avx2(void);
+#endif
+
 namespace {
 constexpr size_t kFrame = 160;
 webrtc::EchoCanceller3Config Configuration(bool stereo) {
@@ -80,8 +84,8 @@ struct State {
   explicit State(const char* model) {
     auto options=localvqe_options_new();
     if (!options) throw std::runtime_error("enhancement options unavailable");
-#if defined(__linux__) && defined(__x86_64__)
-    const unsigned limit = __builtin_cpu_supports("avx2") ? 2u : 4u;
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+    const unsigned limit = speakerdesk_has_avx2() ? 2u : 4u;
 #elif defined(__APPLE__) && defined(__aarch64__)
     constexpr unsigned limit = 2;
 #else

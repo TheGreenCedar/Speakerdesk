@@ -55,15 +55,25 @@ matching, which requires an approved calibration for the runtime.
 
 ### Inference performance
 
+GPU choice depends on the hardware and driver capabilities each model needs.
+On Apple Silicon, MLX uses Metal and Core ML selects CPU or GPU for voice
+embeddings. Windows requests a high-performance DirectML GPU. If a graph
+cannot load or fails placement checks, it tries hardware adapters by their
+original DXGI indices, skipping software adapters. Each attempt starts with a
+fresh session. A foreign runtime stops the search. Cohere still requires
+DirectML for all numerical operations. CPU workers sleep between tasks.
+
 On Linux, the Cohere speech encoder can send 433 matrix multiplications to
 Vulkan. The Nemotron speaker tracker can run its 31 encoder blocks in one
 Vulkan submission. Its frontend, masks, final layers and cache updates stay
 on CPU, along with Cohere decoding and the other models.
 
 For each graph independently, the loader tries hardware Vulkan adapters with
-compute support, preferring discrete GPUs. It checks output length, finite
+compute support, preferring discrete GPUs. Speech needs five storage buffers
+per shader stage and speaker tracking needs six. It checks output length, finite
 values and reference points from synthetic input against known CPU results.
 If no device passes or execution fails, that model falls back to CPU.
+Cohere checks each crop’s shape, mask and finite values before decoding.
 Nemotron retries the same block before advancing the streaming cache.
 `SPEAKERDESK_LINUX_CPU=1` forces CPU execution. The CPU uses up to eight
 threads for Whisper and Nemotron.
@@ -218,9 +228,9 @@ Recognition checks observed solo crops without waiting for an ongoing passage to
 
 ## Capture
 
-The helper streams PCM and events to the host (`host/src/capture/`). Apple voice-processing input is used when the route qualifies. Raw dual-source capture and Windows microphone-only capture run the bundled multichannel AEC3 linear stage and LocalVQE v1.2 AEC/noise model on one writer thread. Original selected tracks flush before DSP, and only completed clean/mixed output advances the inference endpoint. The required 5,173,088-byte GGUF ships beside the one native library on both platforms; it is verified before parsing, has no runtime download, and is not a user setting. This development branch caps LocalVQE at two workers on Apple Silicon and Linux CPUs with AVX2, four elsewhere. AGC and the optional hard gate remain off. Noise suppression also runs without detected echo. ABI 6 owns both native histories: the mixer removes the fixed 64-sample linear prefix, pairs its output with the original mono projection of the same clock-corrected stereo reference, frames 256-sample enhancement calls, then removes the learned 256-sample prefix (320 samples / 20 ms total coordinate delay). On Pause/Stop it supplies zero microphone and reference beyond EOF, passes continued linear drain through enhancement, publishes exactly the original sample count paired with system audio, and resets both histories. Framing adds bounded scheduling delay beyond that fixed coordinate delay. Resume requires a fresh producer observation that matches the original route and formats. Physical device restart is a hardware test gate; replay tests cover the protocol.
+The helper streams PCM and events to the host (`host/src/capture/`). Apple voice-processing input is used when the route qualifies. Raw dual-source capture and Windows microphone-only capture run the bundled multichannel AEC3 linear stage and LocalVQE v1.2 AEC/noise model on one writer thread. Original selected tracks flush before DSP, and only completed clean/mixed output advances the inference endpoint. The required 5,173,088-byte GGUF ships beside the one native library on both platforms; it is verified before parsing, has no runtime download, and is not a user setting. This development branch caps LocalVQE at two workers on Apple Silicon and on Windows or Linux x86-64 CPUs with AVX2, four elsewhere. AGC and the optional hard gate remain off. Noise suppression also runs without detected echo. ABI 6 owns both native histories: the mixer removes the fixed 64-sample linear prefix, pairs its output with the original mono projection of the same clock-corrected stereo reference, frames 256-sample enhancement calls, then removes the learned 256-sample prefix (320 samples / 20 ms total coordinate delay). On Pause/Stop it supplies zero microphone and reference beyond EOF, passes continued linear drain through enhancement, publishes exactly the original sample count paired with system audio, and resets both histories. Framing adds bounded scheduling delay beyond that fixed coordinate delay. Resume requires a fresh producer observation that matches the original route and formats. Physical device restart is a hardware test gate; replay tests cover the protocol.
 
-On Linux x86-64, LocalVQE checks AVX2 support at runtime. On capable CPUs
+On Windows and Linux x86-64, LocalVQE checks AVX2 support at runtime. On capable CPUs
 it uses two workers and supplies an ordered float32 matrix product through
 GGML's optional SGEMM hook. Each SIMD lane computes an independent output,
 with scalar-order float products summed in double precision. Unsupported

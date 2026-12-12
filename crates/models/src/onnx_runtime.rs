@@ -20,6 +20,13 @@ use platform::{admit_files, is_link, verify_directory};
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
 
 impl Backend {
+    // ORT permits a single environment for the entire test process.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn for_tests() -> Self {
+        static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
+        BACKEND.get_or_init(|| Self::new().unwrap()).clone()
+    }
+
     pub fn new() -> Result<Self, ChildError> {
         let executable = std::env::current_exe().map_err(error)?;
         let directory = executable

@@ -122,55 +122,109 @@ impl Backend {
         if !fs::symlink_metadata(path).map_err(error)?.is_file() || path.is_symlink() {
             return Err(error("Model graph must be a regular file"));
         }
-        // DirectML requires serial execution and disabled memory-pattern optimization.
-        let mut builder = Session::builder(&self.environment)
-            .map_err(error)?
-            .with_optimization_level(optimization)
-            .map_err(error)?
-            .with_parallel_execution(false)
-            .map_err(error)?
-            .with_memory_pattern(false)
-            .map_err(error)?
-            .with_intra_threads(4)
-            .map_err(error)?
-            // The DML factory reads this before registration; staged models must not retain every stage's scratch space.
-            .with_config_entry(
-                "ep.dml.disable_memory_arena",
-                if memory_arena { "0" } else { "1" },
-            )
-            .map_err(error)?
-            .with_config_entry(
-                "ep.dml.disable_graph_fusion",
-                if graph_fusion { "0" } else { "1" },
-            )
-            .map_err(error)?;
-        if placement.is_some() {
-            builder = builder
-                .with_config_entry("session.record_ep_graph_assignment_info", "1")
-                .map_err(error)?;
-        }
-        let session = builder
-            .with_execution_providers([
-                ort::ep::DirectML::default()
-                    .with_performance_preference(
+        try_adapters(
+            hardware_adapters,
+            || reject_foreign_runtime(&self.directory.path),
+            |device| {
+                let gpu = match device {
+                    None => ort::ep::DirectML::default().with_performance_preference(
                         ort::ep::directml::PerformancePreference::HighPerformance,
+                    ),
+                    Some(index) => ort::ep::DirectML::default().with_device_id(index),
+                };
+                // DirectML requires serial execution and disabled memory-pattern optimization.
+                let mut builder = Session::builder(&self.environment)
+                    .map_err(error)?
+                    .with_optimization_level(optimization)
+                    .map_err(error)?
+                    .with_parallel_execution(false)
+                    .map_err(error)?
+                    .with_memory_pattern(false)
+                    .map_err(error)?
+                    .with_intra_threads(4)
+                    .map_err(error)?
+                    // CPU workers should sleep while DirectML handles the graph.
+                    .with_config_entry("session.intra_op.allow_spinning", "0")
+                    .map_err(error)?
+                    // The DML factory reads this before registration; staged models must not retain every stage's scratch space.
+                    .with_config_entry(
+                        "ep.dml.disable_memory_arena",
+                        if memory_arena { "0" } else { "1" },
                     )
-                    .build()
-                    .error_on_failure(),
-                ort::ep::CPU::default()
-                    .with_arena_allocator(cpu_arena)
-                    .build(),
-            ])
-            .map_err(error)?
-            .commit_from_file(path)
-            .map_err(error)?;
-        reject_foreign_runtime(&self.directory.path)?;
-        if let Some((policy, model_sha256)) = placement {
-            let assignments = placement_assignments(&session).map_err(error)?;
-            admit_placement(policy, model_sha256, &assignments).map_err(error)?;
-        }
-        Ok(session)
+                    .map_err(error)?
+                    .with_config_entry(
+                        "ep.dml.disable_graph_fusion",
+                        if graph_fusion { "0" } else { "1" },
+                    )
+                    .map_err(error)?;
+                if placement.is_some() {
+                    builder = builder
+                        .with_config_entry("session.record_ep_graph_assignment_info", "1")
+                        .map_err(error)?;
+                }
+                let session = builder
+                    .with_execution_providers([
+                        gpu.build().error_on_failure(),
+                        ort::ep::CPU::default()
+                            .with_arena_allocator(cpu_arena)
+                            .build(),
+                    ])
+                    .map_err(error)?
+                    .commit_from_file(path)
+                    .map_err(error)?;
+                reject_foreign_runtime(&self.directory.path)?;
+                if let Some((policy, model_sha256)) = placement {
+                    let assignments = placement_assignments(&session).map_err(error)?;
+                    admit_placement(policy, model_sha256, &assignments).map_err(error)?;
+                }
+                Ok(session)
+            },
+        )
     }
+}
+
+// DirectML device IDs use the original DXGI indices, including any gaps
+// left by software adapters. Only enumerate when the normal GPU policy fails.
+fn hardware_adapters() -> Vec<i32> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    // SAFETY: the generated COM bindings own the returned interfaces. All
+    // calls and releases happen on this thread within the factory lifetime.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    (0..=i32::MAX)
+        .map_while(|index| {
+            unsafe { factory.EnumAdapters1(index as u32) }
+                .ok()
+                .map(|a| (index, a))
+        })
+        .filter_map(|(index, adapter)| {
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0).then_some(index)
+        })
+        .collect()
+}
+
+fn try_adapters<T>(
+    adapters: impl FnOnce() -> Vec<i32>,
+    verify_runtime: impl Fn() -> Result<(), ChildError>,
+    mut open: impl FnMut(Option<i32>) -> Result<T, ChildError>,
+) -> Result<T, ChildError> {
+    let preferred = open(None);
+    if preferred.is_err() {
+        // Even a failed session can have loaded a DLL. Never retry with a foreign runtime.
+        verify_runtime()?;
+        for index in adapters() {
+            let candidate = open(Some(index));
+            if candidate.is_ok() {
+                return candidate;
+            }
+            verify_runtime()?;
+        }
+    }
+    preferred
 }
 
 pub fn error(cause: impl std::fmt::Display) -> ChildError {
@@ -265,6 +319,40 @@ pub(super) fn verify_directory(directory: &Path) -> Result<(), ChildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_recovery_requires_a_trusted_runtime_and_a_passing_graph() {
+        let mut attempts = Vec::new();
+        let result = try_adapters(
+            || vec![0, 2, 3],
+            || Ok(()),
+            |device| {
+                attempts.push(device);
+                if device == Some(2) {
+                    Ok(2)
+                } else {
+                    Err(error("placement rejected"))
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(attempts, [None, Some(0), Some(2)]);
+        assert_eq!(
+            try_adapters(|| panic!("unneeded"), || Ok(()), |_| Ok(1)).unwrap(),
+            1
+        );
+        assert!(
+            try_adapters(
+                || panic!("untrusted runtime"),
+                || Err(error("wrong DLL")),
+                |_| Err::<i32, _>(error("failed registration"))
+            )
+            .is_err()
+        );
+        assert!(
+            try_adapters::<i32>(|| vec![0, 1], || Ok(()), |_| Err(error("no usable GPU"))).is_err()
+        );
+    }
 
     #[test]
     fn prepared_files_are_required_verified_and_locked_without_overriding_sources() {

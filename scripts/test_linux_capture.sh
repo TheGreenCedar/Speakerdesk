@@ -9,7 +9,7 @@ ggml=$(PYTHONPATH=scripts python3 -c 'import setup_localvqe; print(setup_localvq
 test_bin=$(mktemp)
 trap 'rm -f "$test_bin"' EXIT
 cc -std=gnu11 -O3 -ffp-contract=off -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" \
-    desktop/capture/linux/ordered_sgemm.c tests/linux_echo.c -o "$test_bin"
+    desktop/capture/echo/ordered_sgemm.c tests/linux_echo.c -o "$test_bin"
 "$test_bin"
 bwrap --ro-bind / / --dev /dev --tmpfs /run --tmpfs /tmp --unshare-net \
     --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /tmp \

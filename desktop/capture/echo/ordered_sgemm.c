@@ -2,10 +2,26 @@
 #include "ggml-cpu-impl.h"
 #include "llamafile/sgemm.h"
 #include <immintrin.h>
+#ifdef _MSC_VER
+#include <windows.h>
+#endif
+
+int speakerdesk_has_avx2(void);
+int speakerdesk_has_avx2(void) {
+#ifdef _MSC_VER
+    return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return !!__builtin_cpu_supports("avx2");
+#endif
+}
 
 // Each lane computes one output. Match the scalar F32 dot product exactly:
 // multiply at float precision, add in double precision in the original order.
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
 __attribute__((target("avx2,no-fma")))
+#endif
 static void ordered_sgemm(const struct ggml_compute_params *params, int64_t m, int64_t n,
                           int64_t k, const float *x, int64_t xs, const float *y,
                           int64_t ys, float *dst, int64_t ds) {
@@ -36,7 +52,7 @@ bool llamafile_sgemm(const struct ggml_compute_params *params, int64_t m, int64_
                      int64_t k, const void *x, int64_t xs, const void *y, int64_t ys,
                      void *dst, int64_t ds, int xt, int yt, int dt) {
     if (xt != GGML_TYPE_F32 || yt != GGML_TYPE_F32 || dt != GGML_TYPE_F32 ||
-        params->use_ref || m % 4 || n % 4 || k % 4 || !__builtin_cpu_supports("avx2")) {
+        params->use_ref || m % 4 || n % 4 || k % 4 || !speakerdesk_has_avx2()) {
         return false; // Let GGML use its normal implementation.
     }
     ordered_sgemm(params, m, n, k, x, xs, y, ys, dst, ds);

@@ -238,7 +238,7 @@ mod tests {
 #[ignore = "requires SPEAKERDESK_TEST_LINUX_MODELS, a Vulkan GPU and private Linux runtime"]
 fn vulkan_speaker_scores_preserve_cpu_decisions() {
     let root = std::path::PathBuf::from(std::env::var_os("SPEAKERDESK_TEST_LINUX_MODELS").unwrap());
-    let backend = Backend::new().unwrap();
+    let backend = Backend::for_tests();
     let mut network = Network::load(&root.join("nemotron"), &backend).unwrap();
     assert!(network.uses_vulkan());
     let pcm: Vec<_> = hound::WavReader::new(std::io::Cursor::new(include_bytes!(

@@ -255,7 +255,7 @@ fn encoder(
 ) -> Result<Session, ChildError> {
     use std::io::Write;
     // The largest projection fits 2 * ceil(3501/8) frames x 5120 floats.
-    let gpu = Arc::new(Gpu::new(adapter, 20 * 1024 * 1024)?);
+    let gpu = Arc::new(Gpu::new(adapter, 20 * 1024 * 1024, COHERE_LIMITS)?);
     let device = &gpu.device;
     let shader = device.create_shader_module(wgpu::include_wgsl!("projection.wgsl"));
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -291,6 +291,26 @@ fn encoder(
     result
 }
 
+// Request only the compute resources used by each shader. An adapter can
+// accelerate speech even if speaker tracking exceeds its binding limit.
+const COHERE_LIMITS: wgpu::Limits = wgpu::Limits {
+    max_storage_buffers_per_shader_stage: 5,
+    max_compute_workgroup_size_x: 8,
+    max_compute_workgroup_size_y: 8,
+    max_compute_workgroup_size_z: 1,
+    max_compute_invocations_per_workgroup: 64,
+    max_compute_workgroup_storage_size: 4096,
+    ..wgpu::Limits::downlevel_defaults()
+};
+const NEMOTRON_LIMITS: wgpu::Limits = wgpu::Limits {
+    max_storage_buffers_per_shader_stage: 6,
+    max_compute_workgroup_size_x: 256,
+    max_compute_workgroup_size_y: 1,
+    max_compute_workgroup_size_z: 1,
+    max_compute_invocations_per_workgroup: 256,
+    ..wgpu::Limits::downlevel_defaults()
+};
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -301,11 +321,10 @@ struct Gpu {
     failed: Arc<AtomicBool>,
 }
 impl Gpu {
-    fn new(adapter: &wgpu::Adapter, bytes: u64) -> Result<Self, ChildError> {
-        let limits = wgpu::Limits {
-            max_storage_buffers_per_shader_stage: 6,
-            ..wgpu::Limits::downlevel_defaults()
-        };
+    fn new(adapter: &wgpu::Adapter, bytes: u64, limits: wgpu::Limits) -> Result<Self, ChildError> {
+        if !limits.check_limits(&adapter.limits()) {
+            return Err(error("Vulkan adapter lacks the required compute limits"));
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: limits,
             ..Default::default()
@@ -499,4 +518,17 @@ impl Operator for Projection {
             )
         }))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn five_storage_buffers_support_speech_but_not_speaker_tracking() {
+    let mut adapter = wgpu::Limits::downlevel_defaults();
+    adapter.max_storage_buffers_per_shader_stage = 5;
+    assert!(COHERE_LIMITS.check_limits(&adapter));
+    assert!(!NEMOTRON_LIMITS.check_limits(&adapter));
+    adapter.max_storage_buffers_per_shader_stage = 6;
+    assert!(NEMOTRON_LIMITS.check_limits(&adapter));
+    adapter.max_storage_buffers_per_shader_stage = 4;
+    assert!(!COHERE_LIMITS.check_limits(&adapter));
 }

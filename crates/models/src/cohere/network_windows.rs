@@ -112,6 +112,8 @@ impl Network {
                 .collect::<Vec<_>>(),
         ))
         .map_err(error)?;
+        session.encoded_frames = frames.div_ceil(8);
+        session.valid_frames = valid.div_ceil(8);
         let encode = |encoder: &mut Graph| {
             let mut outputs = run(
                 encoder,
@@ -121,10 +123,39 @@ impl Network {
                 ],
                 operation,
             )?;
-            Ok::<_, ChildError>((
-                take(&mut outputs, "encoded")?,
-                take(&mut outputs, "encoder_mask")?,
-            ))
+            let encoded = take(&mut outputs, "encoded")?;
+            let mask = take(&mut outputs, "encoder_mask")?;
+            expect_tensor(
+                &encoded,
+                TensorElementType::Float32,
+                &[1, session.encoded_frames as i64, 1280],
+                "encoded",
+            )?;
+            expect_tensor(
+                &mask,
+                TensorElementType::Int64,
+                &[1, session.encoded_frames as i64],
+                "encoder_mask",
+            )?;
+            #[cfg(target_os = "linux")]
+            if encoded
+                .try_extract_tensor::<f32>()
+                .map_err(error)?
+                .1
+                .iter()
+                .any(|v| !v.is_finite())
+            {
+                return Err(error("Cohere encoder returned nonfinite features"));
+            }
+            let (_, mask) = mask.try_extract_tensor::<i64>().map_err(error)?;
+            if mask
+                .iter()
+                .enumerate()
+                .any(|(frame, &value)| value != i64::from(frame < session.valid_frames))
+            {
+                return Err(error("Cohere encoder returned an invalid frame mask"));
+            }
+            Ok::<_, ChildError>(encoded)
         };
         let result = encode(&mut self.encoder);
         #[cfg(target_os = "linux")]
@@ -135,35 +166,15 @@ impl Network {
                 operation.check()?;
                 eprintln!("Vulkan speech encoding failed, retrying on CPU: {cause}");
                 let backend = self.cpu_fallback.as_ref().expect("checked above");
-                self.encoder = backend.load_cohere(&self._admission, "encoder")?;
+                let cpu = backend.load_cohere(&self._admission, "encoder")?;
+                operation.check()?;
+                self.encoder = cpu;
                 self.cpu_fallback = None;
                 encode(&mut self.encoder)
             }
             other => other,
         };
-        let (encoded, mask) = result?;
-        session.encoded_frames = frames.div_ceil(8);
-        session.valid_frames = valid.div_ceil(8);
-        expect_tensor(
-            &encoded,
-            TensorElementType::Float32,
-            &[1, session.encoded_frames as i64, 1280],
-            "encoded",
-        )?;
-        expect_tensor(
-            &mask,
-            TensorElementType::Int64,
-            &[1, session.encoded_frames as i64],
-            "encoder_mask",
-        )?;
-        let (_, mask) = mask.try_extract_tensor::<i64>().map_err(error)?;
-        if mask
-            .iter()
-            .enumerate()
-            .any(|(frame, &value)| value != i64::from(frame < session.valid_frames))
-        {
-            return Err(error("Cohere encoder returned an invalid frame mask"));
-        }
+        let encoded = result?;
         operation.check()?;
         session.encoded = Some(encoded);
         Ok(session)
@@ -446,6 +457,66 @@ mod tests {
         scores[0] = f32::NAN;
         assert!(greedy_token(&scores).is_err());
         assert!(greedy_token(&[]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires SPEAKERDESK_TEST_LINUX_MODELS, a Vulkan GPU and private Linux runtime"]
+    fn invalid_vulkan_outputs_retry_the_original_crop_before_decoding() {
+        use onnx_rs::ast::TensorProto;
+        let root =
+            std::path::PathBuf::from(std::env::var_os("SPEAKERDESK_TEST_LINUX_MODELS").unwrap());
+        let backend = Backend::for_tests();
+        let mut network = Network::load(&root.join("cohere-speech"), &backend).unwrap();
+        assert!(network.uses_vulkan());
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
+            "../../tests/data/two-voice.wav"
+        )))
+        .unwrap();
+        let pcm: Vec<_> = reader
+            .samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.)
+            .collect();
+        let reference: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/data/cohere-reference.json")).unwrap();
+        let frames = (pcm.len() / 160 + 1).div_ceil(8);
+
+        // Keep the admitted encoder's I/O contract, substituting constant bad
+        // outputs in a separate test graph. The actual CPU retry reads the
+        // unchanged, verified encoder and must produce the reference tokens.
+        let bytes = std::fs::read(network._admission.directory().join("encoder.onnx")).unwrap();
+        let mut model = onnx_rs::parse(&bytes).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.onnx");
+        for (length, value, bit) in [(frames, f32::NAN, 1), (frames, 0., 0), (frames - 1, 0., 1)] {
+            let graph = model.graph.as_mut().unwrap();
+            graph.node.clear();
+            graph.value_info.clear();
+            graph.initializer = vec![
+                TensorProto::from_f32(
+                    "encoded",
+                    vec![1, length as i64, 1280],
+                    vec![value; length * 1280],
+                ),
+                TensorProto::from_i64("encoder_mask", vec![1, frames as i64], vec![bit; frames]),
+            ];
+            std::fs::write(&path, onnx_rs::encode(&model)).unwrap();
+            network.encoder = backend.load_unoptimized(&path).unwrap();
+            network.cpu_fallback = Some(backend.clone());
+            let cancelled = Operation::native().unwrap();
+            cancelled.cancel();
+            assert!(matches!(
+                network.begin(&pcm, "en", (0, 0), &cancelled),
+                Err(ChildError::Cancelled)
+            ));
+            assert!(network.uses_vulkan());
+            let op = Operation::native().unwrap();
+            let mut session = network.begin(&pcm, "en", (0, 0), &op).unwrap();
+            assert!(!network.uses_vulkan());
+            assert!(session.tokens.is_empty());
+            while network.step(&mut session, &op).unwrap().is_none() {}
+            assert_eq!(serde_json::json!(session.tokens), reference["tokens"]);
+        }
     }
 
     #[test]
