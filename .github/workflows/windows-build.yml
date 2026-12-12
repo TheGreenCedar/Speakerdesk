@@ -1,0 +1,69 @@
+name: Windows package verification
+on:
+  push:
+    branches: [codex/windows-cloud-build-080]
+    paths: [.github/workflows/windows-build.yml]
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.repository == 'TheGreenCedar/Speakerdesk' && github.actor == 'TheGreenCedar'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      SOURCE_SHA: 65c539535da9eebab77304ea185206b07934e17f
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - name: Preserve signed configuration inputs
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.99.0
+      - name: Prepare pinned WebView2 bootstrapper
+        run: |
+          $pin = (Get-Content scripts/windows-signing.json -Raw | ConvertFrom-Json).webview2_bootstrapper
+          $dir = Join-Path $env:LOCALAPPDATA tauri
+          New-Item $dir -ItemType Directory -Force | Out-Null
+          $webview = Join-Path $dir MicrosoftEdgeWebview2Setup.exe
+          Invoke-WebRequest -Uri $pin.resolved_url -OutFile $webview
+          if ((Get-Item $webview).Length -ne $pin.bytes -or (Get-FileHash $webview).Hash -ne $pin.sha256) { throw 'WebView2 pin mismatch' }
+      - name: Build unsigned test installer
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./scripts/build_windows.ps1 -OutputDirectory "$env:RUNNER_TEMP\unsigned"
+      - name: Check installer and installed payloads in the disposable runner
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP unsigned
+          $m = Get-Content "$out\artifact-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.0' -or $m.public_ready -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected package identity' }
+          $file = Join-Path $out $m.installer.name
+          if ((Get-FileHash $file).Hash -ne $m.installer.sha256) { throw 'Unexpected installer digest' }
+          $dest = Join-Path $env:RUNNER_TEMP test-install
+          $proc = Start-Process -FilePath $file -ArgumentList '/S', '/CURRENTUSER', "/D=$dest" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
+          foreach ($item in $m.installed_payloads.psobject.Properties) {
+            if ((Get-FileHash (Join-Path $dest $item.Name)).Hash -ne $item.Value) { throw "Installed file mismatch $($item.Name)" }
+          }
+          $info = & "$dest\speakerdesk-capture.exe" --describe | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $info.capture_started -ne $false -or $info.type -ne 'helper_check') { throw 'Unexpected helper status' }
+          Write-Output "Unsigned test installer verified $($m.installer.sha256), $(@($m.installed_payloads.psobject.Properties).Count) installed hashes matched"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Speakerdesk-Windows-${{ env.SOURCE_SHA }}-unsigned-test-only
+          path: ${{ runner.temp }}/unsigned/
+          if-no-files-found: error
+          retention-days: 1
