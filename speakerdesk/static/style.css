@@ -469,7 +469,8 @@ summary.setting-row::-webkit-details-marker{display:none}
 #note-pending,#dictation-status{font-size:13px;line-height:1.55;padding:8px 0}
 #note-pending p{margin:6px 0;white-space:pre-wrap}
 #note-shortcut{font:500 11px/1.4 var(--sans);color:var(--muted)}
-#note-dictate{touch-action:none;max-width:100%;flex-wrap:wrap;user-select:none;-webkit-user-select:none}
+#note-dictate-label{min-width:4em;text-align:center}
+#note-dictate{touch-action:manipulation;max-width:100%;flex-wrap:wrap;user-select:none;-webkit-user-select:none}
 #note-dictate[aria-pressed=true]{color:var(--red);border-color:currentColor}
 #note-suggestions article{display:flex;align-items:baseline;gap:8px;padding:5px 0;border-top:1px solid var(--line)}
 #note-suggestions button{border:0;padding:6px 8px;text-align:left;line-height:1.45;min-height:32px;font-size:14px;overflow-wrap:anywhere}

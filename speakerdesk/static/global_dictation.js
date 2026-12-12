@@ -27,7 +27,7 @@ window.speakerdeskGlobal=(()=>{
     hint.textContent=approving?'Approve the shortcut on your desktop. You can still dictate in notes.':directions;
     reset.hidden=binding===defaultKey;
     $('note-shortcut').textContent=labels.join('+');
-    $('note-dictate').title='Hold '+labels.join('+')+' for up to 24 seconds';
+    $('note-dictate').title='Press '+labels.join('+')+' to start or stop dictation (24 seconds max)';
     $('note-dictate').setAttribute('aria-keyshortcuts',parts.join('+').replace('Super','Meta'));
   }
   function finishEdit(){

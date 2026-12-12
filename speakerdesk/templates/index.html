@@ -85,7 +85,7 @@
     <textarea id="note-text" aria-label="Note text" placeholder="Write your own notes…" autocomplete="off"></textarea>
     <div id="note-links" aria-label="Linked moments"></div>
     <div class="note-row">
-      <button id="note-dictate" class="quiet"><i data-lucide="mic"></i>Hold to dictate<kbd id="note-shortcut" aria-hidden="true"></kbd></button>
+      <button id="note-dictate" class="quiet" aria-pressed="false"><i data-lucide="mic"></i><span id="note-dictate-label">Dictate</span><kbd id="note-shortcut" aria-hidden="true"></kbd></button>
     </div>
     <div id="dictation-status" role="status"></div>
     <div id="note-pending" hidden><p></p><button id="pending-insert">Insert at cursor</button> <button id="pending-copy" class="text-button">Copy</button> <button id="pending-dismiss" class="text-button">Dismiss</button></div>
@@ -209,7 +209,7 @@
     </button>
     <button id="reset-shortcut" class="icon-button" aria-label="Restore default shortcut" title="Restore default shortcut" hidden><i data-lucide="rotate-ccw"></i></button>
   </div>
-  <p id="dictation-hint">Hold these keys to speak. Release to type at the cursor.</p>
+  <p id="dictation-hint">In a note, press once to start and again to stop. In other apps, hold to speak and release to insert.</p>
   <p id="shortcut-error" role="alert"></p>
   <button id="retry-shortcut" class="quiet" hidden>Retry shortcut</button>
   <div id="dictation-switch" class="setting-row" hidden>

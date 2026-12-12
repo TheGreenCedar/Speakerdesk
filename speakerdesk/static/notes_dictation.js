@@ -1,5 +1,5 @@
 'use strict';
-// One short-lived microphone stream. A release during permission or startup
+// One short-lived microphone stream. Cancelling during permission or startup
 // invalidates the request even when a browser resolves it considerably later.
 window.speakerdeskDictation=(()=>{
   let session;
@@ -91,10 +91,10 @@ window.speakerdeskDictation=(()=>{
       return false;
     }
   }
-  function finish(){
+  function finish(earlyMessage){
     const s=session;
     if(!s || s.decoding || s.finishing)return;
-    if(!s.listening)return cancel('Released before listening began. Hold until you see Listening.');
+    if(!s.listening)return cancel(earlyMessage || 'Released before listening began. Hold until you see Listening.');
     s.finishing=true;
     s.node.port.postMessage('finish');
     s.timeout=setTimeout(()=>{if(session===s)cancel('Microphone stopped. Please try again.');},2000);
@@ -104,8 +104,10 @@ window.speakerdeskDictation=(()=>{
 
 window.noteDictation=(()=>{
   const mic=window.speakerdeskDictation, notes=window.speakerdeskNotes;
-  const hold=$('note-dictate'), editor=$('note-text'), status=$('dictation-status');
-  let held=null, vocabulary=null;
+  const button=$('note-dictate'), label=$('note-dictate-label');
+  const editor=$('note-text'), status=$('dictation-status');
+  const active=()=>button.getAttribute('aria-pressed')==='true';
+  let vocabulary=null;
   function preferred(text){
     const offers=[];
     for(const line of (vocabulary || '').split('\n')){
@@ -137,16 +139,16 @@ window.noteDictation=(()=>{
     }
   }
   function reset(message){
-    held=null;
-    hold.setAttribute('aria-pressed','false');
+    button.setAttribute('aria-pressed','false');
+    label.textContent='Dictate';
     status.textContent=message;
   }
-  function begin(event,key=event){
-    event?.preventDefault();
-    if(held || hold.disabled || mic.active() || !usableActionControl('note-dictate'))return;
+  function toggle(){
+    if(active())return mic.finish('Dictation cancelled.');
+    if(mic.active() || !usableActionControl('note-dictate'))return;
     const target=notes.target();
-    held=key;
-    hold.setAttribute('aria-pressed','true');
+    button.setAttribute('aria-pressed','true');
+    label.textContent='Stop';
     mic.start({
       onStatus(message,blocked){
         if(!mic.active())reset(message);
@@ -159,7 +161,7 @@ window.noteDictation=(()=>{
       },
       onResult({text,partial}){
         reset('');
-        if(partial || !notes.sameTarget(target) || ![editor,hold].includes(document.activeElement) || !notes.insert(text,target.start,target.end)){
+        if(partial || !notes.sameTarget(target) || ![editor,button].includes(document.activeElement) || !notes.insert(text,target.start,target.end)){
           notes.pending(text);
           status.textContent=partial?'Some words may be missing. Check this draft before inserting.':'The destination changed. Choose where these words belong.';
           return;
@@ -169,31 +171,22 @@ window.noteDictation=(()=>{
       }
     });
   }
-  function finish(key){if(held===key)mic.finish();}
-  hold.onpointerdown=event=>{
-    if(!event.isPrimary || event.button!==0)return;
-    hold.setPointerCapture(event.pointerId);
-    if(document.activeElement!==editor)hold.focus();
-    begin(event,event.pointerId);
+  // WebKit can move focus to the page on either click. Keep the selection in the note.
+  button.onmousedown=event=>event.preventDefault();
+  button.onclick=()=>{
+    if(document.activeElement!==editor)button.focus();
+    toggle();
   };
-  hold.onpointerup=event=>finish(event.pointerId);
-  hold.onpointercancel=event=>{if(held===event.pointerId)mic.cancel();};
   document.addEventListener('keydown',event=>{
-    if(held && event.key==='Escape'){event.preventDefault();mic.cancel();return;}
     if(event.isComposing)return;
-    if(event.repeat){
-      if(held?.code===event.code || held==='native')event.preventDefault();
-      return;
-    }
-    if(event.target===editor && window.speakerdeskGlobal.matches(event))begin(event);
-    if(event.target===hold && ['Space','Enter'].includes(event.code))begin(event);
+    if(active() && event.key==='Escape'){event.preventDefault();mic.cancel();return;}
+    if(event.target===button && event.repeat && ['Space','Enter'].includes(event.code))event.preventDefault();
+    if(![editor,button].includes(event.target) || !window.speakerdeskGlobal.matches(event))return;
+    event.preventDefault();
+    if(!event.repeat)toggle();
   });
-  document.addEventListener('keyup',event=>{
-    // Some keyboards stop reporting the letter once Command is released.
-    if(held?.code===event.code || (held?.metaKey && event.key==='Meta'))finish(held);
-  });
-  window.addEventListener('blur',()=>{if(held)mic.cancel();});
-  editor.addEventListener('input',()=>{if(!held)status.replaceChildren();});
+  window.addEventListener('blur',()=>{if(active())mic.cancel();});
+  editor.addEventListener('input',()=>{if(!active())status.replaceChildren();});
   $('pending-copy').onclick=async()=>{
     try{await navigator.clipboard.writeText($('note-pending').querySelector('p').textContent);status.textContent='Copied.';}
     catch{status.textContent='Select the retained words and copy them manually.';}
@@ -244,8 +237,7 @@ window.noteDictation=(()=>{
   };
   void loadSpellings();
   function native(pressed){
-    if(!pressed)finish('native');
-    else if(document.hasFocus() && document.activeElement===editor)begin(null,'native');
+    if(pressed && document.hasFocus() && [editor,button].includes(document.activeElement))toggle();
   }
-  return {active:()=>!!held,native};
+  return {active,native};
 })();
