@@ -1,0 +1,146 @@
+name: Sign reviewed Windows package
+on:
+  workflow_call:
+    secrets:
+      SD_CLIENT:
+        required: true
+      SD_TENANT:
+        required: true
+      SD_SUBSCRIPTION:
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  sign:
+    if: github.repository_id == '1406057260' && github.actor == 'TheGreenCedar' && github.ref == 'refs/heads/codex/windows-cloud-build-082' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      SOURCE_SHA: d98b142f5228e24ce3fbe6af0b161b389c20417a
+      CARGO_BUILD_JOBS: "3"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.99.0
+      - name: Check the reviewed main source, tree and model inventory
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne '082ad9377c0db4118307016132d66d566f087862' -or (git status --porcelain)) { throw 'Wrong checkout' }
+          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.2') { throw 'Version changed' }
+          $models = @(Get-Content crates/models/src/windows-model-artifacts.json -Raw | ConvertFrom-Json | ForEach-Object { $_ })
+          $models += Get-Content crates/host/src/three-voice-artifact.json -Raw | ConvertFrom-Json
+          if (($models.id -join ',') -cne 'silero-speech,nemotron,cohere-nano-onnx,whisper-language,redimnet2-b6,mossformer2-16k,mossformer2-3spk') { throw 'Expected seven setup models' }
+      - name: Prepare pinned WebView2 bootstrapper
+        run: |
+          $pin = (Get-Content scripts/windows-signing.json -Raw | ConvertFrom-Json).webview2_bootstrapper
+          $dir = Join-Path $env:LOCALAPPDATA tauri
+          New-Item $dir -ItemType Directory -Force | Out-Null
+          $webview = Join-Path $dir MicrosoftEdgeWebview2Setup.exe
+          Invoke-WebRequest -Uri $pin.resolved_url -OutFile $webview
+          if ((Get-Item $webview).Length -ne $pin.bytes -or (Get-FileHash $webview).Hash -ne $pin.sha256) { throw 'WebView2 pin mismatch' }
+      - name: Prepare the pinned Azure signing tools
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA -or (git status --porcelain)) { throw 'Source mismatch' }
+          ./scripts/windows_signing.ps1 -Action PrepareTools -Tools "$env:RUNNER_TEMP\tools-sd"
+          ./scripts/windows_signing.ps1 -Action PrepareMetadata -Path "$env:RUNNER_TEMP\metadata.json" -Endpoint https://eus.codesigning.azure.net -Account thegreencedar-signing -Profile public-release -Correlation "speakerdesk-$env:SOURCE_SHA"
+          ./scripts/windows_signing.ps1 -Action Check -Tools "$env:RUNNER_TEMP\tools-sd" -Metadata "$env:RUNNER_TEMP\metadata.json" | Out-Null
+      - name: Compile the reviewed source before logging in
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./scripts/build_windows.ps1 -OutputDirectory "$env:RUNNER_TEMP\unsigned"
+          $m = Get-Content "$env:RUNNER_TEMP\unsigned\artifact-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.2' -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected warm-up inputs' }
+          if ((Get-FileHash "$env:RUNNER_TEMP\unsigned\$($m.installer.name)").Hash -ne $m.installer.sha256) { throw 'Unexpected installer hash' }
+          if (git status --porcelain) { throw 'Source changed' }
+      - name: Recheck reviewed main before login
+        run: |
+          $remote = git ls-remote --exit-code https://github.com/TheGreenCedar/Speakerdesk.git refs/heads/main
+          if ($LASTEXITCODE -ne 0 -or ($remote -split '\s+')[0] -cne $env:SOURCE_SHA -or (git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git status --porcelain)) { throw 'Source changed' }
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6
+        with:
+          client-id: ${{ secrets.SD_CLIENT }}
+          tenant-id: ${{ secrets.SD_TENANT }}
+          subscription-id: ${{ secrets.SD_SUBSCRIPTION }}
+      - name: Sign the Windows package without access to the updater key
+        shell: powershell
+        run: |
+          # Tauri invokes powershell.exe. Use its native module path for all hook processes.
+          powershell.exe -NoProfile -Command "Get-Command Get-FileHash,Get-AuthenticodeSignature -ErrorAction Stop | Select-Object Name,Source"
+          if ($LASTEXITCODE -ne 0) { throw 'Required Windows PowerShell commands unavailable' }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./scripts/build_windows.ps1 -Sign -DeferUpdaterSignature -SigningTools "$env:RUNNER_TEMP\tools-sd" -SigningMetadata "$env:RUNNER_TEMP\metadata.json" -OutputDirectory "$env:RUNNER_TEMP\signed"
+          $m = Get-Content "$env:RUNNER_TEMP\signed\artifact-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.2' -or $m.public_ready -or $m.authenticode_status -ne 'Valid' -or $m.updater_signature.pending -ne $true) { throw 'Unexpected package metadata' }
+          Write-Output "Verified installer SHA256 $($m.installer.sha256)"
+      - name: Preserve the signed outputs in an encrypted archive
+        if: always() && !cancelled()
+        run: |
+          $folder = "$env:RUNNER_TEMP\signed"
+          if (!(Test-Path "$folder\artifact-manifest.json")) {
+            $receipts = @(Get-ChildItem .cache/windows-signing -Directory -ErrorAction SilentlyContinue)
+            if ($receipts.Count -ne 1) { throw 'No unique signing stage' }
+            $folder = "$env:RUNNER_TEMP\partial"
+            New-Item $folder -ItemType Directory | Out-Null
+            Copy-Item (Join-Path $receipts[0].FullName 'payloads') -Destination $folder -Recurse
+            Get-ChildItem -LiteralPath $receipts[0].FullName -Filter '*.json' | Copy-Item -Destination $folder
+            Get-ChildItem "$folder\payloads" -File | ForEach-Object { Write-Output "Saved signed file $($_.Name)" }
+          }
+          $receiver = @'
+          -----BEGIN CERTIFICATE-----
+          MIIEHDCCAoSgAwIBAgIUOCLcFUGxGaAQ2xGEBCHXIl3QSxwwDQYJKoZIhvcNAQEL
+          BQAwLjEsMCoGA1UEAwwjU3BlYWtlcmRlc2sgMC44LjIgYXJ0aWZhY3QgdHJhbnNm
+          ZXIwHhcNMjYxMjEzMDQxMjU2WhcNMjYxMjIzMDQxMjU2WjAuMSwwKgYDVQQDDCNT
+          cGVha2VyZGVzayAwLjguMiBhcnRpZmFjdCB0cmFuc2ZlcjCCAaIwDQYJKoZIhvcN
+          AQEBBQADggGPADCCAYoCggGBAL6Z9S8OP4a2pEZEiPqofCndlBFU2t3VBRUPp292
+          p/K++Lt66FWfdJyg302MkfBMIvsuhBaeTZ4/c3mds9nT+whnGHSbSFeoa+KOQUiV
+          viAAGR6Tk1uNZttTAex51aqod1vS/Ngx34FkaPSDApoqCz/s5plZODAuaLRnY9gP
+          1XWPQHEPRCWwM/dGgjczNCvGQOsj/RtKFQMzABFxGFBa/WNUgx1PZuZSBu5Oqqra
+          UpFKuGpx0yTE4Rl3ES7+ary5LVFwha1CZ7CGFm02NoqauE9vOXNgU6hbZkSAXc+D
+          Dnnr6Cv0QYeIEOxHCWBXCShGARF8zBDFPJ1+cPoNef025UPkHY6G8XVLcT2LjzuB
+          pN+eq64mVoDlg8qnQgBtFNsdAIrNifOW5QYNeoL0uoKWjN27Rk0GA8LirGNijRzL
+          fZP3TogMLwDyRxDyaoUlt5Z2sBqZHv0gv++7GVfNpirNIkeNOYdQyf3oktRavUhp
+          0y1G1dJYOKd8czAldju4D5NaLwIDAQABozIwMDAdBgNVHQ4EFgQUYB7MyN+fCbOB
+          qo9wCw9X6RvPiEgwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEA
+          sZV6tiYSPHIhRX/AaAoUNS5sFB7+EoGn1DxO36o0bfTJ0EdtNB61mpbmb637vhNS
+          Q8NsfxeX6OXigUTdB5vE5N/gBgBEz1oyS7nntCcBeENvZbtu9GfQe3ZmevGDNn1/
+          1RfQUyrX0bBCKgyOOpNDSYwQ13cBFLgap2YRVRLhd3AGzES9YdGMPhbT882uhHc0
+          W3Y26cI6ufUUTOca8LukUbWfm4k9h1nBul1Uew77zzOonsIZf0vW/YS7xPagLISe
+          PgGCrjO3sl/5pEWYZrDjTSpzwKjdLZMUf4MiWBkwpjvpuShToGzeSMehcgXqbZNs
+          mCwjQmmIhwAy9H5uh3VBqSBj5N784tTmHOIzMsDmladeJvsqF4ctp5L3TBnJ6qHH
+          mo/yyZ1aA33t8vcCh68J57Pz3QMqZoeIocRKU+4Bzz+wlgw82AUrKtborEEkROcI
+          Gwts5tL5iuww20rHaq+YoGw56PVQUX46KI8A5LbqsgonfBuuMBcwoJe8UZn7lGk3
+          -----END CERTIFICATE-----
+          '@
+          Set-Content -Encoding ascii -Path "$env:RUNNER_TEMP\receiver.crt" -Value $receiver
+          Set-Location $folder
+          tar.exe -cf "$env:RUNNER_TEMP\candidate.tar" .
+          if ($LASTEXITCODE -ne 0) { throw 'Could not package signed files' }
+          openssl cms -encrypt -binary -aes-256-gcm -in "$env:RUNNER_TEMP\candidate.tar" -outform DER -out "$env:RUNNER_TEMP\candidate.cms" "$env:RUNNER_TEMP\receiver.crt"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not seal the candidate' }
+      - if: always() && !cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Speakerdesk-Windows-${{ env.SOURCE_SHA }}-encrypted
+          path: ${{ runner.temp }}/candidate.cms
+          if-no-files-found: error
+          retention-days: 2
