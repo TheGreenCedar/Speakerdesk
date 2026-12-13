@@ -414,6 +414,14 @@ function publishedFixture(count) {
     };renderSegments()`);
   return f;
 }
+test('a model download becoming available after import keeps the separated player',()=>{
+  const f=publishedFixture(3),host=f.document.getElementById('segments');
+  f.run('setupState={separation:{ready:true,can_download:false}};renderSegments()');
+  const row=host.children[1],player=row.querySelector('.separated-player');
+  row.querySelector('.seek').click();
+  f.run('setupState.separation.can_download=true;renderSegments()');
+  assert.ok(host.children[1].querySelector('.separated-player')===player,'playback interrupted');
+});
 for(const count of [2,3])test(`${count} published voices are editable immediately, with individual playback and a single group undo`,async()=>{
   const f=publishedFixture(count),host=f.document.getElementById('segments');
   assert.equal(host.children.length,count);assert.equal(f.run('paths.length'),0);
