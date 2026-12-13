@@ -286,11 +286,20 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
     await page.evaluate(()=>window.speakerdeskGlobal.shortcut(false,'Control+Shift+KeyK'));
     await click('#dictation-status button');
     assert.equal(await editor.inputValue(),'Prefix Speakerdesk suffix');
+    spoken='This draft has several thousand words. '.repeat(700).trim();
     await mic.click();await listening();
     await editor.evaluate(e=>e.setSelectionRange(0,0));await mic.click();
     await page.waitForSelector('#note-pending');
     assert.equal(await editor.inputValue(),'Prefix Speakerdesk suffix');
     await saved();await page.reload();await click('#notes .job');await editor.waitFor();await page.waitForSelector('#note-pending');
+    assert.equal(await page.locator('#note-pending p').innerText(),spoken);
+    for(const button of await page.locator('#note-pending button').all()){
+      assert(await button.evaluate(el=>{
+        const r=el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      }),'Draft actions should be reachable without scrolling through the entire dictation');
+    }
+    spoken='speaker desk';
     await click('#pending-dismiss');
     await editor.focus();
     await page.evaluate(()=>window.defer=true);await press();await page.waitForFunction(()=>!!window.grant);await press();
