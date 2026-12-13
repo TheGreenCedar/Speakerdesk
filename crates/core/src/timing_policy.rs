@@ -43,6 +43,31 @@ pub const NANO: Descriptor = Descriptor {
     accuracy_languages: &[],
 };
 
+/// The ONNX export carries both acoustic timing heads. Hash all six
+/// artifact hashes in filename order plus the runtime, joined with newlines.
+/// Keep old timing descriptors readable without accepting them for new audio.
+pub const NANO_LINUX: Descriptor = Descriptor {
+    model_sha256: "78343484518598f10b6441b9243400c06212f5681eeebac4cfca71570e0205fb",
+    checkpoint: "onnx-community/cohere-transcribe-2.0-nano-ONNX@772ddbc4c50b683b944afd58dc48e1bbc9040797",
+    provider_id: "cohere-transcribe-2-nano-onnx-supplied-text-v1",
+    provider_identity_sha256: "d9ab36aa95ba0166f27f401c4fedc634b115cd9a56cf3a1a4feb21fe82eb47ae",
+    candidate_runtime: "rust_ort_1.27.0_nano_q4",
+    ..NANO
+};
+pub const NANO_WINDOWS: Descriptor = Descriptor {
+    model_sha256: "86e78a7a17a918cdaf6614c187ec749b730ea305e5e4c4cbd84e84160a1d0e1b",
+    provider_identity_sha256: "6041a87b6b71708615dd889bcd6e7ededd945a5c27e5376b1a1477ca373a9aac",
+    candidate_runtime: "rust_windowsml_2.4.89_nano_q4",
+    ..NANO_LINUX
+};
+
+#[cfg(target_os = "linux")]
+pub const NATIVE_NANO: &Descriptor = &NANO_LINUX;
+#[cfg(windows)]
+pub const NATIVE_NANO: &Descriptor = &NANO_WINDOWS;
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const NATIVE_NANO: &Descriptor = &NANO;
+
 pub const WINDOWS: Descriptor = Descriptor {
     model_sha256: "233ac8980dab9c142ef9fe91ab1d3b5d6309a9549f59a284e50199f7b1081699",
     checkpoint: "omnilingual-ctc-windowsml-f32-v1-233ac8980dab",
@@ -70,7 +95,7 @@ pub const LINUX: Descriptor = Descriptor {
 };
 
 pub fn descriptor_for_model(model: &str) -> Option<&'static Descriptor> {
-    [&NANO, &MAC, &WINDOWS, &LINUX]
+    [&NANO, &NANO_LINUX, &NANO_WINDOWS, &MAC, &WINDOWS, &LINUX]
         .into_iter()
         .find(|descriptor| descriptor.model_sha256 == model)
 }

@@ -462,14 +462,19 @@ summary.setting-row::-webkit-details-marker{display:none}
 .note-row svg{width:17px;height:17px}
 #note-text,#vocabulary-terms,#dictation-draft{width:100%;resize:none;background:transparent;border:1px solid var(--line);border-radius:8px;line-height:1.6;padding:12px}
 #note-text{flex:1;min-height:90px;border:0;font-size:16px;margin:14px 0;padding:0;border-radius:0;outline:none;caret-color:var(--brand)}
-#note-links,#note-pending{overflow:auto;max-height:20vh;flex-shrink:0;overflow-wrap:anywhere}
+#note-links,#note-pending p{overflow:auto;max-height:20vh;overflow-wrap:anywhere}
+#note-links,#note-pending{flex-shrink:0}
 #note-links button{color:var(--brand);display:block;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #note-links:empty,#dictation-status:empty{display:none}
 #note-error,#vocabulary-error{color:var(--red);line-height:1.5}
 #note-pending,#dictation-status{font-size:13px;line-height:1.55;padding:8px 0}
 #note-pending p{margin:6px 0;white-space:pre-wrap}
 #note-shortcut{font:500 11px/1.4 var(--sans);color:var(--muted)}
-#note-dictate{touch-action:none;max-width:100%;flex-wrap:wrap;user-select:none;-webkit-user-select:none}
+.dictation-live{flex:none;overflow:auto;overflow-wrap:anywhere;max-height:28vh;line-height:1.6;padding:4px 14px;border-left:2px solid var(--brand);margin-bottom:14px;user-select:text;-webkit-user-select:text}
+.dictation-live span{color:var(--muted)}
+#external-live{position:fixed;inset:auto 5% 18px;max-width:48rem;margin:auto;background:var(--paper);padding:14px 18px;box-shadow:0 4px 24px #0002;z-index:10}
+#note-dictate-label{min-width:4em;text-align:center}
+#note-dictate{touch-action:manipulation;max-width:100%;flex-wrap:wrap;user-select:none;-webkit-user-select:none}
 #note-dictate[aria-pressed=true]{color:var(--red);border-color:currentColor}
 #note-suggestions article{display:flex;align-items:baseline;gap:8px;padding:5px 0;border-top:1px solid var(--line)}
 #note-suggestions button{border:0;padding:6px 8px;text-align:left;line-height:1.45;min-height:32px;font-size:14px;overflow-wrap:anywhere}

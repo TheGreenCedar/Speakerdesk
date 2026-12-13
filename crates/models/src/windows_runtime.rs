@@ -13,7 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 #[path = "windows_placement.rs"]
 mod placement;
-use placement::{PlacementPolicy, admit_placement, placement_assignments};
+use placement::{PlacementPolicy, placement_assignments};
 
 pub(super) type DirectoryGuard = fs::File;
 
@@ -84,29 +84,27 @@ impl Backend {
         admission: &ModelAdmission,
         graph: &str,
     ) -> Result<Session, ChildError> {
-        if !matches!(graph, "encoder" | "decoder-init" | "decoder-step") {
-            return Err(error("Unknown Cohere graph"));
-        }
-        // Both reads use the admitted handles retained against writes/replacement.
-        let graph_name = format!("{graph}.onnx");
-        let policy: PlacementPolicy =
-            serde_json::from_slice(&admission.read(&format!("{graph}-placement-policy.json"))?)
-                .map_err(error)?;
-        let model_sha256 = format!("{:x}", Sha256::digest(admission.read(&graph_name)?));
-        if policy.model_sha256 != model_sha256 {
-            return Err(error("placement policy belongs to a different model hash"));
-        }
-        // The encoder keeps ordered, unfused reconstruction; DML pooling reuses
-        // transient buffers in all three graphs. Keep ORT optimization disabled
-        // so it cannot expand the packed UINT4 constants.
-        let decoder = graph != "encoder";
+        // Derive required operators from the verified graph itself. The March
+        // export's placement snapshots describe a different architecture.
+        let name = format!("{graph}.onnx");
+        let bytes = admission.read(&name)?;
+        let model = onnx_rs::parse(&bytes).map_err(error)?;
+        let graph = model.graph.ok_or_else(|| error("Missing Nano graph"))?;
+        let policy = PlacementPolicy::speech(
+            format!("{:x}", Sha256::digest(&bytes)),
+            graph
+                .node
+                .iter()
+                .map(|node| (node.name, node.domain, node.op_type.as_str())),
+        )
+        .map_err(error)?;
         self.load_with_options(
-            &admission.directory.join(graph_name),
+            &admission.directory.join(name),
             ort::session::builder::GraphOptimizationLevel::Disable,
             true,
-            decoder,
             true,
-            Some((&policy, &model_sha256)),
+            true,
+            Some(&policy),
         )
     }
 
@@ -117,7 +115,7 @@ impl Backend {
         memory_arena: bool,
         graph_fusion: bool,
         cpu_arena: bool,
-        placement: Option<(&PlacementPolicy, &str)>,
+        placement: Option<&PlacementPolicy>,
     ) -> Result<Session, ChildError> {
         if !fs::symlink_metadata(path).map_err(error)?.is_file() || path.is_symlink() {
             return Err(error("Model graph must be a regular file"));
@@ -133,7 +131,7 @@ impl Backend {
                     Some(index) => ort::ep::DirectML::default().with_device_id(index),
                 };
                 // DirectML requires serial execution and disabled memory-pattern optimization.
-                let mut builder = Session::builder(&self.environment)
+                let builder = Session::builder(&self.environment)
                     .map_err(error)?
                     .with_optimization_level(optimization)
                     .map_err(error)?
@@ -157,12 +155,9 @@ impl Backend {
                         if graph_fusion { "0" } else { "1" },
                     )
                     .map_err(error)?;
-                if placement.is_some() {
-                    builder = builder
-                        .with_config_entry("session.record_ep_graph_assignment_info", "1")
-                        .map_err(error)?;
-                }
                 let session = builder
+                    .with_config_entry("session.record_ep_graph_assignment_info", "1")
+                    .map_err(error)?
                     .with_execution_providers([
                         gpu.build().error_on_failure(),
                         ort::ep::CPU::default()
@@ -173,9 +168,16 @@ impl Backend {
                     .commit_from_file(path)
                     .map_err(error)?;
                 reject_foreign_runtime(&self.directory.path)?;
-                if let Some((policy, model_sha256)) = placement {
-                    let assignments = placement_assignments(&session).map_err(error)?;
-                    admit_placement(policy, model_sha256, &assignments).map_err(error)?;
+                let graph = path.file_name().and_then(|s| s.to_str()).unwrap_or("model");
+                match (placement, placement_assignments(&session)) {
+                    (Some(policy), Ok(assignments)) => {
+                        policy.check_speech(&assignments).map_err(error)?
+                    }
+                    (Some(_), Err(cause)) => return Err(error(cause)),
+                    (None, Ok(assignments)) => placement::report_placement(graph, &assignments),
+                    (None, Err(cause)) => {
+                        eprintln!("Windows ML {graph} placement unknown: {cause}")
+                    }
                 }
                 Ok(session)
             },

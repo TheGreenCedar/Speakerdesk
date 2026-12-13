@@ -41,6 +41,7 @@ mod dictate;
 mod import_progress;
 mod imports;
 mod notes;
+mod passage_timing;
 pub use imports::{AudioPrep, WavPrepare};
 pub(crate) mod refinement;
 mod retry;
@@ -157,12 +158,15 @@ pub trait ApplicationModels: Send + Sync {
     fn meeting_track_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
         self.voice_policy()
     }
-    fn separated_voice_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
+    fn separated_voice_policy(
+        &self,
+        _separator: &str,
+    ) -> Option<speakerdesk_core::voice::separation::Policy> {
         None
     }
     /// Temporary matches against this recording only. Never authorizes enrollment.
     fn automatic_track_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
-        self.separated_voice_policy()
+        self.separated_voice_policy(speakerdesk_core::separation::MODEL)
     }
     fn embed_voice(
         &self,
@@ -407,6 +411,7 @@ impl AppState {
                 report.ok
                     && [
                         speakerdesk_core::timing_policy::NANO,
+                        speakerdesk_core::timing_policy::NANO_LINUX,
                         speakerdesk_core::timing_policy::WINDOWS,
                         speakerdesk_core::timing_policy::LINUX,
                     ]
@@ -856,6 +861,7 @@ async fn save_transcript(
         });
         match result {
             Ok(Some((job, accepted_repair))) => {
+                passage_timing::enqueue(&app, &job);
                 if let Some(repair) = accepted_repair {
                     let app = app.clone();
                     let id = job.id.to_string();
@@ -970,6 +976,7 @@ async fn edit_passage(
         });
         match result {
             Ok(Some((job, segment))) => {
+                passage_timing::enqueue(&app, &job);
                 Json(json!({"segment": segment, "revision": job.revision})).into_response()
             }
             Ok(None) => error_response(StatusCode::NOT_FOUND, NOT_FOUND),
@@ -1170,7 +1177,7 @@ impl OperationGuard {
     /// Caller runs on the existing blocking worker, after capture/inference has joined.
     pub(crate) fn check_saved_voices(&self, models: &dyn ApplicationModels) {
         let store = self.shared.store.lock().expect("store");
-        let job = match store.get(&self.id, false) {
+        let mut job = match store.get(&self.id, false) {
             Ok(Some(job)) if job.status == "ready" && self.current(&job) => job,
             Ok(_) => return,
             Err(error) => {
@@ -1188,6 +1195,7 @@ impl OperationGuard {
         active.activity = Activity::Refinement;
         drop(operations);
         drop(store);
+        passage_timing::run(&self.shared, &mut job, models, &self.cancellation);
         crate::people_routes::check_saved_voices(
             &self.shared.store,
             &self.shared.data_dir,
@@ -2246,6 +2254,7 @@ mod tests {
         let state = AppState::new();
         for (checkpoint, ok, expected) in [
             (timing_policy::NANO.checkpoint, true, true),
+            (timing_policy::NANO_LINUX.checkpoint, true, true),
             (timing_policy::WINDOWS.checkpoint, true, true),
             (timing_policy::LINUX.checkpoint, true, true),
             (timing_policy::LINUX.checkpoint, false, false),

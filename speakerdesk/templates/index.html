@@ -83,9 +83,10 @@
     </header>
     <div id="note-error" role="alert" hidden></div>
     <textarea id="note-text" aria-label="Note text" placeholder="Write your own notes…" autocomplete="off"></textarea>
+    <div id="note-live" class="dictation-live" aria-label="Live dictation" hidden></div>
     <div id="note-links" aria-label="Linked moments"></div>
     <div class="note-row">
-      <button id="note-dictate" class="quiet"><i data-lucide="mic"></i>Hold to dictate<kbd id="note-shortcut" aria-hidden="true"></kbd></button>
+      <button id="note-dictate" class="quiet" aria-pressed="false"><i data-lucide="mic"></i><span id="note-dictate-label">Dictate</span><kbd id="note-shortcut" aria-hidden="true"></kbd></button>
     </div>
     <div id="dictation-status" role="status"></div>
     <div id="note-pending" hidden><p></p><button id="pending-insert">Insert at cursor</button> <button id="pending-copy" class="text-button">Copy</button> <button id="pending-dismiss" class="text-button">Dismiss</button></div>
@@ -93,6 +94,7 @@
   </div>
   <footer id="capture-footer" hidden><button id="active-meeting" class="text-button" title="Return to recording">Recording</button><div class="audio-meter" id="microphone-meter"><label for="microphone-level">Microphone</label><meter id="microphone-level" min="0" max="1" value="0"></meter></div><div class="audio-meter" id="system-meter"><label id="system-meter-label" for="system-level">Mac audio</label><meter id="system-level" min="0" max="1" value="0"></meter></div><span id="elapsed">00:00</span><span id="live-delay"></span><button id="pause-meeting" class="quiet"><i data-lucide="pause"></i><span>Pause</span></button><button id="stop-meeting" class="danger"><i data-lucide="square"></i>Stop meeting</button></footer>
 </main>
+<div id="external-live" class="dictation-live" aria-label="Live dictation" hidden></div>
 <div id="setup" class="settings-overlay" hidden>
   <section class="settings-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="settings-heading">
@@ -209,7 +211,7 @@
     </button>
     <button id="reset-shortcut" class="icon-button" aria-label="Restore default shortcut" title="Restore default shortcut" hidden><i data-lucide="rotate-ccw"></i></button>
   </div>
-  <p id="dictation-hint">Hold these keys to speak. Release to type at the cursor.</p>
+  <p id="dictation-hint">In a note, press once to start and again to stop. In other apps, hold to speak and release to insert.</p>
   <p id="shortcut-error" role="alert"></p>
   <button id="retry-shortcut" class="quiet" hidden>Retry shortcut</button>
   <div id="dictation-switch" class="setting-row" hidden>

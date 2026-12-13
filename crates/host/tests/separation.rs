@@ -117,7 +117,7 @@ impl ApplicationModels for Replay {
     fn separation_available(&self) -> bool {
         self.available
     }
-    fn separated_voice_policy(&self) -> Option<voice::separation::Policy> {
+    fn separated_voice_policy(&self, _separator: &str) -> Option<voice::separation::Policy> {
         self.identity.as_ref().map(|_| separated_policy())
     }
     fn separate_passage_with_evidence(

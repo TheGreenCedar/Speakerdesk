@@ -87,7 +87,9 @@ struct State {
 #if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
     const unsigned limit = speakerdesk_has_avx2() ? 2u : 4u;
 #elif defined(__APPLE__) && defined(__aarch64__)
-    constexpr unsigned limit = 2;
+    // One GGML caller submits each small matrix to Accelerate. A second
+    // worker would duplicate that work or require another synchronization.
+    constexpr unsigned limit = 1;
 #else
     constexpr unsigned limit = 4;
 #endif

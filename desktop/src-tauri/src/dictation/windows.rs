@@ -40,16 +40,35 @@ fn focus() -> Result<GUITHREADINFO, &'static str> {
     Ok(info)
 }
 
-// These system messages are marshalled by Windows across processes. The
-// replacement buffer, when supplied, stays alive for the synchronous call.
-fn message(field: HWND, id: u32, replacement: Option<&[u16]>) -> Result<usize, &'static str> {
+enum EditMessage<'a> {
+    Password,
+    Limit,
+    Length,
+    Selection(&'a mut u32, &'a mut u32),
+    Replace(&'a [u16]),
+}
+
+// Windows marshals these system messages across processes. Selection and
+// replacement buffers stay alive for the synchronous call.
+fn message(field: HWND, request: EditMessage<'_>) -> Result<usize, &'static str> {
+    let (id, wparam, lparam) = match request {
+        EditMessage::Password => (EM_GETPASSWORDCHAR, 0, 0),
+        EditMessage::Limit => (EM_GETLIMITTEXT, 0, 0),
+        EditMessage::Length => (WM_GETTEXTLENGTH, 0, 0),
+        EditMessage::Selection(start, end) => (
+            EM_GETSEL,
+            std::ptr::from_mut(start) as usize,
+            std::ptr::from_mut(end) as isize,
+        ),
+        EditMessage::Replace(words) => (EM_REPLACESEL, 1, words.as_ptr() as isize), // allow undo
+    };
     let mut result = 0;
     let ok = unsafe {
         SendMessageTimeoutW(
             field,
             id,
-            usize::from(replacement.is_some()), // EM_REPLACESEL allows undo
-            replacement.map_or(0, |s| s.as_ptr() as isize),
+            wparam,
+            lparam,
             SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
             150,
             &mut result,
@@ -83,7 +102,7 @@ impl Target {
             return Err(NO_FOCUS);
         }
         let style = unsafe { GetWindowLongW(field, GWL_STYLE) };
-        if style & ES_PASSWORD != 0 || message(field, EM_GETPASSWORDCHAR, None)? != 0 {
+        if style & ES_PASSWORD != 0 || message(field, EditMessage::Password)? != 0 {
             return Err("Dictation is disabled in password fields.");
         }
         let unsupported = WS_DISABLED as i32
@@ -96,14 +115,13 @@ impl Target {
             return Err(NO_FOCUS);
         }
 
-        let limit = message(field, EM_GETLIMITTEXT, None)?;
-        let length = message(field, WM_GETTEXTLENGTH, None)?;
-        // The packed EM_GETSEL return value is ambiguous at 0xffff_ffff.
-        // Decline long documents instead of passing out-pointers.
-        let range = message(field, EM_GETSEL, None)?;
-        let start = range & 0xffff;
-        let end = range >> 16;
-        if limit == 0 || length >= u16::MAX as usize || start > end || end > length {
+        let limit = message(field, EditMessage::Limit)?;
+        let length = message(field, EditMessage::Length)?;
+        // The packed result loses long positions. Require both DWORD outputs.
+        let (mut start, mut end) = (u32::MAX, u32::MAX);
+        message(field, EditMessage::Selection(&mut start, &mut end))?;
+        let (start, end) = (start as usize, end as usize);
+        if limit == 0 || length > i32::MAX as usize || start > end || end > length {
             return Err(NO_FOCUS);
         }
         let current = focus()?;
@@ -124,7 +142,7 @@ impl Target {
 
     pub(super) fn insert(self, text: &str) -> Delivery {
         self.deliver(text, Self::capture, |field, words| {
-            message(field, EM_REPLACESEL, Some(words)).is_ok()
+            message(field, EditMessage::Replace(words)).is_ok()
         })
     }
 
@@ -139,7 +157,7 @@ impl Target {
         }
         let mut words: Vec<_> = text.encode_utf16().collect();
         let length = self.length - (self.end - self.start) + words.len();
-        if length > self.limit || length >= u16::MAX as usize {
+        if length > self.limit || length > i32::MAX as usize {
             return Delivery::Copy;
         }
         words.push(0);
@@ -218,6 +236,40 @@ mod tests {
             let outcome = original().deliver(text, || Ok(original()), |_, _| panic!("sent text"));
             assert!(matches!(outcome, Delivery::Copy));
         }
+    }
+
+    #[test]
+    fn one_long_replacement_can_advance_past_a_16_bit_caret() {
+        let field = || Target {
+            length: 32000,
+            limit: 100000,
+            start: 32000,
+            end: 32000,
+            ..original()
+        };
+        let text = "abc🙂".repeat(8000);
+        let sent = Cell::new(false);
+        let outcome = field().deliver(
+            &text,
+            || {
+                Ok(if sent.get() {
+                    Target {
+                        length: 72000,
+                        start: 72000,
+                        end: 72000,
+                        ..field()
+                    }
+                } else {
+                    field()
+                })
+            },
+            |_, words| {
+                assert!(!sent.replace(true));
+                assert_eq!(words.len(), 40001);
+                true
+            },
+        );
+        assert!(matches!(outcome, Delivery::Inserted));
     }
 
     #[test]

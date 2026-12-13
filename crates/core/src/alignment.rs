@@ -146,6 +146,13 @@ fn attach_through(segment: &mut crate::document::Segment, alignment: Value, anch
         segment.reading_turn_provenance = None;
         return;
     };
+    if segment
+        .protected_fields
+        .as_ref()
+        .is_some_and(|fields| !fields.is_empty())
+    {
+        return;
+    }
     let Some(activity) = segment.speaker_activity.clone() else {
         return;
     };
@@ -245,7 +252,7 @@ fn attach_through(segment: &mut crate::document::Segment, alignment: Value, anch
 
 pub enum Vocabulary {
     /// The recognizer owns both tokenization and alignment.
-    Nano,
+    Nano(&'static Descriptor),
     Ctc {
         tokens: Vec<String>,
         lookup: HashMap<char, i32>,
@@ -306,8 +313,8 @@ impl Vocabulary {
                 false,
             ));
         }
-        if matches!(self, Self::Nano) {
-            return nano::align(models, pcm, text, start, language);
+        if let Self::Nano(descriptor) = self {
+            return nano::align(descriptor, models, pcm, text, start, language);
         }
         let prepared = self
             .prepare(text, language)
@@ -344,8 +351,8 @@ impl Vocabulary {
         if pcm.is_empty() || pcm.len() > MAX_SAMPLES || pcm.iter().any(|v| !v.is_finite()) {
             return false;
         }
-        if matches!(self, Self::Nano) {
-            return nano::matches_input(alignment, pcm, text, start, language);
+        if let Self::Nano(descriptor) = self {
+            return nano::matches_input(descriptor, alignment, pcm, text, start, language);
         }
         let Ok(prepared) = self.prepare(text, language) else {
             return false;

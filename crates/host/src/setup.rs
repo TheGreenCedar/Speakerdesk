@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FilePin {
+    #[serde(default)]
+    source: Option<String>,
     pub size: u64,
     pub sha256: String,
 }
@@ -41,6 +43,11 @@ pub(crate) struct ModelArtifact {
 }
 impl ModelArtifact {
     fn download_url(&self, name: &str) -> String {
+        let name = self
+            .files
+            .get(name)
+            .and_then(|p| p.source.as_deref())
+            .unwrap_or(name);
         match &self.download_prefix {
             Some(prefix) => format!("{prefix}{name}"),
             None => format!(
@@ -804,6 +811,7 @@ mod tests {
     use std::sync::Arc;
     fn pin(bytes: &[u8]) -> FilePin {
         FilePin {
+            source: None,
             size: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(bytes)),
         }
@@ -1353,35 +1361,33 @@ mod tests {
             [
                 "silero-speech",
                 "nemotron",
-                "cohere-speech",
+                "cohere-nano-onnx",
                 "whisper-language",
-                "coarse-alignment",
                 "redimnet2-b6",
                 "mossformer2-16k",
             ]
         );
         for model in &catalog {
-            let release = if model.id == "cohere-speech" {
-                "windows-models-20261016"
-            } else {
-                "windows-models-20261015"
-            };
-            if model.id == "coarse-alignment" {
-                assert_eq!(model.prepared.len(), 1);
-                assert_eq!(model.prepared["ctc.weights"].size, 1_301_979_472);
-                assert_eq!(model.files["model.int8.onnx"].size, 365_352_120);
-                assert!(!model.files.contains_key("ctc.weights"));
-                assert_eq!(model.download_bytes(), 365_991_342);
-                assert_eq!(model.stored_bytes(), 1_667_970_814);
-            } else {
-                assert!(model.prepared.is_empty());
-            }
+            assert!(model.prepared.is_empty());
+            let release = "windows-models-20261015";
             assert!(!model.files.is_empty());
             for (name, pin) in &model.files {
                 assert_eq!(Path::new(name).components().count(), 1);
                 assert!(relative(name).is_ok());
                 assert!(pin.size > 0 && pin.size < 2 * 1024 * 1024 * 1024);
                 assert_eq!(pin.sha256.len(), 64);
+                if model.id == "cohere-nano-onnx" {
+                    let path = pin.source.as_deref().unwrap_or(name);
+                    assert!(relative(path).is_ok());
+                    assert_eq!(
+                        model.download_url(name),
+                        format!(
+                            "https://huggingface.co/{}/resolve/{}/{path}?download=true",
+                            model.repo, model.revision
+                        )
+                    );
+                    continue;
+                }
                 assert_eq!(
                     model.download_url(name),
                     format!(
@@ -1391,9 +1397,39 @@ mod tests {
                 );
             }
         }
-        assert!(catalog[4].files.contains_key("ctc-mha.onnx"));
-        assert!(catalog[5].files.contains_key("redimnet.onnx"));
-        assert!(catalog[6].files.contains_key("program.json"));
+        use speakerdesk_core::timing_policy::{NANO_LINUX, NANO_WINDOWS};
+        let nano = &catalog[2];
+        assert_eq!(nano.download_bytes(), 547_265_390);
+        assert_eq!(nano.files.len(), 6);
+        let hashes = nano
+            .files
+            .values()
+            .map(|file| file.sha256.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for policy in [NANO_LINUX, NANO_WINDOWS] {
+            assert_eq!(
+                format!("{}@{}", nano.repo, nano.revision),
+                policy.checkpoint
+            );
+            let runtime = policy.candidate_runtime;
+            let model = format!("{:x}", Sha256::digest(format!("{hashes}\n{runtime}")));
+            assert_eq!(model, policy.model_sha256);
+            let identity = [
+                policy.provider_id,
+                &model,
+                runtime,
+                policy.functional_policy_id,
+            ]
+            .join("\n");
+            assert_eq!(
+                format!("{:x}", Sha256::digest(identity)),
+                policy.provider_identity_sha256
+            );
+        }
+        assert!(catalog[2].files.contains_key("alignment-tokenizer.json"));
+        assert!(catalog[4].files.contains_key("redimnet.onnx"));
+        assert!(catalog[5].files.contains_key("program.json"));
         let mac: Vec<ModelArtifact> =
             serde_json::from_str(include_str!("model-artifacts.json")).unwrap();
         assert_eq!(
@@ -1428,14 +1464,8 @@ mod tests {
     #[test]
     fn catalog_is_pinned_and_paths_are_relative() {
         let catalog = artifacts();
-        assert_eq!(
-            catalog.len(),
-            if cfg!(any(windows, target_os = "linux")) {
-                8
-            } else {
-                7
-            }
-        );
+        assert_eq!(catalog.len(), 7);
+        assert!(!catalog.iter().any(|m| m.id == "coarse-alignment"));
         let three = catalog.iter().find(|m| m.id == "mossformer2-3spk").unwrap();
         assert_eq!(
             format!("{}@{}", three.repo, three.revision),
@@ -1452,7 +1482,6 @@ mod tests {
                 nano.files["model.safetensors"].sha256,
                 speakerdesk_core::timing_policy::NANO.model_sha256
             );
-            assert!(!catalog.iter().any(|m| m.id == "coarse-alignment"));
         }
         for model in catalog {
             assert!(relative(&model.id).is_ok());

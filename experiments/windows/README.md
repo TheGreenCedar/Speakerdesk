@@ -1,5 +1,11 @@
 # Windows qualification
 
+The measurements below describe earlier Windows builds. The [Nano migration](../transcribe-v2.md) changes both the speech and word timing graphs. Earlier AMD results do not qualify these new graphs, three-voice Vulkan, or hardware recording on a newer release. See [runtime placement](../../docs/architecture.md#inference-performance) for the checks the new loader makes.
+
+For the current hardware check, set `SPEAKERDESK_TEST_WINDOWS_TRIO_DEVICE=vulkan` when running `windows_residency` on a machine with the models installed. The test fails if the three-voice separator falls back to CPU. Inspect the runtime node counts separately for each DirectML graph. This does not measure GPU time or verify capture.
+
+## Historical results
+
 Windows x64 [0.7.7](https://github.com/TheGreenCedar/Speakerdesk/releases/tag/v0.7.7)
 is released from `ac664935116ee104c98f6a36b41f0f9004abb549` through
 [PR #49](https://github.com/TheGreenCedar/Speakerdesk/pull/49) for

@@ -120,11 +120,22 @@ pub struct PassageCandidate {
 // of a word. Decode it once. Keep the exact activity ledger for attribution.
 fn three_voice_span(parts: &[ActivitySlice]) -> Option<(usize, Vec<String>)> {
     let first = parts.first()?;
+    let context = crate::live::turns::SHORT_CONTEXT_SAMPLES as f64 / crate::live::RATE as f64;
     let (index, peak) = parts
         .iter()
         .enumerate()
-        .take_while(|(_, part)| part.start - first.start <= TURN_GAP_SECONDS)
+        .take_while(|(_, part)| part.start - first.start < context)
         .find(|(_, part)| part.speakers.len() == 3)?;
+    // An instant of three-way activity at a handoff is not evidence for
+    // extending either end. Keep the original short boundary in that case.
+    let edge = if peak.end - peak.start > TURN_GAP_SECONDS {
+        context
+    } else {
+        TURN_GAP_SECONDS
+    };
+    if peak.start - first.start > edge {
+        return None;
+    }
     let belongs = |part: &ActivitySlice| {
         !part.speakers.is_empty()
             && part
@@ -137,7 +148,7 @@ fn three_voice_span(parts: &[ActivitySlice]) -> Option<(usize, Vec<String>)> {
     }
     let mut count = index + 1;
     for part in &parts[count..] {
-        if part.end - peak.end > TURN_GAP_SECONDS || !belongs(part) {
+        if part.end - peak.end > edge || !belongs(part) {
             break;
         }
         count += 1;
@@ -161,6 +172,15 @@ pub fn decode_regions(
     max_seconds: Option<f64>,
     coverage: Option<(f64, f64)>,
 ) -> Vec<DecodeRegion> {
+    plan_regions(turns, max_seconds, coverage, &[])
+}
+
+fn plan_regions(
+    turns: &[Turn],
+    max_seconds: Option<f64>,
+    coverage: Option<(f64, f64)>,
+    spans: &[SampleSpan],
+) -> Vec<DecodeRegion> {
     let regions = speech_crops(turns, ENVELOPE_SECONDS, coverage);
     let mut envelopes = Vec::new();
     let mut index = 0;
@@ -181,20 +201,38 @@ pub fn decode_regions(
         while index + 1 < regions.len() {
             let middle = &regions[index];
             let following = &regions[index + 1];
-            let compatible = middle.speakers.is_empty()
-                || (middle.speakers.len() > 1
-                    && owner
-                        .iter()
-                        .all(|speaker| middle.speakers.contains(speaker)));
+            // A brief dip to one of the same two voices must not split
+            // sustained overlap into clips too short to identify either voice.
+            let compatible = match owner.as_slice() {
+                [solo] => {
+                    middle.speakers.is_empty()
+                        || (middle.speakers.len() > 1 && middle.speakers.contains(solo))
+                }
+                [_, _] => {
+                    matches!(middle.speakers.as_slice(), [speaker] if owner.contains(speaker))
+                }
+                _ => false,
+            };
             let contiguous = (middle.start - region.end).abs() <= BOUNDARY_EPSILON
                 && (following.start - middle.end).abs() <= BOUNDARY_EPSILON;
-            if owner.len() != 1
-                || !compatible
-                || following.speakers != owner
-                || middle.end - middle.start > TURN_GAP_SECONDS
-                || !contiguous
-            {
+            if !compatible || following.speakers != owner || !contiguous {
                 break;
+            }
+            if middle.end - middle.start > TURN_GAP_SECONDS {
+                // A gap in speaker labels can be longer than the actual pause.
+                // Use one decode only when speech spans both edges of the gap.
+                let i = spans
+                    .partition_point(|span| samples_to_seconds(span.end_sample) <= middle.start);
+                if !middle.speakers.is_empty()
+                    || middle.end - middle.start > TURN_GAP_SECONDS + 2. * CROP_PADDING_SECONDS
+                    || following.end - region.start > IMPORT_MAX_SECONDS
+                    || !spans.get(i).is_some_and(|span| {
+                        samples_to_seconds(span.start_sample) < middle.start
+                            && samples_to_seconds(span.end_sample) > middle.end
+                    })
+                {
+                    break;
+                }
             }
             ledger.push(middle.clone());
             ledger.push(following.clone());
@@ -3283,6 +3321,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn same_voice_across_a_brief_pause_keeps_one_import_decode() {
+        // 640 ms of quiet. The speaker detector also misses the edges of both words.
+        let pcm = tone(64_000);
+        let speech = vec![(0, 24_576), (34_816, 59_392)];
+        let models = Scripted::new(
+            vec![
+                Turn {
+                    start: 0.,
+                    end: 1.45,
+                    speaker: "speaker_0".into(),
+                },
+                Turn {
+                    start: 2.25,
+                    end: 4.,
+                    speaker: "speaker_0".into(),
+                },
+            ],
+            speech,
+        );
+        let doc = import_recording(&models, &pcm, "en", None).unwrap();
+        assert_eq!(models.calls().len(), 1);
+        let row = doc
+            .segments
+            .iter()
+            .find(|row| !row.text.is_empty())
+            .unwrap();
+        assert_eq!(
+            row.rest["activity_regions"][1]["speakers"],
+            serde_json::json!([])
+        );
+        assert_eq!(row.rest["voice_eligible"], false);
+    }
+
+    #[test]
+    fn a_long_phrase_keeps_its_two_word_edges_instead_of_decoding_the_gap() {
+        let models = Scripted::new(
+            vec![
+                Turn {
+                    start: 0.,
+                    end: 10.,
+                    speaker: "speaker_0".into(),
+                },
+                Turn {
+                    start: 10.8,
+                    end: 20.,
+                    speaker: "speaker_0".into(),
+                },
+            ],
+            vec![(0, 161_280), (171_520, 320_000)],
+        );
+        import_recording(&models, &tone(320_000), "en", None).unwrap();
+        assert_eq!(models.calls().len(), 2);
+        assert!(models.calls().iter().all(|call| call.samples >= 9 * 16_000));
+    }
+
+    #[test]
+    fn padding_cannot_assign_an_unknown_interjection_to_the_surrounding_voice() {
+        let models = Scripted::new(
+            vec![
+                Turn {
+                    start: 0.,
+                    end: 1.,
+                    speaker: "speaker_0".into(),
+                },
+                Turn {
+                    start: 1.8,
+                    end: 3.,
+                    speaker: "speaker_0".into(),
+                },
+            ],
+            vec![(0, 5120), (17_920, 27_136), (39_936, 48_000)],
+        );
+        let doc = import_recording(&models, &tone(48_000), "en", None).unwrap();
+        let middle = doc
+            .segments
+            .iter()
+            .find(|s| s.start < 1.4 && 1.4 < s.end)
+            .unwrap();
+        assert!(!middle.text.is_empty());
+        assert_eq!(middle.speaker, "unassigned");
+    }
+
+    #[test]
     fn utterance_tail_respects_activity_speech_and_decode_limits() {
         let models = Scripted::new(Vec::new(), vec![(0, 49_152)]);
         let ledger = super::admit(&models, &tone(64_000)).unwrap();
@@ -3457,6 +3578,67 @@ pub(crate) mod tests {
         assert!(document.segments.iter().any(|segment| {
             segment.rest.get("audio_state").and_then(Value::as_str) == Some("model_non_speech")
         }));
+    }
+
+    #[test]
+    fn three_voices_need_sustained_overlap_for_longer_context() {
+        let track = |speaker: &str, start, end| Turn {
+            speaker: speaker.into(),
+            start,
+            end,
+        };
+        let handoff = [
+            track("A", 0., 2.41),
+            track("B", 2., 2.81),
+            track("C", 2.40, 4.80),
+        ];
+        assert!(decode_regions(&handoff, Some(18.), None).len() > 1);
+        let trio = [
+            track("D", 0., 3.),
+            track("A", 3., 6.),
+            track("B", 3.15, 7.26),
+            track("C", 3.3, 7.2),
+        ];
+        let parts = decode_regions(&trio, Some(18.), None);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].speakers, ["D"]);
+        assert_eq!(parts[1].speakers, ["A", "B", "C"]);
+        assert_eq!((parts[1].start, parts[1].end), (3., 7.26));
+        assert_eq!(
+            parts[1]
+                .activity_regions
+                .as_ref()
+                .unwrap()
+                .last()
+                .unwrap()
+                .speakers,
+            ["B"]
+        );
+    }
+
+    #[test]
+    fn interrupted_pair_stays_together_without_swallowing_a_new_voice_or_long_pause() {
+        let track = |speaker: &str, start, end| Turn {
+            speaker: speaker.into(),
+            start,
+            end,
+        };
+        for (name, end, expected) in [("B", 1.46, 1), ("B", 2.1, 3), ("C", 1.46, 3)] {
+            let turns = [
+                track("A", 0., 3.),
+                track("B", 0., 1.2),
+                track(name, end, 3.),
+            ];
+            let parts = decode_regions(&turns, Some(18.), None);
+            assert_eq!(parts.len(), expected);
+            if expected == 1 {
+                assert_eq!(parts[0].speakers, ["A", "B"]);
+                let activity = parts[0].activity_regions.as_ref().unwrap();
+                assert_eq!(activity.len(), 3);
+                assert_eq!(activity[1].speakers, ["A"]);
+                assert_eq!((activity[1].start, activity[1].end), (1.2, 1.46));
+            }
+        }
     }
 
     #[test]

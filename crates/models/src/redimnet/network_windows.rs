@@ -29,6 +29,8 @@ pub fn identity() -> VoiceModel {
 
 pub struct Network {
     graph: Session,
+    #[cfg(target_os = "linux")]
+    accelerated: Option<Session>,
     _admission: ModelAdmission,
 }
 
@@ -36,12 +38,22 @@ impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
         let admission = crate::onnx_runtime::admit_model(directory, "redimnet2-b6")?;
         let directory = admission.directory();
+        // The original graph passes both independent identity fixtures only
+        // with ORT optimization disabled. Optimized DML attenuates stage norms.
+        let graph = backend.load_unoptimized(&directory.join("redimnet.onnx"))?;
+        #[cfg(target_os = "linux")]
+        let mut graph = graph;
         Ok(Self {
-            // The original graph passes both independent identity fixtures only
-            // with ORT optimization disabled. Optimized DML attenuates stage norms.
-            graph: backend.load_unoptimized(&directory.join("redimnet.onnx"))?,
+            #[cfg(target_os = "linux")]
+            accelerated: backend.accelerated_voice(&admission, &mut graph),
+            graph,
             _admission: admission,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uses_vulkan(&self) -> bool {
+        self.accelerated.is_some()
     }
 
     pub fn identity(&self) -> VoiceModel {
@@ -64,9 +76,30 @@ impl Network {
             });
         }
         let audio = Tensor::from_array(([1, INPUT_SAMPLES], input)).map_err(error)?;
-        let result = self
-            .graph
-            .run_with_options(ort::inputs! { "audio" => audio }, operation.run_options()?);
+        // Both sessions receive the same prepared crop. Never commit an
+        // invalid embedding or retry a cancelled operation on the CPU.
+        #[cfg(target_os = "linux")]
+        if let Some(accelerated) = &mut self.accelerated {
+            let result = Self::run(accelerated, &audio, operation);
+            operation.check()?;
+            match result {
+                Ok(clip) => return Ok(clip),
+                Err(_) => {
+                    eprintln!("Vulkan voice recognition failed, switching to CPU");
+                    self.accelerated = None;
+                }
+            }
+        }
+        Self::run(&mut self.graph, &audio, operation)
+    }
+
+    fn run(
+        graph: &mut Session,
+        audio: &Tensor<f32>,
+        operation: &Operation,
+    ) -> Result<ClipEmbedding, ChildError> {
+        let result =
+            graph.run_with_options(ort::inputs! { "audio" => audio }, operation.run_options()?);
         // Cancellation wins over an ORT termination error and over output commit.
         operation.check()?;
         let outputs = result.map_err(error)?;

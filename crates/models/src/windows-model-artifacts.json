@@ -34,51 +34,39 @@
     }
   },
   {
-    "id": "cohere-speech",
+    "id": "cohere-nano-onnx",
     "name": "Transcription",
-    "repo": "spokedotso/cohere-transcribe-03-2026-mlx-4bit",
-    "revision": "064e51eab6db47066cbeaa85e2894b5691bd8d12",
-    "download_prefix": "https://github.com/TheGreenCedar/Speakerdesk/releases/download/windows-models-20261016/cohere-speech--",
+    "repo": "onnx-community/cohere-transcribe-2.0-nano-ONNX",
+    "revision": "772ddbc4c50b683b944afd58dc48e1bbc9040797",
     "files": {
-      "decoder-init-placement-policy.json": {
-        "sha256": "b16cb795b087366d127e77b735123372fed8a511baed6b9cc804fbda7e762dad",
-        "size": 213617
-      },
-      "decoder-init.onnx": {
-        "sha256": "747695a40d7a7be1938077c30cbd1459277bbffcea779614d8689e5d9b8cc2c5",
-        "size": 402269
-      },
-      "decoder-step-placement-policy.json": {
-        "sha256": "ecbbf2967d422ee483cce9cb4a9a2f20d7ddefc809043af1879146a5267f67a7",
-        "size": 175891
-      },
-      "decoder-step.onnx": {
-        "sha256": "d34369dd4e48b64be03e7a4fc4c3dcdc09973d86df472a10d29650354355a572",
-        "size": 329514
-      },
-      "decoder.weights-000": {
-        "sha256": "83fcdea9364e3ddb1a5df4ede38800fcddae730026bded34f68841e72c1c9c9b",
-        "size": 96555008
-      },
-      "encoder-placement-policy.json": {
-        "sha256": "2205a18cbecb8efb36742398df146dc065aef4fed09a6ef9a42de16a3ed7c4d5",
-        "size": 1609667
-      },
-      "encoder.onnx": {
-        "sha256": "e5e2deb563163a0a1766477e67cb9a8e73945721b1b2fb382ea649009caba189",
-        "size": 3257939
-      },
-      "encoder.weights-000": {
-        "sha256": "bf1f929c9b90c143f633188e7a457c76b8325e90dc4cea0bc987524ac34487da",
-        "size": 1071579136
-      },
-      "encoder.weights-001": {
-        "sha256": "1f36470cba0cd62bcd791e254132baaa735a2d18fb5073efe651403b2d83f683",
-        "size": 918737920
-      },
       "tokenizer.json": {
-        "sha256": "780ccca2de2ccd289971b1fb7d4f0b5ec2dc908872f6e350181c7eba9db3fa9f",
-        "size": 1816694
+        "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+        "size": 1816684
+      },
+      "alignment-tokenizer.json": {
+        "sha256": "408e25243b93fe1e1bf62eb77bc2dece0e969f2a9175d95b0b0ba98aaea40801",
+        "size": 1640211,
+        "source": "alignment_tokenizer/tokenizer.json"
+      },
+      "encoder_model_q4.onnx": {
+        "sha256": "785079b9d128be0c60875457f9d532d54a3877f9872a508618951c5806341030",
+        "size": 963817,
+        "source": "onnx/encoder_model_q4.onnx"
+      },
+      "encoder_model_q4.onnx_data": {
+        "sha256": "455bd3e0856f847048a851f46bdbd1ae1b4e270ba2b1f0e9268bfc94a5e4cfaa",
+        "size": 423022036,
+        "source": "onnx/encoder_model_q4.onnx_data"
+      },
+      "decoder_model_merged_q4.onnx": {
+        "sha256": "4cfefda868de8c21a6dc61f1b02866fa9a6a2a6adc665f3fa2ed7d7d4aae2a87",
+        "size": 231730,
+        "source": "onnx/decoder_model_merged_q4.onnx"
+      },
+      "decoder_model_merged_q4.onnx_data": {
+        "sha256": "f16753ba8f7be5743b85430768d2f956aee6cf88bd16ca858e2234488a385a67",
+        "size": 119590912,
+        "source": "onnx/decoder_model_merged_q4.onnx_data"
       }
     }
   },
@@ -100,33 +88,6 @@
       "languages.json": {
         "size": 2137,
         "sha256": "a8bff869e0297baa2b5d50504628f4abf267484cff2a1c2b3bc7dd5f346f5d48"
-      }
-    }
-  },
-  {
-    "id": "coarse-alignment",
-    "name": "Transcript timing",
-    "repo": "csukuangfj2/sherpa-onnx-omnilingual-asr-1600-languages-300M-ctc-int8-2025-11-12",
-    "revision": "6fc542a3b0661c8278cca1230c34deb989f31202",
-    "download_prefix": "https://github.com/TheGreenCedar/Speakerdesk/releases/download/windows-models-20261015/coarse-alignment--",
-    "files": {
-      "ctc-mha.onnx": {
-        "size": 552799,
-        "sha256": "233ac8980dab9c142ef9fe91ab1d3b5d6309a9549f59a284e50199f7b1081699"
-      },
-      "tokens.txt": {
-        "sha256": "a7a044c52cb29cbe8b0dc1953e92cefd4ca16b0ed968177b6beab21f9a7d0b31",
-        "size": 86423
-      },
-      "model.int8.onnx": {
-        "size": 365352120,
-        "sha256": "e7c4e54ee4c4c47829cc6667d5d00ed8ea7bef1dcfeef0fce766f77752a2726c"
-      }
-    },
-    "prepared": {
-      "ctc.weights": {
-        "size": 1301979472,
-        "sha256": "ebb4aa54f64240fe95c079c0b3ec326498f647ebe8d9bef50d316d47a59a53e5"
       }
     }
   },

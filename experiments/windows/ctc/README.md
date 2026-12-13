@@ -1,5 +1,9 @@
 # Windows CTC qualification
 
+This is a historical experiment. Current setup uses [Nano word timing](../../transcribe-v2.md). The old test loads the original [CTC pins](../../../crates/models/src/ctc/windows-reference.json) directly so reproducing it does not change the active download list.
+
+## Historical results
+
 Windows CTC now has an installation-only compact-download path. It downloads the
 original pinned `model.int8.onnx` (365,352,120 bytes), the unchanged qualified
 `ctc-mha.onnx`, and `tokens.txt`: **365,991,342 bytes** total, compared with the

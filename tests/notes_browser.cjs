@@ -246,11 +246,15 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
     await editor.evaluate(e=>{e.focus();e.setSelectionRange(7,7);});
     assert.equal(await hint(),'Control+Shift+K','local key survives reload');
     const key=page.keyboard;
-    const start=async()=>{await key.down('Control');await key.down('Shift');await key.down('k');};
-    const end=async()=>{await key.up('k');await key.up('Shift');await key.up('Control');};
+    const press=()=>key.press('Control+Shift+k');
+    const mic=page.locator('#note-dictate');
+    const forwarded=()=>page.evaluate(()=>{
+      window.speakerdeskGlobal.note(true);
+      window.speakerdeskGlobal.note(false);
+    });
     const listening=()=>page.waitForFunction(()=>document.querySelector('#dictation-status').innerText.startsWith('Listening'));
     await page.waitForFunction(()=>!!setupState);
-    await start();await end();
+    await press();
     assert.equal(await page.evaluate(()=>window.requests),undefined,'do not open a microphone before setup');
     assert.match(await page.locator('#dictation-status').textContent(),/setup/i);
     await page.route('**/api/setup',async route=>{
@@ -258,7 +262,14 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
       await route.fulfill({json:{...state,status:'ready',core_ready:true,automatic_language:true}});
     });
     await page.evaluate(()=>refreshSetup(true));
-    await start();await listening();await end();
+    // A full press and release leaves the mic open. Auto-repeat is not a second press.
+    await key.down('Control');await key.down('Shift');await key.down('k');await key.down('k');
+    await key.up('k');await key.up('Shift');await key.up('Control');
+    await listening();
+    assert.equal(await mic.getAttribute('aria-pressed'),'true');
+    assert.match(await mic.innerText(),/Stop/);
+    assert.equal(count,0);
+    await press();
     await page.waitForFunction(()=>document.querySelector('#note-text').value==='Prefix speaker desk suffix');
     assert.equal(count,1);
     await key.press('ControlOrMeta+z');
@@ -268,31 +279,43 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
     await editor.evaluate(e=>e.setSelectionRange(7,19));
     // With global registration on, the OS forwards the same key once.
     await page.evaluate(()=>window.speakerdeskGlobal.shortcut(true,'Control+Shift+KeyK'));
-    await start();await end();
+    await press();
     assert.equal(await page.evaluate(()=>window.speakerdeskDictation.active()),false);
-    await page.evaluate(()=>window.speakerdeskGlobal.note(true));await listening();
-    await page.evaluate(()=>window.speakerdeskGlobal.note(false));
+    await forwarded();await listening();
+    await forwarded();
     await page.evaluate(()=>window.speakerdeskGlobal.shortcut(false,'Control+Shift+KeyK'));
     await click('#dictation-status button');
     assert.equal(await editor.inputValue(),'Prefix Speakerdesk suffix');
-    await start();await listening();await editor.evaluate(e=>e.setSelectionRange(0,0));await end();
+    spoken='This draft has several thousand words. '.repeat(700).trim();
+    await mic.click();await listening();
+    await editor.evaluate(e=>e.setSelectionRange(0,0));await mic.click();
     await page.waitForSelector('#note-pending');
     assert.equal(await editor.inputValue(),'Prefix Speakerdesk suffix');
     await saved();await page.reload();await click('#notes .job');await editor.waitFor();await page.waitForSelector('#note-pending');
+    assert.equal(await page.locator('#note-pending p').innerText(),spoken);
+    for(const button of await page.locator('#note-pending button').all()){
+      assert(await button.evaluate(el=>{
+        const r=el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      }),'Draft actions should be reachable without scrolling through the entire dictation');
+    }
+    spoken='speaker desk';
     await click('#pending-dismiss');
     await editor.focus();
-    await page.evaluate(()=>window.defer=true);await start();await page.waitForFunction(()=>!!window.grant);await end();
+    await page.evaluate(()=>window.defer=true);await press();await page.waitForFunction(()=>!!window.grant);await press();
     await page.evaluate(()=>{window.defer=false;window.grant();});
     await page.waitForFunction(()=>window.lastStream?.getTracks()[0].readyState==='ended');
-    await page.evaluate(()=>{window.speakerdeskNativeDictation=true;window.denied=true;});await start();
+    await page.evaluate(()=>{window.speakerdeskNativeDictation=true;window.denied=true;});await press();
     await page.waitForFunction(()=>document.querySelector('#dictation-status').innerText.includes('Allow'));
-    await end();
     await click('#dictation-status button');
     assert.equal(await page.title(),'Speakerdesk · Permissions microphone');
     await access('granted',true);
     await page.evaluate(()=>{delete window.speakerdeskNativeDictation;window.denied=false;});
     await editor.focus();
-    await start();await listening();await key.press('Escape');await end();
+    await press();await listening();await key.press('Escape');
+    assert.equal(await mic.getAttribute('aria-pressed'),'false');
+    await mic.click();await listening();await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    assert.equal(await mic.getAttribute('aria-pressed'),'false');
     assert.equal(count,3);
     // Exercise both sides of the page contract with a simulated native caller.
     // No OS shortcuts, clipboard access or other applications are involved.
@@ -328,7 +351,7 @@ const server=spawn(resolve('target/debug/speakerdesk-dev'),['--fixture','people'
     spoken='speaker desk and speaker desk';
     const previous=await editor.inputValue();
     await editor.evaluate(e=>{e.focus();e.setSelectionRange(0,e.value.length);});
-    await start();await listening();await end();
+    await mic.click();await listening();await mic.click();
     await click('#dictation-status button');
     assert.equal(await editor.inputValue(),'Speakerdesk and speaker desk');
     assert.equal(await page.locator('#dictation-status button').count(),1,'keep the other spelling available');

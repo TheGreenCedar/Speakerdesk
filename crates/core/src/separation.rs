@@ -304,6 +304,10 @@ pub fn accept(
     Ok(rows)
 }
 
+pub fn voice_check_key(episode_id: &str, channel: usize) -> String {
+    format!("separated_{episode_id}_{channel}")
+}
+
 pub fn restore(job: &mut Job, episode_id: &str) -> Result<(), ApiError> {
     let history: History = job
         .extra
@@ -346,6 +350,50 @@ pub fn restore(job: &mut Job, episode_id: &str) -> Result<(), ApiError> {
         positions[0]..=positions[positions.len() - 1],
         [*history.original],
     );
+    // A later split can reuse an earlier split's automatically created track.
+    // Drop it only when its last passage goes away, in either undo order.
+    if let Some(assignments) = job
+        .extra
+        .get_mut("speaker_assignments")
+        .and_then(Value::as_object_mut)
+    {
+        for row in &history.accepted {
+            let track = &row.speaker;
+            let Some(assignment) = assignments.get(track) else {
+                continue;
+            };
+            let Some(origin) = assignment["evidence"]["separation_episode"].as_str() else {
+                continue;
+            };
+            if assignment["source"] == "automatic_voice"
+                && assignment["confirmed"] == false
+                && (0..3).any(|channel| voice_check_key(origin, channel) == *track)
+                && document
+                    .speakers
+                    .get(track)
+                    .is_some_and(|name| assignment["name"] == *name)
+                && !document.segments.iter().any(|s| s.speaker == *track)
+            {
+                document.speakers.remove(track);
+                assignments.remove(track);
+            }
+        }
+    }
+    if let Some(checks) = job
+        .extra
+        .get_mut("voice_checks")
+        .and_then(Value::as_object_mut)
+    {
+        checks.retain(|track, check| {
+            let Some(origin) = check["separation_episode"].as_str() else {
+                return true;
+            };
+            check["manual"] != false
+                || check["id"] != origin
+                || document.speakers.contains_key(track)
+                || (origin != episode_id && !history.accepted.iter().any(|s| s.speaker == *track))
+        });
+    }
     Ok(())
 }
 

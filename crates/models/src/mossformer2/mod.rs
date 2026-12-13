@@ -3,6 +3,8 @@
 //! Three-source 8 kHz graph from alibabasglab/MossFormer2 standalone
 //! `5727f739947605f884da8d7a1448c64f32d37b9d` (Apache-2.0).
 //! Both run a full window. Core applies a shared playback gain before quantization.
+#[cfg(any(windows, target_os = "linux"))]
+mod blocks;
 #[cfg(target_os = "macos")]
 mod layers;
 mod manifest;
@@ -10,6 +12,8 @@ mod manifest;
 pub mod network;
 pub mod prepare;
 mod three;
+#[cfg(any(windows, target_os = "linux"))]
+mod weights_gpu;
 
 pub const SOURCE_SHA256: &str = "00a3a48bda492db1e829b85dd443f8f43a43039a3e90f1a24962ea9caf14a11a";
 pub const SOURCE_FILE: &str = "last_best_checkpoint.pt";

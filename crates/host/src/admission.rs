@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 use speakerdesk_core::messages;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 const MAX_ATTEMPT: u64 = (1 << 53) - 1;
 
@@ -20,6 +22,8 @@ pub enum Activity {
     Dictation,
     Import,
     Refinement,
+    /// Derived word times yield to capture, model setup and dictation.
+    Timing,
     PendingExport,
     /// Short persistence mutations stay available during model setup, but block updates.
     Mutation,
@@ -63,6 +67,7 @@ impl std::error::Error for AdmissionError {}
 
 #[derive(Debug, Default)]
 struct State {
+    timing: CancellationToken,
     next_lease: u64,
     leases: BTreeMap<u64, Activity>,
     reservation: Option<(u64, u64)>,
@@ -74,6 +79,7 @@ struct State {
 #[derive(Clone, Debug)]
 pub struct Admission {
     inner: Arc<Mutex<State>>,
+    released: Arc<Notify>,
 }
 
 impl Default for Admission {
@@ -86,6 +92,7 @@ impl Admission {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(State::default())),
+            released: Arc::new(Notify::new()),
         }
     }
 
@@ -105,10 +112,10 @@ impl Admission {
         // Never queue a message behind an import or interrupt a meeting.
         let exclusive = |work| matches!(work, Activity::Setup | Activity::Dictation);
         if activity != Activity::Mutation
-            && state
-                .leases
-                .values()
-                .any(|&held| held != Activity::Mutation && (exclusive(activity) || exclusive(held)))
+            && state.leases.values().any(|&held| {
+                !matches!(held, Activity::Mutation | Activity::Timing)
+                    && (exclusive(activity) || exclusive(held))
+            })
         {
             return Err(AdmissionError::Busy);
         }
@@ -117,6 +124,12 @@ impl Admission {
             .checked_add(1)
             .expect("activity lease id exhausted");
         let id = state.next_lease;
+        if matches!(
+            activity,
+            Activity::Recording { .. } | Activity::Setup | Activity::Dictation
+        ) {
+            std::mem::take(&mut state.timing).cancel();
+        }
         state.leases.insert(id, activity);
         drop(state);
         Ok(ActivityLease {
@@ -128,6 +141,42 @@ impl Admission {
 
     fn release_lease(&self, id: u64) {
         self.lock().leases.remove(&id);
+        self.released.notify_waiters();
+    }
+
+    /// Do not occupy the serial worker while waiting for the microphone or model setup.
+    /// A new recording preempts background timing, including a queued request.
+    pub(crate) async fn timing_window(&self) -> Option<CancellationToken> {
+        loop {
+            let released = self.released.notified();
+            {
+                let state = self.lock();
+                if state.shutting_down || state.reservation.is_some() {
+                    return None;
+                }
+                if !state.leases.values().any(|activity| {
+                    matches!(
+                        activity,
+                        Activity::Setup | Activity::Dictation | Activity::Recording { .. }
+                    )
+                }) {
+                    return Some(state.timing.child_token());
+                }
+            }
+            released.await;
+        }
+    }
+
+    /// Called with the foreground lease held. It cancels a running alignment
+    /// and excludes new ones, so only that request can still own the child.
+    pub(crate) async fn wait_for_timing(&self) {
+        loop {
+            let released = self.released.notified();
+            if !self.lock().leases.values().any(|a| *a == Activity::Timing) {
+                return;
+            }
+            released.await;
+        }
     }
 
     /// True while any busy activity is leased.
@@ -153,7 +202,10 @@ impl Admission {
 
     /// Close ordinary work admission before native shutdown starts.
     pub fn close(&self) {
-        self.lock().shutting_down = true;
+        let mut state = self.lock();
+        state.shutting_down = true;
+        state.timing.cancel();
+        self.released.notify_waiters();
     }
 
     pub fn closed(&self) -> bool {
@@ -251,6 +303,27 @@ impl Drop for ActivityLease {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn saved_timing_waits_for_foreground_audio_and_yields_to_capture_and_shutdown() {
+        let app = Admission::new();
+        let dictating = app.lease(Activity::Dictation).unwrap();
+        let other = app.clone();
+        let waiting = tokio::spawn(async move { other.timing_window().await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(dictating);
+        let timing = waiting.await.unwrap();
+        assert!(!timing.is_cancelled());
+        let meeting = app.lease(Activity::recording()).unwrap();
+        assert!(timing.is_cancelled());
+        drop(meeting);
+        let retry = app.timing_window().await.unwrap();
+        assert!(!retry.is_cancelled());
+        app.close();
+        assert!(retry.is_cancelled());
+        assert!(app.timing_window().await.is_none());
+    }
+
     #[test]
     fn dictation_excludes_other_model_work_in_both_directions() {
         let admission = Admission::new();
@@ -305,6 +378,7 @@ mod tests {
             Activity::Setup,
             Activity::Import,
             Activity::Refinement,
+            Activity::Timing,
             Activity::PendingExport,
             Activity::Mutation,
         ] {

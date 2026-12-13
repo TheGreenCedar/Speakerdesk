@@ -79,7 +79,15 @@ fn start(app: &AppState, jid: &str, body: &[u8]) -> Result<Job, ApiError> {
     let models = app.models();
     app.worker.enqueue(move || {
         let _lease = lease;
-        execute(&operation, models.as_ref(), &job, &segment, &episode);
+        execute(
+            &operation,
+            models.as_ref(),
+            &job,
+            &segment,
+            &episode,
+            &mut Default::default(),
+        );
+        passage_timing::after_separation(&operation, models.as_ref());
     });
     Ok(reply)
 }
@@ -183,6 +191,10 @@ pub(crate) fn finish_meeting(operation: &OperationGuard, models: &dyn Applicatio
 fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids: Vec<String>) {
     let shared = &operation.shared;
     let id = &operation.id;
+    if ids.is_empty() {
+        return;
+    }
+    let mut vectors = separation_identity::SoloVectors::default();
     for segment_id in ids {
         if operation.cancellation.is_cancelled() {
             break;
@@ -223,8 +235,16 @@ fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids:
         let Ok(Some((original, segment))) = started else {
             continue;
         };
-        execute(operation, models, &original, &segment, &episode);
+        execute(
+            operation,
+            models,
+            &original,
+            &segment,
+            &episode,
+            &mut vectors,
+        );
     }
+    passage_timing::after_separation(operation, models);
 }
 
 fn valid_episode(id: &str) -> bool {
@@ -330,12 +350,18 @@ fn references(job: &Job, episode: &str, channel: u8) -> bool {
     })
 }
 
+enum RecognitionAudio {
+    Pair(speakerdesk_core::ipc::SeparatedAudio),
+    Trio(speakerdesk_core::ipc::SeparatedAudio<3>),
+}
+
 fn execute(
     operation: &OperationGuard,
     models: &dyn ApplicationModels,
     original: &Job,
     segment: &Segment,
     episode: &str,
+    vectors: &mut separation_identity::SoloVectors,
 ) {
     let source_key = domain::source_key(original, segment);
     let result: Result<_, String> = (|| {
@@ -374,7 +400,7 @@ fn execute(
                 return Ok(None);
             }
             write_audio(root, original, episode, &audio, &operation.cancellation)?;
-            return Ok(Some((candidate, None, None)));
+            return Ok(Some((candidate, None, Some(RecognitionAudio::Trio(audio)))));
         }
         let (audio, voices, ranges) =
             models.separate_passage_with_evidence(&pcm, language, &operation.cancellation)?;
@@ -395,7 +421,7 @@ fn execute(
             return Ok(None);
         }
         write_audio(root, original, episode, &audio, &operation.cancellation)?;
-        let recognize = verified.is_none().then_some(audio);
+        let recognize = verified.is_none().then_some(RecognitionAudio::Pair(audio));
         Ok(Some((candidate, verified, recognize)))
     })();
     let mut store = operation.shared.store.lock().expect("jobs");
@@ -456,7 +482,14 @@ fn execute(
     drop(store);
     if let Ok(Some((current, true))) = published {
         if let Ok(Some((candidate, _, Some(audio)))) = result {
-            recognize_accepted(operation, models, &current, &candidate, audio);
+            match audio {
+                RecognitionAudio::Pair(audio) => {
+                    recognize_accepted(operation, models, &current, &candidate, audio, vectors)
+                }
+                RecognitionAudio::Trio(audio) => {
+                    recognize_accepted(operation, models, &current, &candidate, audio, vectors)
+                }
+            }
         }
     } else {
         remove_assets(&operation.shared.data_dir, original, episode);
@@ -534,21 +567,18 @@ pub(super) fn interrupt(job: &mut Job) {
     }
 }
 
-fn recognize_accepted(
+fn recognize_accepted<const N: usize>(
     operation: &OperationGuard,
     models: &dyn ApplicationModels,
     original: &Job,
     candidate: &Candidate,
-    audio: speakerdesk_core::ipc::SeparatedAudio,
+    audio: speakerdesk_core::ipc::SeparatedAudio<N>,
+    vectors: &mut separation_identity::SoloVectors,
 ) {
-    let ranges = bounded_speech_ranges::<2>(
-        candidate
-            .speech_ranges
-            .clone()
-            .try_into()
-            .unwrap_or_default(),
-        audio.channels[0].len(),
-    );
+    let Ok(ranges) = candidate.speech_ranges.clone().try_into() else {
+        return;
+    };
+    let ranges = bounded_speech_ranges::<N>(ranges, audio.channels[0].len());
     if ranges.iter().all(Vec::is_empty) {
         return;
     }
@@ -577,13 +607,14 @@ fn recognize_accepted(
             }
         }
     };
+    state.vectors = std::mem::take(vectors);
     let mut completed = false;
     loop {
         let snapshot = {
             let store = operation.shared.store.lock().expect("store");
             match (
                 store.get(&original.id, false),
-                super::separation_identity::Snapshot::load(&store, models),
+                super::separation_identity::Snapshot::load(&store, models, &audio.model),
             ) {
                 (Ok(Some(current)), Ok(snapshot)) if operation.current(&current) => {
                     (current, snapshot)
@@ -610,8 +641,11 @@ fn recognize_accepted(
             }
         }
     }
+    if completed {
+        *vectors = std::mem::take(&mut state.vectors);
+    }
     let mut store = operation.shared.store.lock().expect("store");
-    let snapshot = super::separation_identity::Snapshot::load(&store, models).ok();
+    let snapshot = super::separation_identity::Snapshot::load(&store, models, &audio.model).ok();
     let _ = store.update_job(&original.id, |current| {
         if completed && operation.current(current) {
             if let Some(snapshot) = &snapshot {

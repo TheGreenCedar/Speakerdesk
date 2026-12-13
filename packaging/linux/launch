@@ -4,11 +4,14 @@
 # WebKit web-process sandbox and desktop permission portals remain enabled.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
+# GTK uses argv[0] as the Wayland app ID. Match the desktop entry without
+# changing the executable location or registering a single-instance service.
+app_id=com.speakerdesk.desktop
 if [[ -d $here/webkit ]]; then
     export LD_LIBRARY_PATH="$here/webkit/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export WEBKIT_INJECTED_BUNDLE_PATH="$here/webkit/lib64/webkit2gtk-4.1/injected-bundle"
     exec /usr/bin/bwrap --bind / / --dev-bind /dev /dev \
         --overlay-src /usr/libexec --overlay-src "$here/webkit/libexec" --ro-overlay /usr/libexec \
-        "$here/speakerdesk"
+        --argv0 "$app_id" "$here/speakerdesk"
 fi
-exec "$here/speakerdesk"
+exec -a "$app_id" "$here/speakerdesk"

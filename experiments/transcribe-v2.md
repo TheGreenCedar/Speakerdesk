@@ -1,6 +1,48 @@
 # Transcribe 2 native qualification
 
-Speakerdesk on macOS uses **Transcribe 2 Nano, 6-bit** for recognition and supplied-text timing. Both operations share one verified checkpoint in `cohere-nano`. Windows retains the March recognizer and its separate timing provider. Both platforms keep Whisper for language observations. Nano’s automatic prompt returns words without the scores used for language switches, unsupported speech and repairs.
+Speakerdesk uses Transcribe 2 Nano for recognition and timing supplied text. The Mac build uses the 6-bit MLX export in `cohere-nano`. The Windows and Linux adapters use the [pinned ONNX Q4 export](https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/tree/772ddbc4c50b683b944afd58dc48e1bbc9040797) in `cohere-nano-onnx`. The converted weights and runtime identities differ. Timing receipts identify the runtime that generated them.
+
+## Automatic language check
+
+An ONNX Runtime CPU comparison used the same 28 public FLEURS clips, two per supported language. Both runs decoded the same encoded audio. With Nano's unknown-language prompt, 26 normalized transcripts matched the supplied-language run. Character errors fell from 313 to 294 over 4,147 reference characters. The changes came from one Mandarin and one Polish clip. This small sample measures short speech, without language switches.
+
+For a separate negative control, four synthetic sentences in Russian, Hindi, Turkish and Ukrainian all produced text with the unknown-language prompt. None returned an unsupported-language decision. For example, the Russian greeting “Доброе утро” became “Dobra i ultra”. Nano's automatic prompt alone cannot supply the detector probabilities needed for language changes and repair. Auto keeps Whisper tiny. A manual language bypasses detection.
+
+## Cross-platform import check on 12 December 2026
+
+The same 30-minute mono file was imported through each native host, with English selected and two readers enrolled from separate samples. The source used 24 repeated LibriSpeech test-clean readings from six people, with 171 solo passages, 15 two-voice overlaps and eight three-voice overlaps. SHA-256 of the WAV was `162c2efd45a657b21d8e0d9a6878798ca145147233428ce2ae2c01184b2de9fa`.
+
+| Device and executable | Ready | Finished | Solo word errors out of 4,197 | Two / three voices split | Known overlap names out of 23 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apple M5, signed 0.8.1 | 166.7 s | 261.0 s | 61 | 15 / 5 | 5 |
+| Apple M5, repair | 101.7 s | 188.5 s | 61 | 15 / 8 | 12 |
+| Fedora, RX 7900 XT, `0e819a3` | 663.0 s | 1,135.7 s | 148 | 15 / 7 | 5 |
+| Fedora, RX 7900 XT, repair | 240.4 s | 328.6 s | 68 | 15 / 8 | 11 |
+
+Ready is the first saved transcript. Finished includes separation and naming. A split requires the expected voice count. The same 23 enrolled reader appearances count even if the build missed a split. No scored name was wrong. Known solo words named correctly fell from 1,239 of 1,242 to 1,219 of 1,240 on Fedora. On Mac both builds named 1,235 of 1,240 correctly.
+
+Two problems emerged only on the longer input. A 20 ms crop and a 70 ms crop produced 197 unsupported words in the first Fedora trial. The final build kept the audio and skipped both crops before padding. In another passage the mixed transcript invented a phrase that made a clean three-way split fail the text comparison. Recovery now allows a strict majority when the word timing confirms overlap. It still checks that solo words survive in order, along with the existing audio and edit protections.
+
+One run per build cannot establish a typical speedup. Caches were warm and a low-priority compile overlapped part of the Fedora baseline. The applications used isolated libraries. No Windows GPU, physical room capture, or other GPU vendor was qualified by these imports.
+
+## Replaying the same meeting
+
+For a second check a test capture helper supplied all 28,800,000 samples at four times normal speed. These times start at Stop. Both runs kept the original transcript and voice assignments after reopening.
+
+| Replay | Ready | Finished | Solo errors out of 4,197 | Two / three voices split | Known overlap names out of 23 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mac 0.8.1 | 1.68 s | 125.16 s | 45 | 14 / 6 | 10 |
+| Mac repair | 0.70 s | 106.25 s | 45 | 14 / 7 | 15 |
+| Fedora `0e819a3` | 935.55 s | 1,772.48 s | 22 | 14 / 5 | 10 |
+| Fedora repair | 56.29 s | 156.65 s | 48 | 13 / 7 | 14 |
+
+On Fedora, “their” became “the” nine times, and “militated” became “mitigated” eight times. Solo word errors rose from 0.52% to 1.14%. Known solo word coverage fell from 100% to 98.55%. The corrected build retained word timing for all 204 isolated channels across the two imports and two replays. Matching each stored audio digest to the saved channel confirms the source, without establishing the perceptual accuracy of each word boundary.
+
+## Brief pauses
+
+With Nano unchanged, keeping the same voice together across brief pauses fixed all three “springy” errors in the 30-minute Fedora replay. Solo errors fell from 48 to 45 in 4,197 words. Counting only the first solo appearance of each of the 24 readings, both runs had 7 errors in 570 words. The older Fedora model had 3. Ready after Stop took 65.48 seconds and finishing took 169.37 seconds, both slower in this run. The number of splits and saved names stayed the same.
+
+On Apple M5, the same change reduced import errors from 61 to 55. On 28 other public readings without repeats (604 words), import errors fell from 34 to 27 and replay errors stayed at 25. The saved transcripts reopened with the same words, timings and names.
 
 ## Mac integration checks
 

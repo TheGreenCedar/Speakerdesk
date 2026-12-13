@@ -1,4 +1,10 @@
-//! Request-local greedy decoding through the pinned Cohere ONNX graphs.
+//! Cohere Transcribe 2 Nano. The encoder returns speech and both timing heads.
+//! The cached decoder owns no audio or state across requests.
+#[path = "network/timing.rs"]
+mod timing;
+const ENCODER: &str = "encoder_model_q4";
+pub(crate) const DECODER: &str = "decoder_model_merged_q4";
+
 use super::features::Features;
 use crate::{
     onnx_runtime::{Backend, ModelAdmission, error},
@@ -11,19 +17,24 @@ use ort::{
 use speakerdesk_core::{error::ChildError, ipc::AsrText};
 use std::path::Path;
 
-const LANGUAGES: [&str; 14] = [
-    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
-];
 const MAX_SAMPLES: usize = 35 * 16000;
 const MAX_TOKENS: usize = 448;
 const VOCABULARY: usize = 16384;
+
+struct Encoded {
+    hidden: DynValue,
+    ctc: DynValue,
+    boundary: DynValue,
+}
 
 pub struct Network {
     encoder: Graph,
     #[cfg(target_os = "linux")]
     cpu_fallback: Option<Backend>,
-    decoder_init: Graph,
-    decoder_step: Graph,
+    decoder: Graph,
+    #[cfg(target_os = "linux")]
+    decoder_fallback: Option<Backend>,
+    alignment: tokenizers::Tokenizer,
     features: Features,
     tokenizer: tokenizers::Tokenizer,
     _admission: ModelAdmission,
@@ -33,7 +44,6 @@ pub struct Network {
 pub struct Session {
     encoded: Option<DynValue>,
     encoded_frames: usize,
-    valid_frames: usize,
     caches: Vec<DynValue>,
     tokens: Vec<u32>,
     input: Vec<u32>,
@@ -43,26 +53,37 @@ pub struct Session {
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        let admission = crate::onnx_runtime::admit_model(directory, "cohere-speech")?;
+        let admission = crate::onnx_runtime::admit_model(directory, super::MODEL_ID)?;
         let directory = admission.directory();
         let tokenizer =
             tokenizers::Tokenizer::from_file(directory.join("tokenizer.json")).map_err(error)?;
-        for language in LANGUAGES {
-            prompt(&tokenizer, language)?;
+        for &(language, _) in speakerdesk_core::languages::LANGUAGES {
+            super::prompt(&tokenizer, language)
+                .ok_or_else(|| error("missing Cohere prompt token"))?;
         }
         #[cfg(target_os = "linux")]
-        let (encoder, cpu_fallback) = match backend.accelerated_encoder(&admission) {
+        let (encoder, cpu_fallback) = match backend.accelerated_speech(&admission, ENCODER) {
             Some(encoder) => (encoder, Some(backend.clone())),
-            None => (backend.load_cohere(&admission, "encoder")?, None),
+            None => (backend.load_cohere(&admission, ENCODER)?, None),
         };
         #[cfg(windows)]
-        let encoder = backend.load_cohere(&admission, "encoder")?;
+        let encoder = backend.load_cohere(&admission, ENCODER)?;
+        #[cfg(target_os = "linux")]
+        let (decoder, decoder_fallback) = match backend.accelerated_speech(&admission, DECODER) {
+            Some(decoder) => (decoder, Some(backend.clone())),
+            None => (backend.load_cohere(&admission, DECODER)?, None),
+        };
+        #[cfg(windows)]
+        let decoder = backend.load_cohere(&admission, DECODER)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            decoder_fallback,
             encoder,
             #[cfg(target_os = "linux")]
             cpu_fallback,
-            decoder_init: backend.load_cohere(&admission, "decoder-init")?,
-            decoder_step: backend.load_cohere(&admission, "decoder-step")?,
+            decoder,
+            alignment: tokenizers::Tokenizer::from_file(directory.join("alignment-tokenizer.json"))
+                .map_err(error)?,
             features: Features::new(),
             tokenizer,
             _admission: admission,
@@ -74,113 +95,138 @@ impl Network {
         self.cpu_fallback.is_some()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn decoder_uses_vulkan(&self) -> bool {
+        self.decoder_fallback.is_some()
+    }
+
+    fn encode(&mut self, pcm: &[f32], op: &Operation) -> Result<Encoded, ChildError> {
+        op.check()?;
+        let (mut features, frames) = self.features.extract(pcm).map_err(error)?;
+        // This graph is unpadded. Do not give it the frontend's trailing FFT frame.
+        features.truncate(frames * 128);
+        let features = Tensor::from_array(([1, frames, 128], features)).map_err(error)?;
+        let encode = |graph: &mut Graph| {
+            let mut output = run(
+                graph,
+                vec![("input_features".into(), (&features).into())],
+                op,
+            )?;
+            let steps = frames.div_ceil(8) as i64;
+            let mut get = |name: &str, shape: &[i64]| {
+                let tensor = take(&mut output, name)?;
+                expect_tensor(&tensor, TensorElementType::Float32, shape, name)?;
+                if tensor
+                    .try_extract_tensor::<f32>()
+                    .map_err(error)?
+                    .1
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(error(format!("nonfinite Nano output: {name}")));
+                }
+                Ok(tensor)
+            };
+            Ok::<_, ChildError>(Encoded {
+                hidden: get("last_hidden_state", &[1, steps, 1024])?,
+                ctc: get("word_timestamp_logits", &[1, steps, 14965])?,
+                boundary: get("word_boundary_logits", &[1, frames as i64, 2])?,
+            })
+        };
+        let result = encode(&mut self.encoder);
+        #[cfg(target_os = "linux")]
+        if let Err(cause) = &result
+            && let Some(backend) = &self.cpu_fallback
+        {
+            op.check()?;
+            eprintln!("Vulkan speech encoding failed, retrying on CPU: {cause}");
+            self.encoder = backend.load_cohere(&self._admission, ENCODER)?;
+            self.cpu_fallback = None;
+            return encode(&mut self.encoder);
+        }
+        result
+    }
+
+    pub fn align(
+        &mut self,
+        pcm: &[f32],
+        text: &str,
+        op: &Operation,
+    ) -> Result<Vec<speakerdesk_core::ipc::TimedUnit>, ChildError> {
+        if !(160..=MAX_SAMPLES).contains(&pcm.len())
+            || text.chars().count() > speakerdesk_core::limits::MAX_SEGMENT_TEXT_CHARS
+            || (!text.trim().is_empty() && pcm.iter().all(|x| *x == pcm[0]))
+        {
+            return Err(error("invalid Cohere alignment input"));
+        }
+        let encoded = self.encode(pcm, op)?;
+        let result = timing::align(
+            text,
+            &self.alignment,
+            encoded.ctc.try_extract_tensor::<f32>().map_err(error)?.1,
+            encoded
+                .boundary
+                .try_extract_tensor::<f32>()
+                .map_err(error)?
+                .1,
+            pcm.len(),
+        )
+        .ok_or_else(|| error("invalid Cohere timing scores or labels"))?;
+        op.check()?;
+        Ok(result)
+    }
+
     pub fn begin(
         &mut self,
         pcm: &[f32],
         language: &str,
         padding: (u32, u32),
-        operation: &Operation,
+        op: &Operation,
     ) -> Result<Session, ChildError> {
         validate_crop(pcm, language, padding)?;
-        operation.check()?;
+        op.check()?;
         let mut session = Session {
             encoded: None,
             encoded_frames: 0,
-            valid_frames: 0,
             caches: Vec::new(),
             tokens: Vec::new(),
-            input: Vec::new(),
+            input: super::prompt(&self.tokenizer, language)
+                .ok_or_else(|| error("missing Cohere prompt token"))?,
             offset: 0,
             done: false,
         };
-        // As on macOS, boundary padding does not turn a sub-frame crop into speech.
         if pcm.len() < 160 {
             return Ok(session);
         }
-        session.input = prompt(&self.tokenizer, language)?;
-        let mut padded = vec![0.0; padding.0 as usize];
+        let mut padded = vec![0.; padding.0 as usize];
         padded.extend_from_slice(pcm);
-        padded.resize(padded.len() + padding.1 as usize, 0.0);
-        let (features, valid) = self.features.extract(&padded).map_err(error)?;
-        operation.check()?;
-        let frames = valid + 1;
-        let features = Tensor::from_array(([1, frames, 128], features)).map_err(error)?;
-        let mask = Tensor::from_array((
-            [1, frames],
-            (0..frames)
-                .map(|frame| i64::from(frame < valid))
-                .collect::<Vec<_>>(),
-        ))
-        .map_err(error)?;
-        session.encoded_frames = frames.div_ceil(8);
-        session.valid_frames = valid.div_ceil(8);
-        let encode = |encoder: &mut Graph| {
-            let mut outputs = run(
-                encoder,
-                vec![
-                    ("features".into(), (&features).into()),
-                    ("attention_mask".into(), (&mask).into()),
-                ],
-                operation,
-            )?;
-            let encoded = take(&mut outputs, "encoded")?;
-            let mask = take(&mut outputs, "encoder_mask")?;
-            expect_tensor(
-                &encoded,
-                TensorElementType::Float32,
-                &[1, session.encoded_frames as i64, 1280],
-                "encoded",
-            )?;
-            expect_tensor(
-                &mask,
-                TensorElementType::Int64,
-                &[1, session.encoded_frames as i64],
-                "encoder_mask",
-            )?;
-            #[cfg(target_os = "linux")]
-            if encoded
-                .try_extract_tensor::<f32>()
-                .map_err(error)?
-                .1
-                .iter()
-                .any(|v| !v.is_finite())
-            {
-                return Err(error("Cohere encoder returned nonfinite features"));
-            }
-            let (_, mask) = mask.try_extract_tensor::<i64>().map_err(error)?;
-            if mask
-                .iter()
-                .enumerate()
-                .any(|(frame, &value)| value != i64::from(frame < session.valid_frames))
-            {
-                return Err(error("Cohere encoder returned an invalid frame mask"));
-            }
-            Ok::<_, ChildError>(encoded)
-        };
-        let result = encode(&mut self.encoder);
-        #[cfg(target_os = "linux")]
-        let result = match result {
-            Err(cause) if self.cpu_fallback.is_some() => {
-                // Retry only this encoding on the same samples, before any tokens
-                // are published. Cancellation never changes the selected backend.
-                operation.check()?;
-                eprintln!("Vulkan speech encoding failed, retrying on CPU: {cause}");
-                let backend = self.cpu_fallback.as_ref().expect("checked above");
-                let cpu = backend.load_cohere(&self._admission, "encoder")?;
-                operation.check()?;
-                self.encoder = cpu;
-                self.cpu_fallback = None;
-                encode(&mut self.encoder)
-            }
-            other => other,
-        };
-        let encoded = result?;
-        operation.check()?;
-        session.encoded = Some(encoded);
+        padded.resize(padded.len() + padding.1 as usize, 0.);
+        session.encoded_frames = (padded.len() / 160).div_ceil(8);
+        session.encoded = Some(self.encode(&padded, op)?.hidden);
+        for (_, heads) in cache_names() {
+            let empty =
+                Tensor::from_array(([1, heads, 0, 128], Vec::<f32>::new())).map_err(error)?;
+            session.caches.push(empty.into_dyn());
+        }
         Ok(session)
     }
 
-    pub fn step(
+    pub fn step(&mut self, s: &mut Session, op: &Operation) -> Result<Option<AsrText>, ChildError> {
+        let result = self.decode(s, op);
+        #[cfg(target_os = "linux")]
+        if let Err(cause) = &result
+            && !s.done
+            && let Some(backend) = &self.decoder_fallback
+        {
+            op.check()?;
+            eprintln!("Vulkan decoding failed, retrying the same token on CPU: {cause}");
+            self.decoder = backend.load_cohere(&self._admission, DECODER)?;
+            self.decoder_fallback = None;
+            return self.decode(s, op);
+        }
+        result
+    }
+    fn decode(
         &mut self,
         session: &mut Session,
         operation: &Operation,
@@ -203,62 +249,27 @@ impl Network {
                     .collect::<Vec<_>>(),
             ))
             .map_err(error)?;
-            let positions = Tensor::from_array((
-                [1, length],
-                (session.offset..total)
-                    .map(|position| position as i64)
-                    .collect::<Vec<_>>(),
-            ))
-            .map_err(error)?;
-            let self_mask =
-                Tensor::from_array(([1, 1, length, total], causal_mask(session.offset, length)))
-                    .map_err(error)?;
-            let cross_mask = Tensor::from_array((
-                [1, 1, length, session.encoded_frames],
-                (0..length)
-                    .flat_map(|_| {
-                        (0..session.encoded_frames).map(|frame| {
-                            if frame < session.valid_frames {
-                                0.0
-                            } else {
-                                f32::MIN
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            ))
-            .map_err(error)?;
             let mut inputs = vec![
-                ("tokens".into(), SessionInputValue::from(tokens)),
-                ("positions".into(), SessionInputValue::from(positions)),
-                ("self_mask".into(), SessionInputValue::from(self_mask)),
-                ("cross_mask".into(), SessionInputValue::from(cross_mask)),
+                ("input_ids".into(), SessionInputValue::from(tokens)),
+                ("encoder_hidden_states".into(), encoded.into()),
             ];
-            let graph = if session.offset == 0 {
-                inputs.push(("encoded".into(), encoded.into()));
-                &mut self.decoder_init
-            } else {
-                for (name, value) in cache_names().zip(&session.caches) {
-                    inputs.push((format!("past_{name}"), value.into()));
-                }
-                &mut self.decoder_step
-            };
-            let mut outputs = run(graph, inputs, operation)?;
+            for ((name, _), cache) in cache_names().zip(&session.caches) {
+                inputs.push((format!("past_key_values.{name}"), cache.into()));
+            }
+            let mut outputs = run(&mut self.decoder, inputs, operation)?;
             let logits = take(&mut outputs, "logits")?;
             expect_tensor(
                 &logits,
                 TensorElementType::Float32,
-                &[1, VOCABULARY as i64],
+                &[1, 1, VOCABULARY as i64],
                 "logits",
             )?;
             let (_, scores) = logits.try_extract_tensor::<f32>().map_err(error)?;
             let token = greedy_token(scores)?;
-            // remove() retains the native OrtValue. Never round-trip the KV tensors through Vec.
-            let mut caches = Vec::with_capacity(32);
-            for name in cache_names() {
-                let name = format!("present_{name}");
-                let value = take(&mut outputs, &name)?;
-                let frames = if name.starts_with("present_self_") {
+            let mut caches = Vec::with_capacity(16);
+            for (name, heads) in cache_names() {
+                let value = take(&mut outputs, &format!("present.{name}"))?;
+                let frames = if heads == 4 {
                     total
                 } else {
                     session.encoded_frames
@@ -266,7 +277,7 @@ impl Network {
                 expect_tensor(
                     &value,
                     TensorElementType::Float32,
-                    &[1, 8, frames as i64, 128],
+                    &[1, heads as i64, frames as i64, 128],
                     &name,
                 )?;
                 caches.push(value);
@@ -311,8 +322,10 @@ impl Network {
 }
 
 fn validate_crop(pcm: &[f32], language: &str, padding: (u32, u32)) -> Result<(), ChildError> {
-    if !LANGUAGES.contains(&language) {
-        return Err(error("Cohere requires an explicit supported language"));
+    if !speakerdesk_core::languages::is_supported(language)
+        && language != speakerdesk_core::languages::AUTOMATIC
+    {
+        return Err(error("Cohere requires a supported language"));
     }
     if ![0, 3200].contains(&padding.0)
         || ![0, 3200].contains(&padding.1)
@@ -326,46 +339,13 @@ fn validate_crop(pcm: &[f32], language: &str, padding: (u32, u32)) -> Result<(),
     Ok(())
 }
 
-fn prompt(tokenizer: &tokenizers::Tokenizer, language: &str) -> Result<Vec<u32>, ChildError> {
-    let language = format!("<|{language}|>");
-    [
-        "▁",
-        "<|startofcontext|>",
-        "<|startoftranscript|>",
-        "<|emo:undefined|>",
-        &language,
-        &language,
-        "<|pnc|>",
-        "<|noitn|>",
-        "<|notimestamp|>",
-        "<|nodiarize|>",
-    ]
-    .iter()
-    .map(|token| {
-        tokenizer
-            .token_to_id(token)
-            .ok_or_else(|| error(format!("missing Cohere prompt token {token}")))
-    })
-    .collect()
-}
-
-fn causal_mask(offset: usize, length: usize) -> Vec<f32> {
-    (0..length)
-        .flat_map(|row| {
-            (0..offset + length).map(move |column| {
-                if column <= offset + row {
-                    0.0
-                } else {
-                    f32::MIN
-                }
+pub(crate) fn cache_names() -> impl Iterator<Item = (String, usize)> {
+    (0..4).flat_map(|i| {
+        [("decoder", 4), ("encoder", 8)]
+            .into_iter()
+            .flat_map(move |(kind, heads)| {
+                ["key", "value"].map(move |part| (format!("{i}.{kind}.{part}"), heads))
             })
-        })
-        .collect()
-}
-
-fn cache_names() -> impl Iterator<Item = String> {
-    (0..8).flat_map(|layer| {
-        ["self_k", "self_v", "cross_k", "cross_v"].map(move |kind| format!("{kind}_{layer}"))
     })
 }
 
@@ -423,27 +403,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crop_budget_includes_both_boundaries_and_requires_an_explicit_language() {
+    fn crop_budget_includes_both_boundaries_and_rejects_unknown_languages() {
         let pcm = vec![0.0; MAX_SAMPLES - 6400];
-        for language in LANGUAGES {
+        for &(language, _) in speakerdesk_core::languages::LANGUAGES {
             validate_crop(&pcm, language, (3200, 3200)).unwrap();
         }
         assert!(validate_crop(&vec![0.0; pcm.len() + 1], "en", (3200, 3200)).is_err());
-        assert!(validate_crop(&[], "auto", (0, 0)).is_err());
+        assert!(validate_crop(&[], "auto", (0, 0)).is_ok());
         assert!(validate_crop(&[], "EN", (0, 0)).is_err());
         assert!(validate_crop(&[], "en", (0, 1)).is_err());
         for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(validate_crop(&[sample], "en", (0, 0)).is_err());
         }
-    }
-
-    #[test]
-    fn prompt_prefill_is_causal_and_incremental_tokens_see_all_previous_positions() {
-        assert_eq!(
-            causal_mask(0, 3),
-            [0.0, f32::MIN, f32::MIN, 0.0, 0.0, f32::MIN, 0.0, 0.0, 0.0]
-        );
-        assert_eq!(causal_mask(10, 1), [0.0; 11]);
     }
 
     #[test]
@@ -467,7 +438,7 @@ mod tests {
         let root =
             std::path::PathBuf::from(std::env::var_os("SPEAKERDESK_TEST_LINUX_MODELS").unwrap());
         let backend = Backend::for_tests();
-        let mut network = Network::load(&root.join("cohere-speech"), &backend).unwrap();
+        let mut network = Network::load(&root.join(super::super::MODEL_ID), &backend).unwrap();
         assert!(network.uses_vulkan());
         let mut reader = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
             "../../tests/data/two-voice.wav"
@@ -479,26 +450,41 @@ mod tests {
             .collect();
         let reference: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/data/cohere-reference.json")).unwrap();
-        let frames = (pcm.len() / 160 + 1).div_ceil(8);
+        let frames = (pcm.len() / 160).div_ceil(8);
 
         // Keep the admitted encoder's I/O contract, substituting constant bad
         // outputs in a separate test graph. The actual CPU retry reads the
         // unchanged, verified encoder and must produce the reference tokens.
-        let bytes = std::fs::read(network._admission.directory().join("encoder.onnx")).unwrap();
+        let bytes = std::fs::read(
+            network
+                ._admission
+                .directory()
+                .join(format!("{ENCODER}.onnx")),
+        )
+        .unwrap();
         let mut model = onnx_rs::parse(&bytes).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.onnx");
-        for (length, value, bit) in [(frames, f32::NAN, 1), (frames, 0., 0), (frames - 1, 0., 1)] {
+        for (length, value) in [(frames, f32::NAN), (frames - 1, 0.)] {
             let graph = model.graph.as_mut().unwrap();
             graph.node.clear();
             graph.value_info.clear();
             graph.initializer = vec![
                 TensorProto::from_f32(
-                    "encoded",
-                    vec![1, length as i64, 1280],
-                    vec![value; length * 1280],
+                    "last_hidden_state",
+                    vec![1, length as i64, 1024],
+                    vec![value; length * 1024],
                 ),
-                TensorProto::from_i64("encoder_mask", vec![1, frames as i64], vec![bit; frames]),
+                TensorProto::from_f32(
+                    "word_timestamp_logits",
+                    vec![1, frames as i64, 14965],
+                    vec![0.; frames * 14965],
+                ),
+                TensorProto::from_f32(
+                    "word_boundary_logits",
+                    vec![1, (pcm.len() / 160) as i64, 2],
+                    vec![0.; pcm.len() / 160 * 2],
+                ),
             ];
             std::fs::write(&path, onnx_rs::encode(&model)).unwrap();
             network.encoder = backend.load_unoptimized(&path).unwrap();

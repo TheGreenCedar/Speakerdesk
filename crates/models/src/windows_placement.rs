@@ -78,7 +78,7 @@ pub(crate) fn admit_placement(
         // The graph-specific cpu_shape assertion also requires a narrow op class.
         // Integer dtype and shape ancestry are reviewed separately against its hash.
         if item.cpu_shape
-            && (item.node.domain != ""
+            && (!item.node.domain.is_empty()
                 || !matches!(
                     item.node.op.as_str(),
                     "Shape" | "Size" | "Gather" | "Unsqueeze" | "Concat" | "Cast" | "Sub" | "Neg"
@@ -104,6 +104,81 @@ pub(crate) fn admit_placement(
         return Err("placement is incomplete or has no accelerated numerical work".into());
     }
     Ok(())
+}
+
+// The Nano graphs are pinned at admission. Require a one-to-one match for
+// every matrix product and convolution, including the timing heads. Record
+// other CPU assignments explicitly. Shape folding can vary across drivers.
+impl PlacementPolicy {
+    pub(crate) fn speech<'a>(
+        model_sha256: String,
+        nodes: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Result<Self> {
+        let nodes: Vec<_> = nodes
+            .filter(|(_, _, op)| Self::compute(op))
+            .map(|(name, domain, op)| PolicyNode {
+                node: NodeIdentity {
+                    name: name.into(),
+                    domain: domain.into(),
+                    op: op.into(),
+                },
+                cpu_shape: false,
+            })
+            .collect();
+        if !nodes.iter().any(|x| x.node.op == "MatMulNBits") {
+            return Err("Missing Nano projections".into());
+        }
+        Ok(Self {
+            model_sha256,
+            nodes,
+        })
+    }
+
+    fn compute(op: &str) -> bool {
+        matches!(op, "MatMulNBits" | "MatMul" | "Conv" | "Gemm")
+    }
+
+    pub(crate) fn check_speech(&self, assignments: &[Assignment]) -> Result<()> {
+        validate_assignment_table(assignments)?;
+        let compute: Vec<_> = assignments
+            .iter()
+            .filter(|x| Self::compute(&x.node.op))
+            .cloned()
+            .collect();
+        admit_placement(self, &self.model_sha256, &compute)?;
+        let cpu = assignments
+            .iter()
+            .filter(|x| x.provider == "CPUExecutionProvider")
+            .count();
+        eprintln!(
+            "Nano {}: {} matrix products and convolutions on DirectML, {cpu} other CPU nodes",
+            self.model_sha256,
+            compute.len()
+        );
+        Ok(())
+    }
+}
+
+/// Assignment shows where the runtime placed work, not the time spent there.
+/// Do not infer the placement of one model from another model in the process.
+pub(crate) fn report_placement(graph: &str, assignments: &[Assignment]) {
+    let mut directml = 0;
+    let mut cpu = 0;
+    let mut cpu_compute = 0;
+    for assignment in assignments {
+        match assignment.provider.as_str() {
+            "DmlExecutionProvider" => directml += 1,
+            "CPUExecutionProvider" => {
+                cpu += 1;
+                cpu_compute += usize::from(PlacementPolicy::compute(&assignment.node.op));
+            }
+            _ => {}
+        }
+    }
+    let other = assignments.len() - cpu - directml;
+    eprintln!(
+        "Windows ML {graph} assigned nodes: DirectML={directml} CPU={cpu} other={other} CPU matrix products and convolutions={cpu_compute}"
+    );
 }
 
 pub(crate) fn placement_assignments(session: &Session) -> Result<Vec<Assignment>> {
@@ -177,6 +252,32 @@ pub(crate) fn placement_assignments(session: &Session) -> Result<Vec<Assignment>
 mod tests {
     use super::{Assignment, NodeIdentity, PlacementPolicy, PolicyNode, admit_placement};
 
+    #[test]
+    fn nano_requires_all_projection_and_timing_work_on_the_device() {
+        let graph = [
+            ("encode", "com.microsoft", "MatMulNBits"),
+            ("boundary", "", "Conv"),
+            ("shape", "", "Shape"),
+        ];
+        let policy = PlacementPolicy::speech("verified".into(), graph.into_iter()).unwrap();
+        let mut nodes = graph.map(|(name, domain, op)| Assignment {
+            node: NodeIdentity {
+                name: name.into(),
+                domain: domain.into(),
+                op: op.into(),
+            },
+            provider: "DmlExecutionProvider".into(),
+            subgraph: 0,
+        });
+        nodes[2].provider = "CPUExecutionProvider".into();
+        policy.check_speech(&nodes).unwrap();
+        assert!(policy.check_speech(&nodes[..1]).is_err());
+        nodes[1].provider = "CPUExecutionProvider".into();
+        assert!(policy.check_speech(&nodes).is_err());
+        nodes[1].provider = "DmlExecutionProvider".into();
+        nodes[0].node.name = "unexpected".into();
+        assert!(policy.check_speech(&nodes).is_err());
+    }
     fn reviewed_placement() -> (PlacementPolicy, Vec<Assignment>) {
         let nodes = vec![
             PolicyNode {

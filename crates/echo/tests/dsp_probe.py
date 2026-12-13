@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -41,10 +42,27 @@ def voice(root, name):
     return [values[i % (samples + 3200)] * gain if i % (samples + 3200) < samples else 0. for i in range(SAMPLES)]
 
 
-def process(library, microphone, reference, model):
+def timing(hops, frame):
+    ordered = sorted(hops)
+    return {
+        'frames': len(hops),
+        'first_ms': hops[0],
+        'p50_ms': ordered[math.ceil(len(hops) * .50) - 1],
+        'p99_ms': ordered[math.ceil(len(hops) * .99) - 1],
+        'maximum_ms': ordered[-1],
+        'over_frame_duration': sum(value > 1000 * frame / RATE for value in hops),
+        'total_ms': sum(hops),
+    }
+
+
+def process(library, microphone, reference, model, report):
+    # Count native calls only. A slow hop can be buffered and is not a dropout.
+    start_time = time.perf_counter()
     state = library.speakerdesk_echo_create(str(model.resolve()).encode('utf-8'))
+    report['create_ms'] = 1000 * (time.perf_counter() - start_time)
     assert state
     linear, mono = [], []
+    aec, enhancement = [], []
     output = [0.] * LINEAR_DELAY
     try:
         model_end = ((len(microphone)+HOP+HOP-1)//HOP)*HOP
@@ -55,7 +73,9 @@ def process(library, microphone, reference, model):
             a = (ctypes.c_float * FRAME)(*(mic + [0.] * (FRAME-len(mic))))
             b = (ctypes.c_float * (FRAME*2))(*(value for v in far + [0.] * (FRAME-len(far)) for value in (v, 0.)))
             cleaned = (ctypes.c_float * FRAME)()
+            start_time = time.perf_counter()
             assert library.speakerdesk_echo_process(state, b, a, cleaned, FRAME, -1) == 0
+            aec.append(1000 * (time.perf_counter() - start_time))
             linear.extend(cleaned)
             mono.extend(.5*v for v in far + [0.] * (FRAME-len(far)))
         # Keep continued native drain: never crop linear output at original EOF.
@@ -67,10 +87,14 @@ def process(library, microphone, reference, model):
             a = (ctypes.c_float * HOP)(*(mic + [0.] * (HOP-count)))
             b = (ctypes.c_float * HOP)(*(far + [0.] * (HOP-count)))
             cleaned = (ctypes.c_float * HOP)()
+            start_time = time.perf_counter()
             assert library.speakerdesk_echo_enhance(state, b, a, cleaned, HOP) == 0
+            enhancement.append(1000 * (time.perf_counter() - start_time))
             output.extend(cleaned)
     finally:
         library.speakerdesk_echo_destroy(state)
+    report['linear'] = timing(aec, FRAME)
+    report['enhancement'] = timing(enhancement, HOP)
     return output
 
 
@@ -124,7 +148,9 @@ def main():
         control.frombytes(args.calibration.read_bytes())
         if sys.byteorder != 'little': control.byteswap()
         assert len(control) == RATE*6 and all(math.isfinite(v) and abs(v)<=1 for v in control)
-        calibrated = process(library, list(control), [0.]*len(control), args.library.with_name(MODEL))
+        report['calibration_timing'] = {}
+        calibrated = process(library, list(control), [0.]*len(control),
+                             args.library.with_name(MODEL), report['calibration_timing'])
         assert len(calibrated) >= len(control)+DELAY
         windows = [(0,len(control))] + [(RATE//2+i*RATE,RATE//2+(i+1)*RATE) for i in range(5)]
         calibration = {'source_sha256':sha(args.calibration.read_bytes()),'fixed_delay_samples':DELAY,'windows':[]}
@@ -162,7 +188,8 @@ def main():
                       'microphone': save('microphone', microphone), 'reference': save('reference', reference),
                       'target': save('target', target)}
             report['cases'].append(result)
-            raw_output = process(library, microphone, reference, args.library.with_name(MODEL))
+            result['timing'] = {}
+            raw_output = process(library, microphone, reference, args.library.with_name(MODEL), result['timing'])
             clean = raw_output[DELAY:DELAY+SAMPLES]
             geometry = len(clean) == SAMPLES and all(math.isfinite(v) for v in clean)
             result.update(geometry_finite=geometry, clean=save('clean', clean))

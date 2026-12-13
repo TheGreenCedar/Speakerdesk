@@ -101,10 +101,10 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
     let ids = [
         "silero-speech",
         "nemotron",
-        "cohere-speech",
+        "cohere-nano-onnx",
         "whisper-language",
-        "coarse-alignment",
         "redimnet2-b6",
+        "mossformer2-3spk",
         "mossformer2-16k",
     ];
     let identities: Vec<String> = vec![
@@ -112,8 +112,8 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
         sortformer::WEIGHT_PIN.into(),
         cohere::WEIGHT_PIN.into(),
         whisper_lid::WEIGHT_PIN.into(),
-        speakerdesk_core::timing_policy::WINDOWS.checkpoint.into(),
         redimnet::network_windows::REVISION.into(),
+        speakerdesk_core::separation::THREE_MODEL.into(),
         speakerdesk_core::separation::MODEL.into(),
     ];
     let Response::Setup(reports) = call(
@@ -124,7 +124,7 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
     ) else {
         panic!("expected setup reports")
     };
-    assert_eq!(reports.len(), 7);
+    assert_eq!(reports.len(), ids.len());
     assert!(reports.iter().all(|report| report.ok));
     assert_eq!(
         reports
@@ -150,7 +150,8 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
 
     let pins: serde_json::Value =
         serde_json::from_str(include_str!("../src/windows-model-artifacts.json")).unwrap();
-    for id in ids {
+    // The three-speaker weights are prepared locally, outside the ONNX catalog.
+    for id in ids.into_iter().filter(|id| *id != "mossformer2-3spk") {
         let model = pins
             .as_array()
             .unwrap()
@@ -185,10 +186,7 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
         serde_json::from_str(include_str!("data/cohere-reference.json")).unwrap();
     let whisper_reference: serde_json::Value =
         serde_json::from_str(include_str!("data/whisper-reference.json")).unwrap();
-    let ctc_reference: serde_json::Value =
-        serde_json::from_str(include_str!("data/ctc-reference.json")).unwrap();
     assert_eq!(sha256_hex(wav), whisper_reference["wav_sha256"]);
-    assert_eq!(sha256_hex(wav), ctc_reference["wav_sha256"]);
     let mut wav = hound::WavReader::new(std::io::Cursor::new(wav)).unwrap();
     assert_eq!(
         (
@@ -206,6 +204,26 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
         pcm.len(),
         whisper_reference["cases"][0]["samples"].as_u64().unwrap() as usize
     );
+    let mixed: Vec<_> = pcm
+        .iter()
+        .zip(&pcm[80000..])
+        .map(|(a, b)| (a + b) * 0.5)
+        .collect();
+    let Response::SeparatedThree(trio) =
+        call(&mut runtime, Request::SeparateThree { pcm: mixed.clone() })
+    else {
+        panic!("three-channel request");
+    };
+    trio.validate(mixed.len()).unwrap();
+    let device = if runtime.trio_uses_vulkan() {
+        "vulkan"
+    } else {
+        "cpu"
+    };
+    eprintln!("Three-voice separation blocks after processing: {device}");
+    if let Ok(expected) = std::env::var("SPEAKERDESK_TEST_WINDOWS_TRIO_DEVICE") {
+        assert_eq!(device, expected, "three-voice placement after real audio");
+    }
     let transcription = handle(call(
         &mut runtime,
         Request::TranscribeOpen {
@@ -346,51 +364,34 @@ fn resident_primary_models_preserve_transcription_across_maximum_separation() {
         decision.detection.reason,
         speakerdesk_core::language::DetectionReason::Detected
     );
-    let token_ids: Vec<i32> = serde_json::from_value(ctc_reference["token_ids"].clone()).unwrap();
-    let Response::Ctc(scores) = call(
+    // Time an edit independently, even with a suspended decoder on Windows.
+    let edited = expected["text"]
+        .as_str()
+        .unwrap()
+        .replace("speaker name", "SpeakerName");
+    assert!(edited.contains("SpeakerName"));
+    let Response::TimedText(spans) = call(
         &mut runtime,
-        Request::CtcScores {
+        Request::AlignText {
             pcm: pcm.clone(),
-            token_ids: token_ids.clone(),
+            text: edited.clone(),
         },
     ) else {
-        panic!("expected CTC")
+        panic!("expected supplied-text timing")
     };
-    assert_eq!(
-        scores.model,
-        speakerdesk_core::timing_policy::WINDOWS.model_sha256
-    );
-    assert_eq!(
-        scores.vocabulary_sha256,
-        speakerdesk_core::alignment::TOKENS_SHA256
-    );
-    assert_eq!(scores.audio_num_samples as usize, pcm.len());
-    assert_eq!(scores.valid_frames as usize, (pcm.len() - 400) / 320 + 1);
-    assert_eq!(
-        (scores.frame_hop_samples, scores.frame_origin_samples),
-        (320, 0)
-    );
-    assert_eq!(scores.token_ids, token_ids);
-    assert_eq!(
-        scores.gathered.len(),
-        scores.valid_frames as usize * scores.token_ids.len()
-    );
-    assert!(
-        scores
-            .gathered
-            .iter()
-            .all(|value| value.is_finite() && *value <= 0.)
-    );
-    assert!(
-        scores
-            .gathered
-            .chunks_exact(scores.token_ids.len())
-            .all(
-                |row| row.iter().map(|&value| f64::from(value).exp()).sum::<f64>()
-                    <= 0.001_f64.exp()
-            )
-    );
-
+    let units = speakerdesk_core::timing::raw_units(
+        &edited,
+        speakerdesk_core::timing_policy::TIMING_UNIT_POLICY_ID,
+    )
+    .unwrap();
+    assert_eq!(spans.len(), units.len());
+    let mut end = 0;
+    for (unit, span) in units.iter().zip(spans) {
+        assert_eq!(span.utf16, [unit.start_utf16, unit.end_utf16]);
+        let [a, b] = span.samples.expect("spoken unit aligned");
+        assert!(end <= a && a < b && b <= pcm.len());
+        end = b;
+    }
     let manifest = fs::read(references.join("references.json")).unwrap();
     assert_eq!(
         sha256_hex(&manifest),

@@ -366,7 +366,34 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
     let plan = if let Some(resume) = resume {
         resume.plan.clone()
     } else {
-        let mut chunks = decode_regions(&turns, Some(IMPORT_MAX_SECONDS), Some((0., duration)));
+        let book = canonical_utterances(&ledger, source.samples() as i64)?;
+        // Keep the original utterances for word edges when a joint decode would
+        // exceed the import limit. Padding never counts as evidence of speech.
+        let mut speech: Vec<SampleSpan> = Vec::new();
+        let mut spans: Vec<SampleSpan> = Vec::new();
+        for (span, regions) in book.speech_regions() {
+            let first = regions[0].start_sample;
+            let last = regions[regions.len() - 1].end_sample;
+            if let (Some(words), Some(audio)) = (speech.last_mut(), spans.last_mut())
+                && samples_to_seconds(span.end_sample - audio.start_sample) <= IMPORT_MAX_SECONDS
+                && crate::live::same_voice_across_pause(&turns, words.end_sample, first)
+            {
+                words.end_sample = last;
+                audio.end_sample = span.end_sample;
+            } else {
+                speech.push(SampleSpan {
+                    start_sample: first,
+                    end_sample: last,
+                });
+                spans.push(span);
+            }
+        }
+        let mut chunks = plan_regions(
+            &turns,
+            Some(IMPORT_MAX_SECONDS),
+            Some((0., duration)),
+            &speech,
+        );
         crop_context(
             &mut chunks,
             duration,
@@ -379,13 +406,11 @@ pub(super) fn run<M: Models + ?Sized, A: ImportAudio>(
         if chunks.len() > MAX_CHUNKS {
             return Err(ImportError::new(messages::TOO_MANY_TRANSITIONS));
         }
-        let book = canonical_utterances(&ledger, source.samples() as i64)?;
         let chunks = utterance_tail_chunks(
             utterance_prefix_chunks(chunks, &book, source.samples() as i64),
             &book,
             source.samples() as i64,
         );
-        let spans: Vec<_> = book.speech_regions().map(|(span, _)| span).collect();
         let mut windows = Vec::new();
         for (index, chunk) in chunks.iter().enumerate() {
             let start = seconds_to_sample(chunk.audio_start, source.samples() as i64);

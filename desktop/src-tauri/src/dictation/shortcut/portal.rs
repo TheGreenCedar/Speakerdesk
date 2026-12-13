@@ -4,16 +4,17 @@ use super::{finish_update, handle_key, parse, KEYS};
 use crate::dictation::linux::helper;
 use global_hotkey::HotKeyState;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{BufRead, BufReader},
     process::Child,
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 const UNAVAILABLE: &str =
     "The desktop did not bind this shortcut. Check Global Shortcuts in System Settings.";
 thread_local! {
-    static PENDING: Cell<Option<u32>> = const { Cell::new(None) };
+    static STARTUP: Cell<bool> = const { Cell::new(false) };
+    static PENDING: RefCell<Option<Registration>> = const { RefCell::new(None) };
 }
 
 pub(super) struct Registration {
@@ -51,11 +52,32 @@ fn active(pid: u32) -> bool {
     })
 }
 
+fn take_pending(pid: u32) -> Option<Registration> {
+    PENDING.with_borrow_mut(|slot| {
+        if slot.as_ref()?.child.id() == pid {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
+
 pub(super) fn pending() -> bool {
-    PENDING.get().is_some()
+    PENDING.with_borrow(Option::is_some)
 }
 
 pub(super) fn update(app: &AppHandle, action: &str) {
+    // The menu is installed before the main window. Wait for its first local
+    // status request so it cannot cover the desktop's approval prompt.
+    if action == "on" && app.get_webview_window("main").is_none() {
+        STARTUP.set(true);
+        return;
+    }
+    let action = if STARTUP.replace(false) && action == "status" {
+        "on"
+    } else {
+        action
+    };
     let value = KEYS.with_borrow(|slot| {
         let keys = slot.as_ref()?;
         if action == "on" && keys.registration.is_none() {
@@ -81,32 +103,26 @@ pub(super) fn update(app: &AppHandle, action: &str) {
         return;
     };
     let pid = child.id();
-    PENDING.set(Some(pid));
     let mut lines = BufReader::new(child.stdout.take().expect("piped output")).lines();
+    PENDING.set(Some(Registration {
+        child,
+        label: String::new(),
+    }));
+    finish_update(app, "status", |_, _| Err(UNAVAILABLE), "");
     let app = app.clone();
     let action = action.to_owned();
     std::thread::spawn(move || {
-        let mut registered = Some(Registration {
-            child,
-            label: String::new(),
-        });
         while let Some(Ok(line)) = lines.next() {
             let handle = app.clone();
-            let mut first = None;
-            if let Some(label) = line.strip_prefix("ready ") {
-                first = registered.take().map(|mut r| {
-                    r.label = label.into();
-                    r
-                });
-            }
             let action = action.clone();
             if app
                 .run_on_main_thread(move || {
-                    if let Some(registration) = first {
-                        if PENDING.get() != Some(pid) {
+                    if let Some(mut registration) = take_pending(pid) {
+                        let Some(label) = line.strip_prefix("ready ") else {
+                            finish_update(&handle, "status", |_, _| Err(UNAVAILABLE), UNAVAILABLE);
                             return;
-                        }
-                        PENDING.set(None);
+                        };
+                        registration.label = label.into();
                         finish_update(&handle, &action, |_, _| Ok(registration), "");
                     } else if active(pid) {
                         match line.as_str() {
@@ -134,8 +150,7 @@ pub(super) fn update(app: &AppHandle, action: &str) {
         }
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if PENDING.get() == Some(pid) {
-                PENDING.set(None);
+            if take_pending(pid).is_some() {
                 finish_update(&handle, "status", |_, _| Err(UNAVAILABLE), UNAVAILABLE);
             } else if active(pid) {
                 finish_update(

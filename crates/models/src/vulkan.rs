@@ -1,103 +1,46 @@
-//! Linux Vulkan acceleration for the pinned Cohere and Nemotron ONNX graphs.
+//! Linux Vulkan acceleration for pinned speech, speaker and voice graphs.
 use super::*;
-use onnx_rs::ast::{DataLocation, DataType, OpType, OperatorSetId, TensorProto};
+use onnx_rs::ast::{OpType, OperatorSetId, TensorProto};
 use ort::{
     operator::{
         BoxedKernel, ComputeContext, KernelContext, Operator, OperatorDomain, OperatorInput,
-        OperatorOutput, ShapeInferenceContext,
+        OperatorOutput,
     },
-    value::{TensorElementType, TensorValueType, ValueType},
+    value::{TensorElementType, TensorValueType},
 };
 use std::{collections::HashMap, sync::Arc};
 use wgpu::{Buffer, BufferUsages as Usage, util::DeviceExt};
 
 pub(super) const GENERATED: &str = "encoder-vulkan.onnx";
 const DOMAIN: &str = "speakerdesk";
-const OP: &str = "VulkanAffine4";
-const COUNT: usize = 433;
+const OP: &str = "VulkanNano4";
+const SPEAKERS: &str = "speaker tracking";
 
+// Only replace the admitted symmetric block-32 projections. Keep external
+// tensors, attention, normalization and both timing heads on their original edges.
 fn transform(bytes: &[u8]) -> Result<Vec<u8>, ChildError> {
-    // This rewrite is specific to the admitted compact March export. In particular
-    // its nibbles use exact 64-value affine groups and a [1,0] weight transpose.
-    if format!("{:x}", Sha256::digest(bytes))
-        != "e5e2deb563163a0a1766477e67cb9a8e73945721b1b2fb382ea649009caba189"
-    {
-        return Err(error("Unsupported Vulkan encoder graph"));
-    }
+    let expected = match format!("{:x}", Sha256::digest(bytes)).as_str() {
+        "785079b9d128be0c60875457f9d532d54a3877f9872a508618951c5806341030" => 243,
+        "4cfefda868de8c21a6dc61f1b02866fa9a6a2a6adc665f3fa2ed7d7d4aae2a87" => 45,
+        _ => return Err(error("Unsupported Vulkan speech graph")),
+    };
     let mut model = onnx_rs::parse(bytes).map_err(error)?;
     let graph = model
         .graph
         .as_mut()
-        .ok_or_else(|| error("Missing encoder graph"))?;
-    let mut inputs = HashMap::new();
-    let mut skip = std::collections::HashSet::new();
-    for (i, nodes) in graph.node.windows(6).enumerate() {
-        if nodes[0].op_type != OpType::DequantizeLinear {
-            continue;
+        .ok_or_else(|| error("Missing speech graph"))?;
+    let mut count = 0;
+    for node in &mut graph.node {
+        if node.domain == "com.microsoft" && node.op_type == OpType::Custom("MatMulNBits") {
+            node.domain = DOMAIN;
+            node.op_type = OpType::Custom(OP);
+            node.attribute.clear();
+            count += 1;
         }
-        if !nodes.iter().map(|n| n.op_type.as_str()).eq([
-            "DequantizeLinear",
-            "Reshape",
-            "Mul",
-            "Add",
-            "Reshape",
-            "Transpose",
-        ]) || nodes
-            .windows(2)
-            .any(|pair| pair[0].output[0] != pair[1].input[0])
-            || nodes[5].attribute[0].ints != [1, 0]
-        {
-            return Err(error("Unexpected affine projection"));
-        }
-        inputs.insert(
-            nodes[5].output[0],
-            [nodes[0].input[0], nodes[2].input[1], nodes[3].input[1]],
-        );
-        skip.extend(i..i + 6);
     }
-    if inputs.len() != COUNT {
-        return Err(error("Missing encoder projections"));
+    if count != expected {
+        return Err(error("Missing Nano projections"));
     }
-    graph.node = std::mem::take(&mut graph.node)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, mut node)| {
-            if skip.contains(&i) {
-                return None;
-            }
-            if node.op_type == OpType::MatMul
-                && let Some(weights) = inputs.remove(node.input[1])
-            {
-                node.domain = DOMAIN;
-                node.op_type = OpType::Custom(OP);
-                node.input.truncate(1);
-                node.input.extend(weights);
-            }
-            Some(node)
-        })
-        .collect();
-    if !inputs.is_empty() {
-        return Err(error("Missing matrix product"));
-    }
-    // ORT passes packed weights as bytes to the custom kernel. The immutable
-    // external files and their offsets/lengths stay byte-identical.
-    graph.initializer.retain_mut(|t| {
-        if !t.name().starts_with("__speakerdesk_q4_") {
-            return true;
-        }
-        if t.name().ends_with("_q") {
-            *t = TensorProto::from_raw(
-                t.name(),
-                vec![t.dims()[0], t.dims()[1] / 2],
-                DataType::Uint8,
-                &[],
-            )
-            .with_data_location(DataLocation::External)
-            .with_external_data(t.external_data().to_vec());
-            return true;
-        }
-        t.name().ends_with("_scale") || t.name().ends_with("_offset")
-    });
     model.opset_import.push(OperatorSetId {
         domain: DOMAIN,
         version: 1,
@@ -108,11 +51,69 @@ fn transform(bytes: &[u8]) -> Result<Vec<u8>, ChildError> {
 #[path = "nemotron.rs"]
 mod nemotron;
 
+#[path = "redimnet/gpu.rs"]
+mod voice;
+
+pub(super) fn recognition(
+    backend: &Backend,
+    admission: &ModelAdmission,
+    reference: &mut Session,
+) -> Result<Session, ChildError> {
+    let path = admission.directory();
+    select_checked(
+        "voice recognition",
+        |adapter| voice::load(&backend.environment, path, adapter),
+        |gpu| compatible_voices(reference, gpu),
+    )
+}
+
+// A saved profile identifies a vector space. Test that the selected adapter
+// reproduces it before the first real clip. Never persist either probe.
+fn compatible_voices(reference: &mut Session, gpu: &mut Session) -> Result<(), ChildError> {
+    use crate::redimnet::{INPUT_SAMPLES, network_windows::DIMENSION};
+    use speakerdesk_core::voice::{caller_may_reuse_identity, normalized};
+    for pitch in [121., 233.] {
+        let signal: Vec<f32> = (0..INPUT_SAMPLES)
+            .map(|i| {
+                let phase = std::f32::consts::TAU * (i as f32 / 16000.);
+                let base = pitch * phase + (3. * phase).sin();
+                (base.sin() + 0.3 * (3. * base).sin() + 0.2 * (5. * base).sin())
+                    * (0.2 + 0.1 * (2. * phase).sin())
+            })
+            .collect();
+        let input = ort::value::Tensor::from_array(([1, INPUT_SAMPLES], signal)).map_err(error)?;
+        let run = |session: &mut Session| {
+            let out = session.run(ort::inputs!["audio"=>&input]).map_err(error)?;
+            let embedding = out
+                .get("embedding")
+                .ok_or_else(|| error("Missing voice embedding"))?;
+            let (shape, values) = embedding.try_extract_tensor::<f32>().map_err(error)?;
+            if shape[..] != [1, DIMENSION as i64] {
+                return Err(error("Invalid probe embedding shape"));
+            }
+            normalized(
+                &values.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(),
+                DIMENSION,
+            )
+            .map_err(error)
+        };
+        let cosine = run(reference)?
+            .iter()
+            .zip(run(gpu)?)
+            .map(|(x, y)| x * y)
+            .sum();
+        if !caller_may_reuse_identity(cosine) {
+            return Err(error("GPU embedding does not match the saved voice model"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn speakers(
     env: &Environment,
     admission: &ModelAdmission,
 ) -> Result<Session, ChildError> {
-    select(true, |adapter| {
+    select(SPEAKERS, |adapter| {
         let bytes = fs::read(admission.directory().join("nemotron.onnx")).map_err(error)?;
         let builder = Session::builder(env)
             .map_err(error)?
@@ -126,13 +127,25 @@ pub(super) fn speakers(
     })
 }
 
-pub(super) fn load(env: &Environment, admission: &ModelAdmission) -> Result<Session, ChildError> {
-    select(false, |adapter| encoder(env, admission, adapter))
+pub(super) fn load(
+    env: &Environment,
+    admission: &ModelAdmission,
+    name: &str,
+) -> Result<Session, ChildError> {
+    select(name, |adapter| speech(env, admission, adapter, name))
 }
 
 fn select(
-    speakers: bool,
+    name: &str,
     build: impl Fn(&wgpu::Adapter) -> Result<Session, ChildError>,
+) -> Result<Session, ChildError> {
+    select_checked(name, build, |session| known(session, name).map_err(error))
+}
+
+fn select_checked(
+    name: &str,
+    build: impl Fn(&wgpu::Adapter) -> Result<Session, ChildError>,
+    mut verify: impl FnMut(&mut Session) -> Result<(), ChildError>,
 ) -> Result<Session, ChildError> {
     use wgpu::DeviceType;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -146,11 +159,6 @@ fn select(
         _ => 2,
     });
     // A driver can enumerate successfully but still fail the model workload.
-    let name = if speakers {
-        "speaker tracking"
-    } else {
-        "speech encoding"
-    };
     for adapter in adapters {
         let info = adapter.get_info();
         if info.device_type == DeviceType::Cpu
@@ -162,7 +170,7 @@ fn select(
             continue;
         }
         match build(&adapter).and_then(|mut s| {
-            known(&mut s, speakers).map_err(error)?;
+            verify(&mut s)?;
             Ok(s)
         }) {
             Ok(s) => {
@@ -177,7 +185,9 @@ fn select(
 
 // Known outputs of the admitted CPU graphs on deterministic synthetic input.
 // Check through the complete ONNX graph before handing a device any real speech.
-fn known(session: &mut Session, nemotron: bool) -> ort::Result<()> {
+fn known(session: &mut Session, name: &str) -> ort::Result<()> {
+    let nemotron = name == SPEAKERS;
+    let decoder = name == crate::cohere::network::DECODER;
     use ort::value::Tensor;
     let rows = if nemotron { 104usize } else { 73usize };
     let signal = |n| {
@@ -194,16 +204,39 @@ fn known(session: &mut Session, nemotron: bool) -> ort::Result<()> {
             ort::inputs!["features" => features,"cache" => cache,"fifo" => fifo,"valid_frames" => valid],
         )?
     } else {
-        let mask = Tensor::from_array((
-            [1, rows],
-            (0..rows)
-                .map(|i| i64::from(i < rows - 1))
-                .collect::<Vec<_>>(),
-        ))?;
-        session.run(ort::inputs!["features" => features,"attention_mask" => mask])?
+        if decoder {
+            let mut inputs = vec![
+                (
+                    "input_ids".to_owned(),
+                    ort::session::SessionInputValue::from(Tensor::from_array((
+                        [1, 6],
+                        vec![13764i64, 7, 4, 5, 221, 62],
+                    ))?),
+                ),
+                (
+                    "encoder_hidden_states".to_owned(),
+                    Tensor::from_array(([1, 10, 1024], vec![0f32; 10240]))?.into(),
+                ),
+            ];
+            for (key, heads) in crate::cohere::network::cache_names() {
+                inputs.push((
+                    format!("past_key_values.{key}"),
+                    Tensor::from_array(([1, heads, 0, 128], Vec::<f32>::new()))?.into(),
+                ));
+            }
+            session.run(inputs)?
+        } else {
+            session.run(ort::inputs!["input_features"=>features])?
+        }
     };
-    let (_, x) = output[if nemotron { "high" } else { "encoded" }].try_extract_tensor::<f32>()?;
-
+    let output_name = if nemotron {
+        "high"
+    } else if decoder {
+        "logits"
+    } else {
+        "last_hidden_state"
+    };
+    let (_, x) = output[output_name].try_extract_tensor::<f32>()?;
     let (length, tolerance, expected) = if nemotron {
         (
             4672,
@@ -219,19 +252,34 @@ fn known(session: &mut Session, nemotron: bool) -> ort::Result<()> {
                 (4456, 0.000008404255),
             ],
         )
+    } else if decoder {
+        (
+            16384,
+            0.01,
+            [
+                (216, -4.6263905),
+                (1170, 2.7155662),
+                (2214, -11.372581),
+                (3326, 1.9944183),
+                (5972, -7.457857),
+                (7735, 2.392152),
+                (8993, -13.53816),
+                (10001, -5.1726723),
+            ],
+        )
     } else {
         (
-            12800,
+            10240,
             0.005,
             [
-                (216, 0.49934736),
-                (2214, 0.10784566),
-                (3326, 0.5006981),
-                (5972, 0.3239494),
-                (7735, 0.5055181),
-                (8993, 0.5102129),
-                (10736, 0.5078186),
-                (12085, 0.49902278),
+                (216, 0.021691611),
+                (1170, -0.7280967),
+                (2214, 0.03004382),
+                (3326, 0.014105083),
+                (5972, -0.0069066854),
+                (7735, -0.073804855),
+                (8993, 0.1227912),
+                (10001, -0.08566719),
             ],
         )
     };
@@ -248,14 +296,15 @@ fn known(session: &mut Session, nemotron: bool) -> ort::Result<()> {
     Ok(())
 }
 
-fn encoder(
+fn speech(
     env: &Environment,
     admission: &ModelAdmission,
     adapter: &wgpu::Adapter,
+    name: &str,
 ) -> Result<Session, ChildError> {
     use std::io::Write;
-    // The largest projection fits 2 * ceil(3501/8) frames x 5120 floats.
-    let gpu = Arc::new(Gpu::new(adapter, 20 * 1024 * 1024, COHERE_LIMITS)?);
+    // Includes the 4,096-wide subsampled input and the decoder vocabulary.
+    let gpu = Arc::new(Gpu::new(adapter, 8 * 1024 * 1024, COHERE_LIMITS)?);
     let device = &gpu.device;
     let shader = device.create_shader_module(wgpu::include_wgsl!("projection.wgsl"));
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -267,7 +316,8 @@ fn encoder(
         cache: None,
     });
     gpu.check().map_err(error)?;
-    let graph = transform(&fs::read(admission.directory().join("encoder.onnx")).map_err(error)?)?;
+    let graph =
+        transform(&fs::read(admission.directory().join(format!("{name}.onnx"))).map_err(error)?)?;
     let domain = OperatorDomain::new(DOMAIN)
         .map_err(error)?
         .add(Projection(gpu.clone(), pipeline))
@@ -402,7 +452,11 @@ impl Gpu {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[]);
-            pass.dispatch_workgroups(sizes[1] / 32, sizes[0].div_ceil(32), 1);
+            if sizes[0] == 1 {
+                pass.dispatch_workgroups(sizes[1] / 4, 1, 1);
+            } else {
+                pass.dispatch_workgroups(sizes[1] / 32, sizes[0].div_ceil(32), 1);
+            }
         }
         encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, bytes);
         self.queue.submit([encoder.finish()]);
@@ -438,47 +492,38 @@ impl Operator for Projection {
     }
     fn inputs(&self) -> impl IntoIterator<Item = OperatorInput> {
         use TensorElementType::{Float32, Uint8};
-        [Float32, Uint8, Float32, Float32].map(OperatorInput::required)
+        [Float32, Uint8, Float32].map(OperatorInput::required)
     }
     fn outputs(&self) -> impl IntoIterator<Item = OperatorOutput> {
         [OperatorOutput::required(TensorElementType::Float32)]
     }
-    fn infer_shape(&self, ctx: &mut ShapeInferenceContext) -> ort::Result<()> {
-        let mut inputs = ctx.inputs();
-        let mut output = inputs.remove(0);
-        if let (ValueType::Tensor { shape, .. }, ValueType::Tensor { shape: weights, .. }) =
-            (&mut output, &inputs[0])
-            && let Some(last) = shape.last_mut()
-        {
-            *last = weights[0];
-            ctx.set_output(0, &output)?;
-        }
-        Ok(())
-    }
+    // Nano has dynamic audio and cache lengths. Static ORT shape inference
+    // turns their symbolic dimensions into literal -1 values. Set the full
+    // output shape from the actual input in the kernel instead.
     fn create_kernel<'a>(&self, ctx: &KernelContext<'a>) -> ort::Result<Self::Kernel<'a>> {
         let gpu = self.0.clone();
         let pipeline = self.1.clone();
         gpu.check()?;
         let q = ctx.constant_input::<TensorValueType<u8>>(1)?;
         let scale = ctx.constant_input::<TensorValueType<f32>>(2)?;
-        let bias = ctx.constant_input::<TensorValueType<f32>>(3)?;
+
         let (shape, q) = q.try_extract_tensor::<u8>()?;
         let n = shape[0] as usize;
-        let k = shape[1] as usize * 2;
+        let k = shape[1] as usize * 32;
         let (_, scale) = scale.try_extract_tensor::<f32>()?;
-        let (_, bias) = bias.try_extract_tensor::<f32>()?;
+
         if !n.is_multiple_of(32)
             || !k.is_multiple_of(64)
-            || scale.len() != n * k / 64
-            || bias.len() != scale.len()
+            || scale.len() != n * k / 32
+            || q.len() != n * k / 2
         {
             return Err(ort::Error::new("Incorrect projection dimensions"));
         }
         let q = gpu.upload(q);
         let scale = gpu.upload(bytemuck::cast_slice(scale));
-        let bias = gpu.upload(bytemuck::cast_slice(bias));
+
         gpu.check()?;
-        let buffers = [&gpu.input, &q, &scale, &bias, &gpu.output, &gpu.params];
+        let buffers = [&gpu.input, &q, &scale, &gpu.output, &gpu.params];
         let entries: Vec<_> = buffers
             .iter()
             .enumerate()
@@ -509,6 +554,9 @@ impl Operator for Projection {
                 .output(0, shape)?
                 .ok_or_else(|| ort::Error::new("Missing output"))?;
             let (_, out) = output.try_extract_tensor_mut::<f32>()?;
+            if data.is_empty() {
+                return Ok(());
+            }
             gpu.compute(
                 &pipeline,
                 &bind,

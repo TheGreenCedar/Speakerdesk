@@ -192,6 +192,14 @@ window.speakerdeskNotes = (() => {
     $('note-pending').querySelector('p').textContent=note?.body.pending || '';
     $('note-dictate').disabled=!!note?.body.pending;
   }
+  // Reuse the existing pending draft for recovery without changing the editor
+  // or mistaking our own save for a user edit at the insertion point.
+  function saveDictation(target,text){
+    if(target.note!==note || note.body.pending===text)return;
+    note.body.pending=text;
+    changed();
+    target.edit++;
+  }
   function pending(text){
     note.body.pending=text;
     renderPending();
@@ -335,5 +343,5 @@ window.speakerdeskNotes = (() => {
   saveButton.onclick=()=>save().catch(()=>{});
   editor.addEventListener('input',changed);
   void list();
-  return {snapshot,save,focused,busy,dictating,refresh,target,sameTarget,insert,pending};
+  return {snapshot,save,focused,busy,dictating,refresh,target,sameTarget,insert,pending,saveDictation};
 })();

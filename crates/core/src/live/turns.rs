@@ -11,6 +11,9 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Keep a short lead-in or tail with the voices that actually overlap.
+pub(crate) const SHORT_CONTEXT_SAMPLES: i64 = 5 * RATE / 2;
+
 /// Reuse supplied-text timing only where both sides of every cut have unambiguous
 /// word boundaries. Concatenating the results recovers the exact original text.
 pub fn split(job: &Job, segment: &Segment) -> Option<Vec<Segment>> {
@@ -147,7 +150,8 @@ fn runs(activity: &SpeakerActivity) -> Vec<ActivityRegion> {
     // succession of short solo responses by using an already expanded run.
     let original = runs.clone();
     for (i, solo) in original.iter().enumerate() {
-        if solo.speakers.len() != 1 || solo.end_sample - solo.start_sample >= 5 * RATE / 2 {
+        if solo.speakers.len() != 1 || solo.end_sample - solo.start_sample >= SHORT_CONTEXT_SAMPLES
+        {
             continue;
         }
         if let Some(pair) = original[..i]

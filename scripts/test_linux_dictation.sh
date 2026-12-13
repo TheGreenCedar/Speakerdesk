@@ -43,7 +43,7 @@ def key(value):
     subprocess.run(['xdotool', 'key', value], check=True)
     time.sleep(.16)
 
-def check(move=None, expected='copy'):
+def check(move=None, expected='copy', words=' éxample'):
     with subprocess.Popen(['target/release/speakerdesk-dictation', '--field'],
                           stdin=-1, stdout=-1, text=True) as child:
         ready = child.stdout.readline().strip()
@@ -53,7 +53,7 @@ def check(move=None, expected='copy'):
         assert ready == 'ready'
         if move:
             key(move)
-        response = child.communicate(' éxample\n', timeout=5)[0].strip()
+        response = child.communicate(words + '\n', timeout=5)[0].strip()
         assert response == expected, (move, response)
 
 key('End')
@@ -68,8 +68,9 @@ key('End')
 check(expected=None)  # Password.
 key('Tab')
 key('End')
-check(expected='inserted')
-assert Path('/tmp/observed').read_text() == 'Example éxample\n'
+words = ' éxample' * 3500  # A single delivery larger than the old 16 KiB line.
+check(expected='inserted', words=words)
+assert Path('/tmp/observed').read_text() == 'Example' + words + '\n'
 print('Only the stable, unselected, non-password field accepted text')
 PY
 ISOLATED

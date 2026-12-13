@@ -87,16 +87,16 @@ pub fn centroid(model: &VoiceModel, vectors: &[Vec<f64>]) -> Result<Vec<f64>, Vo
     normalized(&mean, model.dimension)
 }
 
-/// Unknown or ambiguous channels stay independent; two estimates cannot acquire
+/// Unknown or ambiguous channels stay independent. Two estimates cannot acquire
 /// the same identity merely because both contain leaked speech from that person.
-pub fn propose(
+pub fn propose<const N: usize>(
     policy: &Policy,
     separator_model: &str,
     model: &VoiceModel,
-    channels: &[Vec<Vec<f64>>; 2],
+    channels: &[Vec<Vec<f64>>; N],
     references: &[Reference],
-) -> Result<[Option<Match>; 2], VoiceError> {
-    let mut matches = [None, None];
+) -> Result<[Option<Match>; N], VoiceError> {
+    let mut matches = std::array::from_fn(|_| None);
     if policy.separator_model != separator_model || policy.calibration.model != *model {
         return Ok(matches);
     }
@@ -104,7 +104,7 @@ pub fn propose(
         .iter()
         .map(|reference| Ok((reference, normalized(&reference.centroid, model.dimension)?)))
         .collect::<Result<_, VoiceError>>()?;
-    let mut winners = [None, None];
+    let mut winners = std::collections::BTreeSet::new();
     for (channel, vectors) in channels.iter().enumerate() {
         // The measured generated query is one admitted speech crop. The profile
         // and source-reference centroids still require independent natural clips.
@@ -136,18 +136,17 @@ pub fn propose(
             .map_or(0., |row| row.0);
         let margin = score - runner;
         if lowest >= policy.calibration.threshold && margin >= policy.calibration.margin {
-            winners[channel] = Some(index);
+            // Leaked speech can put the same person on several outputs.
+            // Reject the ambiguous group even if a profile and a track won separately.
+            if !winners.insert(identity(best)) {
+                return Ok(std::array::from_fn(|_| None));
+            }
             matches[channel] = Some(Match {
                 target: best.target.clone(),
                 score,
                 margin,
             });
         }
-    }
-    if let [Some(a), Some(b)] = winners
-        && identity(references[a].0) == identity(references[b].0)
-    {
-        return Ok([None, None]);
     }
     Ok(matches)
 }

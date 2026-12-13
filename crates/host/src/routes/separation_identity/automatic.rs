@@ -44,11 +44,19 @@ pub(crate) fn usable<const N: usize>(
     let channels: Vec<_> = candidate.voices.iter().map(|v| words(&v.text)).collect();
     let original = words(&source.text);
     let combined = channels.concat();
-    // An overlapped word may have been misheard. Retain a clear majority
-    // of the source and never trade a full line for a shorter fragment.
-    if original.is_empty()
-        || combined.len() < original.len()
-        || common_words(&combined, &original) * 3 < original.len() * 2
+    // A decoder hearing several people at once is a weak reference. Only
+    // a verified overlap can use a strict majority instead of two thirds.
+    // Every attributed solo turn must still survive in order below.
+    let shared = common_words(&combined, &original);
+    if combined.len() < original.len() || shared * 2 <= original.len() {
+        return false;
+    }
+    if shared * 3 < original.len() * 2
+        && !source
+            .reading_turns
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|turns| turns.iter().any(|turn| turn["attribution"] == "overlap"))
     {
         return false;
     }
@@ -374,12 +382,15 @@ fn usable_words(candidate: &Candidate, matches: &[Match; 2], pcm: &[f32]) -> boo
 // Speech admission and the calibrated matcher supply the positive evidence.
 // Reject silence, DC and highly correlated outputs even at different gain or
 // inverted polarity, using only jointly admitted, observed two-speaker audio.
-pub(super) fn distinct_speech(
+pub(super) fn distinct_speech<const N: usize>(
     source: &Segment,
     activity: &voice::SpeakerActivity,
-    speech_ranges: &[Vec<(usize, usize)>; 2],
-    audio: &SeparatedAudio,
+    speech_ranges: &[Vec<(usize, usize)>; N],
+    audio: &SeparatedAudio<N>,
 ) -> bool {
+    if N != 2 {
+        return false;
+    }
     let Ok((origin, limit)) = separation::sample_bounds(source) else {
         return false;
     };

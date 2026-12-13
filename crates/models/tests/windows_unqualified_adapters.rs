@@ -5,7 +5,7 @@ use std::path::Path;
 
 #[test]
 fn qualification_inventory_does_not_advertise_production_readiness() {
-    for id in ["coarse-alignment", "whisper-language"] {
+    for id in ["cohere-nano-onnx", "whisper-language"] {
         assert!(verify_model(Path::new("not-an-installed-model"), id).is_err());
     }
     use speakerdesk_core::ipc::{Request, Response};

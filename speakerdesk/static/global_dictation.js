@@ -27,7 +27,7 @@ window.speakerdeskGlobal=(()=>{
     hint.textContent=approving?'Approve the shortcut on your desktop. You can still dictate in notes.':directions;
     reset.hidden=binding===defaultKey;
     $('note-shortcut').textContent=labels.join('+');
-    $('note-dictate').title='Hold '+labels.join('+')+' for up to 24 seconds';
+    $('note-dictate').title='Press '+labels.join('+')+' to start or stop dictation';
     $('note-dictate').setAttribute('aria-keyshortcuts',parts.join('+').replace('Super','Meta'));
   }
   function finishEdit(){
@@ -169,6 +169,7 @@ window.speakerdeskGlobal=(()=>{
     shortcut(false,saved || defaultKey);
   }
   function clear(){
+    mic.preview($('external-live'));
     if(current)clearTimeout(current.timeout);
     current=null;
     document.title='Speakerdesk';
@@ -196,6 +197,7 @@ window.speakerdeskGlobal=(()=>{
   }
   function ready(id,result){
     if(current?.id!==id || current.done)return;
+    mic.preview($('external-live'));
     Object.assign(current,result,{done:true});
     document.title='Speakerdesk · Dictation ready';
     current.timeout=setTimeout(()=>resolve(id,'unconfirmed'),95000);
@@ -208,6 +210,7 @@ window.speakerdeskGlobal=(()=>{
     }
     current={id};
     mic.start({
+      onPreview:(stable,tail)=>mic.preview($('external-live'),stable,tail),
       onStatus(status,blocked){
         if(current?.id!==id)return;
         if(mic.active())document.title='Speakerdesk · '+status.replace(' · Esc to cancel','');
@@ -218,7 +221,8 @@ window.speakerdeskGlobal=(()=>{
   }
   function read(id){
     if(current?.id!==id){document.title='Speakerdesk';return null;}
-    if(!current.done || current.error)return null;
+    if(!current.done)return {pending:true};
+    if(current.error)return null;
     return {text:current.text,partial:current.partial};
   }
   function finish(id){

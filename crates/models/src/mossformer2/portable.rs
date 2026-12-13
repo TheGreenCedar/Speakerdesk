@@ -1,4 +1,4 @@
-//! CPU forward for the three-speaker checkpoint. Windows and Linux have no
+//! Portable forward for the three-speaker checkpoint. Windows and Linux have no
 //! three-output ONNX stages. The pair's 50 admitted graphs stay unchanged.
 //! Matrices are time-major [frames, channels], batch size one throughout.
 use candle_core::{Device, Result as TensorResult, Tensor};
@@ -15,6 +15,8 @@ const BASE: &str = "mask_net.mdl.intra_mdl.mossformerM";
 
 pub struct ThreeNetwork {
     weights: HashMap<String, Tensor>,
+    #[cfg(any(windows, target_os = "linux"))]
+    gpu: Option<super::blocks::Blocks>,
 }
 
 fn error(cause: impl std::fmt::Display) -> ChildError {
@@ -30,13 +32,22 @@ fn check(cancel: &AtomicBool) -> Result<(), ChildError> {
 }
 
 impl ThreeNetwork {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn uses_vulkan(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     pub fn load_three(directory: &Path) -> Result<Self, ChildError> {
         let bytes = std::fs::read(directory.join(super::THREE_DERIVED_FILE)).map_err(error)?;
         if format!("{:x}", Sha256::digest(&bytes)) != super::THREE_DERIVED_SHA256 {
             return Err(error("invalid three-speaker weights"));
         }
         let weights = candle_core::safetensors::load_buffer(&bytes, &Device::Cpu).map_err(error)?;
-        Ok(Self { weights })
+        Ok(Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            gpu: super::blocks::Blocks::three(&weights),
+            weights,
+        })
     }
 
     pub fn separate_three(
@@ -46,6 +57,32 @@ impl ThreeNetwork {
     ) -> Result<[Vec<f32>; 3], ChildError> {
         super::three::separate(pcm, cancel, |input| {
             let (encoded, residual) = self.encode(input).map_err(error)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            if let Some(blocks) = &mut self.gpu {
+                let (frames, width) = residual.dims2().map_err(error)?;
+                let mut state = Some(
+                    residual
+                        .flatten_all()
+                        .and_then(|t| t.to_vec1::<f32>())
+                        .map_err(error)?,
+                );
+                for step in 0..48 {
+                    check(cancel)?;
+                    state = state.and_then(|x| blocks.run(step, &x));
+                    if state.is_none() {
+                        break;
+                    }
+                }
+                if let Some(x) = state {
+                    check(cancel)?;
+                    let x = Tensor::from_vec(x, (frames, width), &Device::Cpu).map_err(error)?;
+                    return self
+                        .decode(x, residual, encoded, input.len())
+                        .map_err(error);
+                }
+                self.gpu = None;
+                eprintln!("Retrying three-voice separation on CPU");
+            }
             let mut x = residual.clone();
             for i in 0..24 {
                 check(cancel)?;
