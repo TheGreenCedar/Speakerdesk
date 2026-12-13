@@ -194,13 +194,50 @@ function Confirm-UI([string]$Phase,[switch]$Create) {
     if ($Create) {
         if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw 'Dictation did not default on.' }
         Record-Event 'initial shortcut enabled' @{enabled=$true}
-        # Only the focused editor can request a global shortcut change.
-        $shell = New-Object -ComObject WScript.Shell
-        $activated = $shell.AppActivate([int]$app.Id)
-        $switch.SetFocus()
-        [void](Wait-Until { $switch.Current.IsEnabled -and $switch.Current.HasKeyboardFocus })
-        Record-Event 'shortcut focus' @{activated=$activated; focused=$switch.Current.HasKeyboardFocus}
-        $toggle.Toggle()
+        # The cloud desktop cannot focus the WebView2 checkbox. Exercise the
+        # installed Edit menu and verify state independently in the app and on disk.
+        Save-Observation 'UI Edit menu'
+        Invoke-Button (Find-Control 'dictation-guide-close')
+        Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class SpeakerdeskMenu {
+    [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr menu,int index);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu,int index);
+    [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu,uint id,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetMenuString(IntPtr menu,uint pos,StringBuilder name,int size,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr window,uint msg,UIntPtr id,IntPtr param);
+    public static string Activate(IntPtr window) {
+        IntPtr menu=GetMenu(window);
+        for(int i=0;i<GetMenuItemCount(menu);i++) {
+            IntPtr sub=GetSubMenu(menu,i);
+            for(int j=0;j<GetMenuItemCount(sub);j++) {
+                var title=new StringBuilder(256);
+                GetMenuString(sub,(uint)j,title,title.Capacity,0x400);
+                string name=title.ToString().Replace("&","");
+                if(!name.StartsWith("Dictate in Other Apps (hold Ctrl+Shift+Space)",StringComparison.Ordinal)) continue;
+                uint id=GetMenuItemID(sub,j);
+                if(id>65535 || (GetMenuState(sub,id,0)&11)!=8)
+                    throw new Exception("Expected a checked, enabled dictation menu item.");
+                if(!PostMessage(window,0x0111,new UIntPtr(id),IntPtr.Zero))
+                    throw new Exception("Menu item could not be invoked.");
+                return name;
+            }
+        }
+        throw new Exception("Installed dictation menu item not found.");
+    }
+}
+'@
+        $item = [SpeakerdeskMenu]::Activate($app.MainWindowHandle)
+        Record-Event 'shortcut menu selection' @{title=$item}
+        [void](Wait-Until { Test-Path -LiteralPath $file })
+        Invoke-Button (Find-Control 'dictation-guide-open')
+        $switch = Find-Control 'dictation-enable'
+        [void](Wait-Until { $switch.Current.IsEnabled })
+        $toggle = $switch.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
     }
     Save-Observation 'UI shortcut opt-out'
     try {
