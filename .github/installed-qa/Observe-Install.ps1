@@ -142,9 +142,9 @@ function Invoke-Button($Control) {
     if ($Control.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {
         $pattern.Invoke()
     } elseif ($Control.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pattern)) {
-        if ($pattern.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Collapsed) {
-            $pattern.Expand()
-        } else { throw 'Expected collapsed control before opening it.' }
+        # aria-haspopup exposes Expand even when the button has no aria-expanded state.
+        # The next check requires the actual popup and its enabled controls.
+        $pattern.Expand()
     } else { throw "Unsupported action on $($Control.Current.AutomationId): $($Control.GetSupportedPatterns().ProgrammaticName -join ', ')" }
 }
 function Get-ValuePattern($Control) {
