@@ -42,7 +42,7 @@ bash scripts/register_linux.sh "$app"
 "$app/launch"
 ```
 
-If WebKit is unavailable system-wide, staging also accepts a second argument pointing to a private tree extracted from matching, signature-verified Fedora RPMs for WebKitGTK 4.1, JavaScriptCoreGTK 4.1 and libmanette. This variant needs Bubblewrap with read-only overlay support. Use `launch` so WebKit can find its helpers without changing system directories.
+The app is a native Linux executable. If WebKit is unavailable system-wide, staging also accepts a second argument pointing to a private tree extracted from matching, signature-verified Fedora RPMs for WebKitGTK 4.1, JavaScriptCoreGTK 4.1 and libmanette. This variant needs Bubblewrap with read-only overlay support. Use `launch` so WebKit can find its helpers without changing system directories.
 
 After building, `bash scripts/test_linux_capture.sh` checks the AVX2 audio cleanup calculations and tests paired audio and device changes on a private PipeWire graph. `bash scripts/test_linux_dictation.sh` checks field safety in a private GTK session. These checks use Bubblewrap, D-Bus, PipeWire, WirePlumber, pactl, Xvfb, xauth, xdotool and Python GObject bindings.
 

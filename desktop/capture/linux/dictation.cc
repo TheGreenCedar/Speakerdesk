@@ -38,7 +38,7 @@ struct Portal {
         GVariantBuilder properties, bindings;
         g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
         g_variant_builder_add(&properties, "{sv}", "description",
-                              g_variant_new_string("Hold to dictate in Speakerdesk"));
+                              g_variant_new_string("Dictate with Speakerdesk"));
         g_variant_builder_add(&properties, "{sv}", "preferred_trigger", g_variant_new_string(trigger));
         g_variant_builder_init(&bindings, G_VARIANT_TYPE("a(sa{sv})"));
         g_variant_builder_add(&bindings, "(sa{sv})", "dictate", &properties);
@@ -99,6 +99,18 @@ struct Portal {
 
     int run() {
         if (!bus) return 1;
+        // The helper has its own bus connection. Identify it before the first
+        // portal request so KDE can associate the shortcut with our .desktop file.
+        // Older portal versions infer identity and do not expose the registry.
+        g_autoptr(GError) error = nullptr;
+        g_autoptr(GVariant) registered = g_dbus_connection_call_sync(
+            bus, desktop, path, "org.freedesktop.host.portal.Registry", "Register",
+            g_variant_new("(sa{sv})", "com.speakerdesk.desktop", nullptr),
+            G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 4000, nullptr, &error);
+        if (!registered &&
+            !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE) &&
+            !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD)) return 1;
+
         // Subscribe before making any call, including synchronous replies.
         for (auto interface : {request, shortcuts, "org.freedesktop.portal.Session"}) {
             g_dbus_connection_signal_subscribe(bus, desktop, interface, nullptr, nullptr, nullptr,

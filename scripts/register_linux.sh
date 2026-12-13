@@ -21,6 +21,7 @@ Name=Speakerdesk
 Comment=Record meetings, transcribe audio and dictate notes
 Exec=$app/launch
 Icon=$app/icon.png
+StartupWMClass=com.speakerdesk.desktop
 Terminal=false
 Categories=AudioVideo;Audio;
 ENTRY

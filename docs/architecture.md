@@ -136,7 +136,7 @@ A focused local editor can request registration or a fixed permission action thr
 
 Only an OS shortcut captures a destination outside the editor. The native shell keeps the OS field identity and selection, checks the local page and session, and consumes the destination once. The page signals readiness through a fixed title without any words in it. The shell rechecks focus, selection and length before writing directly. Another app can change state between the last check and the write. See [product behavior](product-behavior.md#notes-and-dictation) for supported controls and recovery.
 
-On Linux, each enabled session requests a binding through the XDG GlobalShortcuts portal. The desktop may require approval.
+On Linux, the window and the shortcut helper use the desktop entry ID `com.speakerdesk.desktop`. The helper registers its own connection before asking the XDG GlobalShortcuts portal to bind a shortcut. The window shows the pending request while the desktop waits for approval.
 The shell validates the helper at each launch and executes the checked file
 descriptor. A separate helper keeps a reference to a focused, editable
 AT-SPI text field. It rejects selections and password roles and rechecks
