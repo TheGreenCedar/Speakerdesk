@@ -164,6 +164,9 @@ function Confirm-UI([string]$Phase,[switch]$Create) {
     if ($app.Path -ne $exe -or $app.SessionId -ne $obs.session_id) { throw 'Wrong application instance.' }
     $script:windowHandle = $app.MainWindowHandle
     Record-Event "$Phase launch" @{pid=$app.Id; window=$true}
+    # Initial markup includes People before its handler is wired. On these fresh
+    # profiles, setup first becomes visible after configuration and wiring.
+    [void](Find-Control 'setup-card-install')
     Invoke-Button (Find-Control 'people-toggle')
     if ($Create) {
         (Get-ValuePattern (Find-Control 'person-name')).SetValue($person)
