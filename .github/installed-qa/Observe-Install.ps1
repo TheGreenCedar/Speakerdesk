@@ -278,26 +278,72 @@ public static class SpeakerdeskMenu {
     }
     Save-Observation "$Phase clean shutdown"
     $owned = @($app.Id)
-    $processes = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath)
+    # Parent PIDs can outlive the original parent and be assigned to new processes.
+    # Bind every level to creation times. Never discard an installed process.
+    $processes = @(Get-CimInstance Win32_Process -Property Name,ProcessId,ParentProcessId,CreationDate,ExecutablePath)
+    $birth = @{}
+    foreach ($proc in $processes) { $birth[[string]$proc.ProcessId] = $proc.CreationDate }
+    if (!$birth[[string]$app.Id]) { throw 'Could not identify the running app.' }
+    $reused = @()
     do {
-        $extra = @($processes | Where-Object { $_.ParentProcessId -in $owned -and $_.ProcessId -notin $owned })
-        foreach ($descendant in $extra) { $owned += $descendant.ProcessId }
+        $extra = @($processes | Where-Object {
+            $_.ParentProcessId -in $owned -and $_.ProcessId -notin $owned -and $_.ProcessId -notin $reused
+        })
+        foreach ($descendant in $extra) {
+            $parentBirth = $birth[[string]$descendant.ParentProcessId]
+            if ($parentBirth -and $descendant.CreationDate -and $descendant.CreationDate -lt $parentBirth) {
+                $reused += $descendant.ProcessId
+            } else { $owned += $descendant.ProcessId }
+        }
     } while ($extra.Count -gt 0)
+    if (!$obs.Contains('process_checks')) { $obs.process_checks = @() }
+    $obs.process_checks += [ordered]@{
+        phase=$Phase; at=[DateTime]::UtcNow.ToString('o'); pid=$app.Id; remaining=@()
+        members=@($processes | Where-Object { $_.ProcessId -in $owned -or $_.ProcessId -in $reused } | ForEach-Object {
+            [ordered]@{pid=$_.ProcessId; parent=$_.ParentProcessId; name=$_.Name
+                born=$_.CreationDate; parent_born=$birth[[string]$_.ParentProcessId]; predates_parent=($_.ProcessId -in $reused)}
+        })
+    }
     $tree = @($processes | Where-Object { $_.ProcessId -in $owned })
     if (!($tree | Where-Object { $_.ParentProcessId -eq $app.Id -and $_.ExecutablePath -eq $exe })) {
         throw 'Expected installed child host is missing.'
     }
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(45000) -or $app.ExitCode -ne 0) { throw 'Normal shutdown failed.' }
     [void](Wait-Until {
-        $running = Get-CimInstance Win32_Process -Property ProcessId,CreationDate,ExecutablePath
+        $running = Get-CimInstance Win32_Process -Property Name,ProcessId,ParentProcessId,CreationDate,ExecutablePath
+        # Also include descendants created between the first snapshot and exit.
+        # Keep following a recently exited parent unless its ID has been reused.
+        $descendants = $obs.process_checks[-1].members
+        $owned = @($descendants | Where-Object { !$_.predates_parent } | ForEach-Object { $_.pid })
+        $liveBirth = @{}
+        foreach ($p in $running) { $liveBirth[[string]$p.ProcessId] = $p.CreationDate }
+        do {
+            $added = $false
+            foreach ($p in $running) {
+                $parent = [string]$p.ParentProcessId
+                if (!$birth[$parent] -or $p.ParentProcessId -notin $owned -or $p.ProcessId -in $owned) { continue }
+                if (($liveBirth[$parent] -and $liveBirth[$parent] -ne $birth[$parent]) -or
+                    ($p.CreationDate -and $p.CreationDate -lt $birth[$parent])) { continue }
+                $owned += $p.ProcessId
+                $birth[[string]$p.ProcessId] = $p.CreationDate
+                $descendants += [ordered]@{pid=$p.ProcessId; parent=$p.ParentProcessId; name=$p.Name
+                    born=$p.CreationDate; parent_born=$birth[$parent]; predates_parent=$false}
+                $added = $true
+            }
+        } while ($added)
+        $obs.process_checks[-1].members = $descendants
+        $remaining = @()
         foreach ($p in $running) {
-            if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith("$directory\",[StringComparison]::OrdinalIgnoreCase)) { return $false }
-            if ($p.ProcessId -in $owned -and ($tree | Where-Object {
-                $_.ProcessId -eq $p.ProcessId -and $_.CreationDate -eq $p.CreationDate })) { return $false }
+            $installed = $p.ExecutablePath -and $p.ExecutablePath.StartsWith("$directory\",[StringComparison]::OrdinalIgnoreCase)
+            if ($installed -or ($p.ProcessId -in $owned -and $birth[[string]$p.ProcessId] -eq $p.CreationDate)) {
+                $remaining += [ordered]@{pid=$p.ProcessId; parent=$p.ParentProcessId; name=$p.Name
+                    born=$p.CreationDate; installed=[bool]$installed; at=[DateTime]::UtcNow.ToString('o')}
+            }
         }
-        return $true
+        $obs.process_checks[-1].remaining = $remaining
+        return $remaining.Count -eq 0
     })
-    Record-Event "$Phase shutdown" @{pid=$app.Id; exit_code=$app.ExitCode; owned_processes=$tree.Count; remaining=0}
+    Record-Event "$Phase shutdown" @{pid=$app.Id; exit_code=$app.ExitCode; owned_processes=@($obs.process_checks[-1].members | Where-Object { !$_.predates_parent }).Count; remaining=0}
 }
 try {
     Save-Observation 'profile isolation'
