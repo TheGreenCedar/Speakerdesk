@@ -194,12 +194,27 @@ function Confirm-UI([string]$Phase,[switch]$Create) {
     if ($Create) {
         if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw 'Dictation did not default on.' }
         Record-Event 'initial shortcut enabled' @{enabled=$true}
+        # Only the focused editor can request a global shortcut change.
+        $shell = New-Object -ComObject WScript.Shell
+        $activated = $shell.AppActivate([int]$app.Id)
+        $switch.SetFocus()
+        [void](Wait-Until { $switch.Current.IsEnabled -and $switch.Current.HasKeyboardFocus })
+        Record-Event 'shortcut focus' @{activated=$activated; focused=$switch.Current.HasKeyboardFocus}
         $toggle.Toggle()
     }
-    [void](Wait-Until {
-        $switch.Current.IsEnabled -and $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off -and
-            (Test-Path -LiteralPath $file) -and [IO.File]::ReadAllText($file) -ceq ("off" + [char]10 + "Control+Shift+Space")
-    })
+    Save-Observation 'UI shortcut opt-out'
+    try {
+        [void](Wait-Until {
+            $switch.Current.IsEnabled -and $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off -and
+                (Test-Path -LiteralPath $file) -and [IO.File]::ReadAllText($file) -ceq ("off" + [char]10 + "Control+Shift+Space")
+        })
+    } catch {
+        $fileExists = Test-Path -LiteralPath $file
+        $obs.shortcut_readback = @{phase=$Phase; enabled=$switch.Current.IsEnabled; focused=$switch.Current.HasKeyboardFocus
+            state=[string]$toggle.Current.ToggleState; file_present=$fileExists; title=$app.MainWindowTitle}
+        if ($fileExists) { $obs.shortcut_readback.file_value = [IO.File]::ReadAllText($file) }
+        throw
+    }
     Invoke-Button (Find-Control 'dictation-guide-close')
     Record-Event "$Phase shortcut readback" @{enabled=$false; binding='Control+Shift+Space'}
     if ($m.version -eq '0.8.1') {
