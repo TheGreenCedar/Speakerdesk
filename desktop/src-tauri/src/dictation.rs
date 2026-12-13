@@ -21,7 +21,7 @@ use global_hotkey::HotKeyState;
 use std::{
     cell::{Cell, RefCell},
     sync::atomic::{AtomicU32, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -32,12 +32,27 @@ enum Delivery {
     Unconfirmed,
 }
 
-struct Session {
+struct Session<T = Target> {
     id: u32,
     port: u16,
-    target: Target,
-    started: Instant,
-    released: bool,
+    target: T,
+    released: Option<Instant>,
+}
+
+impl<T> Session<T> {
+    // HELD owns the press. Only the wait for a final result has a deadline.
+    fn release(&mut self, port: u16) -> Option<u32> {
+        if self.port != port || self.released.is_some() {
+            return None;
+        }
+        self.released = Some(Instant::now());
+        Some(self.id)
+    }
+
+    fn awaiting_result(&self) -> bool {
+        self.released
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+    }
 }
 
 // Accessibility objects stay on the UI thread for their entire lifetime.
@@ -127,11 +142,7 @@ fn handle_key(app: &AppHandle, state: HotKeyState) {
         return;
     }
     if state == HotKeyState::Released {
-        let id = SESSION.with_borrow_mut(|slot| {
-            let session = slot.as_mut().filter(|s| s.port == port && !s.released)?;
-            session.released = true;
-            Some(session.id)
-        });
+        let id = SESSION.with_borrow_mut(|slot| slot.as_mut()?.release(port));
         if let Some(id) = id {
             let _ = window.eval(format!("window.speakerdeskGlobal?.finish({id})"));
         }
@@ -139,7 +150,7 @@ fn handle_key(app: &AppHandle, state: HotKeyState) {
     }
     if SESSION.with_borrow(|s| {
         s.as_ref()
-            .is_some_and(|s| s.port == port && s.started.elapsed().as_secs() < 90)
+            .is_some_and(|s| s.port == port && s.awaiting_result())
     }) {
         return;
     }
@@ -159,8 +170,7 @@ fn handle_key(app: &AppHandle, state: HotKeyState) {
         id,
         port,
         target,
-        started: Instant::now(),
-        released: false,
+        released: None,
     }));
     if window
         .eval(format!("window.speakerdeskGlobal?.begin({id})"))
@@ -172,9 +182,37 @@ fn handle_key(app: &AppHandle, state: HotKeyState) {
 }
 
 #[derive(serde::Deserialize)]
-struct ResultText {
-    text: String,
-    partial: bool,
+#[serde(untagged)]
+enum ResultText {
+    Pending { pending: bool },
+    Words { text: String, partial: bool },
+}
+
+fn take_delivery<T>(
+    slot: &mut Option<Session<T>>,
+    port: u16,
+    id: u32,
+    raw: &str,
+) -> Option<(T, Option<String>)> {
+    let result = serde_json::from_str::<ResultText>(raw);
+    // A delayed title notification may have read a newer hold in progress.
+    if matches!(result, Ok(ResultText::Pending { pending: true })) {
+        return None;
+    }
+    let s = slot.take_if(|s| s.id == id && s.port == port)?;
+    let words = match result {
+        Ok(ResultText::Words {
+            text,
+            partial: false,
+        }) if s.awaiting_result()
+            && !text.trim().is_empty()
+            && !text.chars().any(char::is_control) =>
+        {
+            Some(text)
+        }
+        _ => None,
+    };
+    Some((s.target, words))
 }
 
 pub fn title_changed(window: WebviewWindow, title: String) {
@@ -223,22 +261,11 @@ fn deliver(app: &AppHandle, id: u32, raw: &str) {
     let Some(port) = local_port(&window) else {
         return;
     };
-    let Some(s) = SESSION.with_borrow_mut(|slot| slot.take_if(|s| s.id == id && s.port == port))
+    let Some((target, words)) = SESSION.with_borrow_mut(|slot| take_delivery(slot, port, id, raw))
     else {
         return;
     };
-    let outcome = match serde_json::from_str::<ResultText>(raw) {
-        Ok(result)
-            if s.released
-                && s.started.elapsed().as_secs() < 90
-                && !result.partial
-                && !result.text.trim().is_empty()
-                && !result.text.chars().any(char::is_control) =>
-        {
-            s.target.insert(&result.text)
-        }
-        _ => Delivery::Copy,
-    };
+    let outcome = words.map_or(Delivery::Copy, |text| target.insert(&text));
     let message = match outcome {
         Delivery::Inserted => "inserted",
         Delivery::Unconfirmed => "unconfirmed",
@@ -257,6 +284,51 @@ fn deliver(app: &AppHandle, id: u32, raw: &str) {
 mod tests {
     use super::*;
     use HotKeyState::{Pressed, Released};
+
+    #[test]
+    fn only_one_complete_result_can_reach_the_original_field_after_a_long_hold() {
+        let mut slot = Some(Session {
+            id: 7,
+            port: 1234,
+            target: "field",
+            released: None,
+        });
+        let words = "bonjour 🙂 ".repeat(5000);
+        let raw = serde_json::json!({"text": words, "partial": false}).to_string();
+        assert!(take_delivery(&mut slot, 1234, 6, &raw).is_none());
+        assert!(take_delivery(&mut slot, 5678, 7, &raw).is_none());
+        assert!(take_delivery(&mut slot, 1234, 7, r#"{"pending":true}"#).is_none());
+        let session = slot.as_mut().unwrap();
+        assert_eq!(session.release(5678), None);
+        assert_eq!(session.release(1234), Some(7));
+        assert_eq!(session.release(1234), None);
+        let (target, text) = take_delivery(&mut slot, 1234, 7, &raw).unwrap();
+        assert_eq!(target, "field");
+        assert!(text.as_ref() == Some(&words));
+        assert!(take_delivery(&mut slot, 1234, 7, &raw).is_none());
+    }
+
+    #[test]
+    fn stale_cancelled_or_incomplete_results_cannot_write() {
+        let now = Instant::now();
+        let complete = r#"{"text":"hello","partial":false}"#;
+        for (released, raw) in [
+            (None, complete),
+            (Some(now - Duration::from_secs(90)), complete),
+            (Some(now), "null"),
+            (Some(now), r#"{"text":"hello","partial":true}"#),
+            (Some(now), r#"{"text":"hello\n","partial":false}"#),
+        ] {
+            let mut slot = Some(Session {
+                id: 7,
+                port: 1234,
+                target: (),
+                released,
+            });
+            assert_eq!(take_delivery(&mut slot, 1234, 7, raw), Some(((), None)));
+            assert!(take_delivery(&mut slot, 1234, 7, complete).is_none());
+        }
+    }
 
     #[test]
     fn one_release_reaches_the_original_destination_across_focus_changes() {

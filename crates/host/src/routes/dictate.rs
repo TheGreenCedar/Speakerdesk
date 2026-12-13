@@ -1,4 +1,4 @@
-//! A single microphone utterance. Audio never becomes a job or a media file.
+//! One bounded window of a continuous dictation session. Audio never becomes a job or a media file.
 use super::*;
 
 #[derive(Deserialize)]
@@ -22,7 +22,7 @@ pub(super) async fn transcribe(
     let Ok(data) = axum::body::to_bytes(request.into_body(), MAX_BYTES).await else {
         return error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Dictate up to 24 seconds at a time.",
+            "The dictation audio block was too large.",
         );
     };
     if data.is_empty() || !data.len().is_multiple_of(2) {

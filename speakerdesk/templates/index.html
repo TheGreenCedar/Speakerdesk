@@ -83,6 +83,7 @@
     </header>
     <div id="note-error" role="alert" hidden></div>
     <textarea id="note-text" aria-label="Note text" placeholder="Write your own notes…" autocomplete="off"></textarea>
+    <div id="note-live" class="dictation-live" aria-label="Live dictation" hidden></div>
     <div id="note-links" aria-label="Linked moments"></div>
     <div class="note-row">
       <button id="note-dictate" class="quiet" aria-pressed="false"><i data-lucide="mic"></i><span id="note-dictate-label">Dictate</span><kbd id="note-shortcut" aria-hidden="true"></kbd></button>
@@ -93,6 +94,7 @@
   </div>
   <footer id="capture-footer" hidden><button id="active-meeting" class="text-button" title="Return to recording">Recording</button><div class="audio-meter" id="microphone-meter"><label for="microphone-level">Microphone</label><meter id="microphone-level" min="0" max="1" value="0"></meter></div><div class="audio-meter" id="system-meter"><label id="system-meter-label" for="system-level">Mac audio</label><meter id="system-level" min="0" max="1" value="0"></meter></div><span id="elapsed">00:00</span><span id="live-delay"></span><button id="pause-meeting" class="quiet"><i data-lucide="pause"></i><span>Pause</span></button><button id="stop-meeting" class="danger"><i data-lucide="square"></i>Stop meeting</button></footer>
 </main>
+<div id="external-live" class="dictation-live" aria-label="Live dictation" hidden></div>
 <div id="setup" class="settings-overlay" hidden>
   <section class="settings-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="settings-heading">

@@ -1,10 +1,9 @@
 'use strict';
-// One short-lived microphone stream. Cancelling during permission or startup
+// One microphone stream. Cancelling during permission or startup
 // invalidates the request even when a browser resolves it considerably later.
 window.speakerdeskDictation=(()=>{
   let session;
   function stop(s){
-    clearInterval(s.countdown);
     clearTimeout(s.timeout);
     s.stream?.getTracks().forEach(track=>track.stop());
     s.node?.disconnect();
@@ -16,35 +15,99 @@ window.speakerdeskDictation=(()=>{
     session=null;
     stop(s);
     s.controller.abort();
-    s.onStatus(message,blocked);
+    const text=[s.text,s.draft].filter(Boolean).join(' ');
+    if(text && message!=='Dictation cancelled.')s.onResult({text,partial:true,problem:message});
+    else s.onStatus(message,blocked);
   }
-  async function receive(s,data){
-    if(session!==s || s.decoding)return;
+  const rate=16000;
+  // Close a passage near a pause. Each sample belongs to exactly one final
+  // decode. A preview covers the same unfinished passage and is replaced.
+  function pause(pcm){
+    let best=Infinity, end=16*rate;
+    const size=rate/10;
+    for(let i=16*rate;i>=12*rate;i-=size){
+      let energy=0;
+      for(let j=i-size/2;j<i+size/2;j++)energy+=pcm[j]*pcm[j];
+      if(energy<best){best=energy;end=i;}
+    }
+    return end;
+  }
+  function receive(s,data){
+    if(session!==s || s.ended)return;
     if(data==='listening'){
       s.listening=true;
       clearTimeout(s.timeout);
-      const started=performance.now();
-      const tick=()=>s.onStatus('Listening · '+Math.max(0,24-Math.floor((performance.now()-started)/1000))+'s left · Esc to cancel');
-      tick();
-      s.countdown=setInterval(tick,1000);
+      s.onStatus('Listening · Esc to cancel');
       return;
     }
-    s.decoding=true;
-    stop(s);
-    const limited=data.length===24*16000;
-    s.onStatus((limited?'24-second limit reached. ':'')+'Transcribing…');
-    try{
-      const result=await api('/api/dictate?language='+encodeURIComponent(s.language),{
-        method:'POST',headers:{'Content-Type':'application/octet-stream'},body:data,signal:s.controller.signal
-      });
-      if(session!==s)return;
-      session=null;
-      s.onResult({...result,partial:limited || !!result.partial});
-    }catch(e){
-      if(session===s)cancel(e.message);
+    if(data.pcm.length){
+      s.frames.push(data.pcm);
+      s.samples+=data.pcm.length;
     }
+    if(data.last){
+      s.ended=true;
+      stop(s);
+      s.onStatus('Transcribing…');
+    }
+    void pump(s);
   }
-  async function start({onStatus,onResult,language=config?.default_language || 'auto'}){
+  async function pump(s){
+    if(s.busy)return;
+    s.busy=true;
+    try{
+      // One inference at a time. If a device falls behind, skip stale previews.
+      while(session===s && s.samples && (s.ended || s.samples>=17*rate || s.samples>=s.next)){
+        const pcm=new Int16Array(Math.min(s.samples,24*rate));
+        let offset=0;
+        for(const frame of s.frames){
+          const n=Math.min(frame.length,pcm.length-offset);
+          pcm.set(frame.subarray(0,n),offset);
+          offset+=n;
+          if(offset===pcm.length)break;
+        }
+        const split=s.ended?s.samples>pcm.length:s.samples>=17*rate;
+        const end=split?pause(pcm):pcm.length;
+        const commit=split || s.ended;
+        let result;
+        try{
+          result=await api('/api/dictate?language='+encodeURIComponent(s.language),{
+            method:'POST',headers:{'Content-Type':'application/octet-stream'},
+            body:pcm.subarray(0,end),signal:s.controller.signal
+          });
+        }catch(error){
+          if(session!==s)return;
+          if(error.status!==422)throw error;
+          result={text:''};
+        }
+        if(session!==s)return;
+        if(!commit){
+          s.next=end+3*rate;
+          s.draft=result.text;
+        }else{
+          if(result.text)s.text+=(s.text?' ':'')+result.text;
+          s.partial ||= !!result.partial;
+          s.samples-=end;
+          let used=0;
+          while(used<end){
+            const frame=s.frames.shift();
+            used+=frame.length;
+            if(used>end)s.frames.unshift(frame.subarray(frame.length-(used-end)));
+          }
+          s.draft='';
+          s.next=2*rate;
+        }
+        s.onPreview(s.text,s.draft);
+      }
+      if(session===s && s.ended && !s.samples){
+        if(!s.text)return cancel('No words detected. Check the microphone or language and try again.');
+        session=null;
+        s.onResult({text:s.text,partial:s.partial});
+      }
+    }catch(error){
+      if(session===s)cancel(error.message);
+    }finally{s.busy=false;}
+  }
+  async function start({onStatus,onResult,onPreview=()=>{},language=config?.default_language || 'auto'}){
     if(session)return false;
     if(updateFrozen || recoveryClosing || liveStatuses.includes(meeting?.status) || isLive()){
       onStatus('Finish the active recording or update before dictating.');
@@ -58,7 +121,8 @@ window.speakerdeskDictation=(()=>{
       onStatus('Finish setup under Transcription models in Settings to dictate. You can still type.');
       return false;
     }
-    const s=session={onStatus,onResult,language,controller:new AbortController()};
+    const s=session={onStatus,onResult,onPreview,language,controller:new AbortController(),
+      frames:[],samples:0,next:2*rate,text:'',draft:'',partial:false};
     onStatus('Opening microphone…');
     try{
       const context=s.context=new AudioContext({sampleRate:16000});
@@ -77,7 +141,7 @@ window.speakerdeskDictation=(()=>{
       const node=s.node=new AudioWorkletNode(context,'speakerdesk-dictation',{channelCount:1,channelCountMode:'explicit'});
       node.port.onmessage=event=>receive(s,event.data);
       node.onprocessorerror=()=>{if(session===s)cancel('Microphone processing stopped. Try again.');};
-      s.stream.getAudioTracks()[0].onended=()=>{if(session===s && !s.decoding)cancel('Microphone disconnected. Try again.');};
+      s.stream.getAudioTracks()[0].onended=()=>{if(session===s && !s.ended)cancel('Microphone disconnected. Try again.');};
       input.connect(node).connect(context.destination);
       s.timeout=setTimeout(()=>{if(session===s)cancel('No microphone audio arrived. Check microphone access.');},5000);
       return true;
@@ -93,13 +157,20 @@ window.speakerdeskDictation=(()=>{
   }
   function finish(earlyMessage){
     const s=session;
-    if(!s || s.decoding || s.finishing)return;
+    if(!s || s.ended || s.finishing)return;
     if(!s.listening)return cancel(earlyMessage || 'Released before listening began. Hold until you see Listening.');
     s.finishing=true;
-    s.node.port.postMessage('finish');
     s.timeout=setTimeout(()=>{if(session===s)cancel('Microphone stopped. Please try again.');},2000);
+    s.node.port.postMessage('finish');
   }
-  return {start,finish,cancel,active:()=>!!session};
+  function preview(element,stable='',draft=''){
+    const follow=element.scrollHeight-element.scrollTop-element.clientHeight<36;
+    element.hidden=!stable && !draft;
+    element.replaceChildren(stable);
+    if(draft)element.append(node('span',(stable?' ':'')+draft));
+    if(follow)element.scrollTop=element.scrollHeight;
+  }
+  return {start,finish,cancel,preview,active:()=>!!session};
 })();
 
 window.noteDictation=(()=>{
@@ -138,7 +209,9 @@ window.noteDictation=(()=>{
       status.append(' ',button);
     }
   }
-  function reset(message){
+  function reset(message,target){
+    mic.preview($('note-live'));
+    notes.saveDictation(target,null);
     button.setAttribute('aria-pressed','false');
     label.textContent='Dictate';
     status.textContent=message;
@@ -150,8 +223,12 @@ window.noteDictation=(()=>{
     button.setAttribute('aria-pressed','true');
     label.textContent='Stop';
     mic.start({
+      onPreview(stable,draft){
+        mic.preview($('note-live'),stable,draft);
+        if(stable)notes.saveDictation(target,stable);
+      },
       onStatus(message,blocked){
-        if(!mic.active())reset(message);
+        if(!mic.active())reset(message,target);
         else status.textContent=message;
         if(blocked && window.speakerdeskNativeDictation){
           const allow=node('button','Microphone settings','text-button');
@@ -159,11 +236,11 @@ window.noteDictation=(()=>{
           status.append(' ',allow);
         }
       },
-      onResult({text,partial}){
-        reset('');
+      onResult({text,partial,problem}){
+        reset('',target);
         if(partial || !notes.sameTarget(target) || ![editor,button].includes(document.activeElement) || !notes.insert(text,target.start,target.end)){
           notes.pending(text);
-          status.textContent=partial?'Some words may be missing. Check this draft before inserting.':'The destination changed. Choose where these words belong.';
+          status.textContent=problem?problem+' Check the retained draft.':partial?'Some words may be missing. Check this draft before inserting.':'The destination changed. Choose where these words belong.';
           return;
         }
         status.textContent='Inserted. Undo to remove.';
@@ -185,7 +262,7 @@ window.noteDictation=(()=>{
     event.preventDefault();
     if(!event.repeat)toggle();
   });
-  window.addEventListener('blur',()=>{if(active())mic.cancel();});
+  window.addEventListener('blur',()=>{if(active())mic.cancel('Dictation stopped when you left the window.');});
   editor.addEventListener('input',()=>{if(!active())status.replaceChildren();});
   $('pending-copy').onclick=async()=>{
     try{await navigator.clipboard.writeText($('note-pending').querySelector('p').textContent);status.textContent='Copied.';}

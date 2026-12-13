@@ -1,8 +1,9 @@
 // User-enabled native dictation. One process owns a portal session. A separate,
-// short-lived process holds a single focused AT-SPI field through key release.
+// process holds a single focused AT-SPI field through key release.
 #include <atspi/atspi.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
+#include <poll.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
@@ -199,13 +200,18 @@ int destination() {
     auto target = owned(focused(root.get(), 0, budget));
     Position before, after;
     if (!inspect(target.get(), before)) return 1;
+    // Only the shell owns the write end. Wait through the hold, exiting on
+    // parent disconnect. Bound the transfer and AT-SPI work once words arrive.
+    alarm(0);
     std::puts("ready");
-    alarm(92);
-    char words[16384];
-    if (!std::fgets(words, sizeof words, stdin)) return 1;
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    if (poll(&input, 1, -1) != 1 || !(input.revents & POLLIN)) return 1;
     alarm(2);
-    auto length = std::strlen(words);
-    if (length < 2 || words[length - 1] != '\n' || !g_utf8_validate(words, -1, nullptr)) return 1;
+    constexpr int capacity = 1024 * 1024 + 2;  // UTF-8 bytes plus newline and NUL
+    auto words = std::make_unique<char[]>(capacity);
+    if (!std::fgets(words.get(), capacity, stdin)) return 1;
+    auto length = std::strlen(words.get());
+    if (length < 2 || words[length - 1] != '\n' || !g_utf8_validate(words.get(), -1, nullptr)) return 1;
     words[--length] = 0;
     atspi_accessible_clear_cache(root.get());
     budget = 2048;
@@ -217,10 +223,10 @@ int destination() {
     auto editable = owned(atspi_accessible_get_editable_text_iface(target.get()));
     if (!editable) return 1;
     // A failed acknowledgement is ambiguous. Never retry a write.
-    if (!atspi_editable_text_insert_text(editable.get(), before.caret, words, length, nullptr)) return 1;
+    if (!atspi_editable_text_insert_text(editable.get(), before.caret, words.get(), length, nullptr)) return 1;
     atspi_accessible_clear_cache(target.get());
     auto text = owned(atspi_accessible_get_text_iface(target.get()));
-    if (!text || atspi_text_get_character_count(text.get(), nullptr) != before.length + g_utf8_strlen(words, -1)) return 1;
+    if (!text || atspi_text_get_character_count(text.get(), nullptr) != before.length + g_utf8_strlen(words.get(), -1)) return 1;
     std::puts("inserted");
     return 0;
 }

@@ -469,6 +469,9 @@ summary.setting-row::-webkit-details-marker{display:none}
 #note-pending,#dictation-status{font-size:13px;line-height:1.55;padding:8px 0}
 #note-pending p{margin:6px 0;white-space:pre-wrap}
 #note-shortcut{font:500 11px/1.4 var(--sans);color:var(--muted)}
+.dictation-live{flex:none;overflow:auto;overflow-wrap:anywhere;max-height:28vh;line-height:1.6;padding:4px 14px;border-left:2px solid var(--brand);margin-bottom:14px;user-select:text;-webkit-user-select:text}
+.dictation-live span{color:var(--muted)}
+#external-live{position:fixed;inset:auto 5% 18px;max-width:48rem;margin:auto;background:var(--paper);padding:14px 18px;box-shadow:0 4px 24px #0002;z-index:10}
 #note-dictate-label{min-width:4em;text-align:center}
 #note-dictate{touch-action:manipulation;max-width:100%;flex-wrap:wrap;user-select:none;-webkit-user-select:none}
 #note-dictate[aria-pressed=true]{color:var(--red);border-color:currentColor}

@@ -28,7 +28,9 @@ Click **New note** to write on its own or beside a meeting. The first line becom
 2. In a note, click **Dictate** or press **Ctrl + Shift + Space** once. Wait for **Listening**, then speak. Click **Stop** or press the shortcut again to insert.
 3. In another app, click where you want the words. Hold the same shortcut to speak and release to insert.
 
-Press **Esc** to cancel. Each recording lasts up to 24 seconds. Change the shortcut in **Dictation**. Speakerdesk remembers the keys and whether to use them in other apps. If your cursor moves, check the field before copying a draft. Speakerdesk never presses Send.
+Speakerdesk shows words while you speak. The lighter words can change as it hears more. Notes save completed passages in a draft until you stop. Press **Esc** to discard the dictation.
+
+Change the shortcut in **Dictation**. Speakerdesk remembers the keys and whether to use them in other apps. If your cursor moves, check the field before copying a draft. Speakerdesk never presses Send.
 
 ## Speakers and appearance
 

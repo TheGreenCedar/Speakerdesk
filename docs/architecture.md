@@ -124,11 +124,13 @@ skip unchanged snapshots. Normal close freezes the editor, captures its exact
 state, and waits for durable acknowledgement before shutdown; a failed or timed-out
 copy leaves the window open. A crash can recover only the last durable snapshot.
 
-## Notes and short dictation
+## Notes and dictation
 
 Schema 5 adds notes beside jobs in the same database. A note owns text, optional links to recording sample positions at 16 kHz and an optional pending dictation. Writes check the prior revision. Retrying an identical write after losing a response is safe. The existing recovery snapshot carries an independent note copy. Vocabulary is one local preference.
 
-The editor captures at most 24 seconds of mono PCM16 in memory and sends it to the authenticated loopback dictation route. The host uses the idle inference child and the same speech and language checks as single-voice audio. It creates no recording job or media file. A model still loading, a recording or conflicting work can prevent dictation. Notes remain editable.
+The editor streams half-second packets of mono PCM16 at 16 kHz. It sends one request at a time over the authenticated loopback connection to the idle inference child. The 24-second limit applies to a single request. The microphone stays open until Stop. Each preview replaces the unconfirmed words. Once 17 seconds have accumulated, the editor chooses the quietest 100 ms between seconds 12 and 16 and finalizes through that point. The next passage starts at the following sample. Stop drains the remaining audio. Slower devices skip intermediate previews.
+
+The note saves completed passages in its pending draft until final insertion. A changed destination or an interrupted stream keeps recovered words separate from the user's writing. No recording job or media file is created. Other apps receive a single final insertion after key release. The 90-second delivery deadline starts at release.
 
 The desktop stores one physical key combination in `dictation-shortcut` in the app data folder. A bare key or missing file enables registration at startup. An `off` line before the key preserves an opt-out. The editor handles the shortcut locally while registration is unavailable. When registered, the shell routes each press once and keeps the same destination through key release. A focused note starts or stops dictation on press and ignores release. Other apps start on press and insert on release. An active replacement must register and save before the old key is released. The Edit menu and Dictation share one registration, cleared on quit.
 

@@ -52,7 +52,8 @@ impl Target {
     }
 
     pub(super) fn insert(mut self, text: &str) -> Delivery {
-        if text.len() > 16382 || text.chars().any(char::is_control) {
+        // Keep one insertion within the helper's bounded UTF-8 line.
+        if text.len() > 1024 * 1024 || text.chars().any(char::is_control) {
             return Delivery::Copy;
         }
         let mut input = self.child.stdin.take().expect("piped input");
