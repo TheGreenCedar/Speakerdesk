@@ -1,5 +1,5 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-//! CPU execution test against independently generated synthetic speech references.
+//! Native execution test against independently generated synthetic speech references.
 //! Run scripts/fetch_linux_runtime.sh target/release/deps/runtime before this test.
 //! Set SPEAKERDESK_TEST_LINUX_DEVICE=vulkan+cpu to require the accelerated path.
 //! SPEAKERDESK_LINUX_CPU=1 forces the same workload through the CPU backend.
@@ -30,13 +30,13 @@ fn native_setup_and_two_speaker_inference() {
         .map(|s| f32::from(s.unwrap()) / 32768.)
         .collect();
     for model in [
-        "cohere-speech",
+        "cohere-nano-onnx",
         "silero-speech",
         "nemotron",
         "whisper-language",
         "redimnet2-b6",
         "mossformer2-16k",
-        "coarse-alignment",
+        "mossformer2-3spk",
     ] {
         eprintln!("Initializing {model}");
         let Response::Setup(report) = request(Request::SetupCheck {
@@ -64,7 +64,7 @@ fn native_setup_and_two_speaker_inference() {
     }) else {
         panic!()
     };
-    eprintln!("Resident speech backend: {device}");
+    eprintln!("Resident runtime: {device}");
     if let Ok(required) = std::env::var("SPEAKERDESK_TEST_LINUX_DEVICE") {
         assert_eq!(device, required);
     }
@@ -127,18 +127,28 @@ fn native_setup_and_two_speaker_inference() {
         .unwrap()
         .0;
     assert_eq!(probe.codes[best], "en");
-    let Response::Ctc(scores) = request(Request::CtcScores {
+    // Time the user’s exact edit independently of the decoded spelling.
+    let edited = result.text.replace("speaker name", "SpeakerName");
+    assert!(edited.contains("SpeakerName"));
+    let Response::TimedText(spans) = request(Request::AlignText {
         pcm: pcm.clone(),
-        token_ids: vec![0, 1, 2],
+        text: edited.clone(),
     }) else {
-        panic!()
+        panic!("expected supplied-text timing")
     };
-    assert_eq!(
-        scores.model,
-        speakerdesk_core::timing_policy::LINUX.model_sha256
-    );
-    assert_eq!(scores.gathered.len(), 3 * scores.valid_frames as usize);
-    assert!(!scores.gathered.is_empty());
+    let units = speakerdesk_core::timing::raw_units(
+        &edited,
+        speakerdesk_core::timing_policy::TIMING_UNIT_POLICY_ID,
+    )
+    .unwrap();
+    assert_eq!(spans.len(), units.len());
+    let mut end = 0;
+    for (unit, span) in units.iter().zip(spans) {
+        assert_eq!(span.utf16, [unit.start_utf16, unit.end_utf16]);
+        let [a, b] = span.samples.expect("spoken unit aligned");
+        assert!(end <= a && a < b && b <= pcm.len());
+        end = b;
+    }
     let voice: serde_json::Value =
         serde_json::from_str(include_str!("data/redimnet-mlx-reference.json")).unwrap();
     for (i, crop) in [&pcm[..64000], &pcm[80000..]].into_iter().enumerate() {
@@ -171,5 +181,19 @@ fn native_setup_and_two_speaker_inference() {
         assert_eq!(channel.len(), mixed.len());
         assert!(channel.iter().all(|s| s.is_finite()));
         assert!(channel.iter().any(|s| s.abs() > 0.001));
+    }
+    let Response::SeparatedThree(trio) = request(Request::SeparateThree { pcm: mixed.clone() })
+    else {
+        panic!("three-channel request");
+    };
+    trio.validate(mixed.len()).unwrap();
+    let stages = runtime.vulkan_stages();
+    eprintln!(
+        "Active Vulkan stages [encoder, decoder, tracking, recognition, pairs, trios]: {stages:?}"
+    );
+    match std::env::var("SPEAKERDESK_TEST_LINUX_DEVICE").as_deref() {
+        Ok("vulkan+cpu") => assert_eq!(stages, [true; 6]),
+        Ok("cpu") => assert_eq!(stages, [false; 6]),
+        _ => {}
     }
 }

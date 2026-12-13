@@ -44,6 +44,7 @@ const SERVER_REST_KEYS: &[&str] = &[
     "canonical_text_boundary_sample",
     "stream_generation",
     "reading_alignment",
+    "audio_float32_sha256",
     "decode_context",
     "speech_regions",
     "assembly_provenance",
@@ -505,6 +506,7 @@ pub(crate) fn clear_alignment_bundle(segment: &mut Segment) {
     for key in [
         "alignment",
         "reading_alignment",
+        "audio_float32_sha256",
         "assembly_provenance",
         "bounded_decode_provenance",
         "reading_turns",

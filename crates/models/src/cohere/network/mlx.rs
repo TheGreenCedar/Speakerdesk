@@ -381,27 +381,8 @@ impl Network {
         }
         validate_crop(pcm, padding)?;
         check_cancel(cancel)?;
-        let language = if language == languages::AUTOMATIC {
-            "unklang"
-        } else {
-            language
-        };
-        let prompt = [
-            "▁",
-            "<|startofcontext|>",
-            "<|startoftranscript|>",
-            "<|pnc|>",
-            "<|verbatim|>",
-            &format!("<|{language}|>"),
-        ];
-        let input = prompt
-            .iter()
-            .map(|p| {
-                self.tokenizer
-                    .token_to_id(p)
-                    .ok_or_else(|| error("missing Cohere prompt token"))
-            })
-            .collect::<Result<_, _>>()?;
+        let input = super::super::prompt(&self.tokenizer, language)
+            .ok_or_else(|| error("missing Cohere prompt token"))?;
         // A partial acoustic frame cannot be made into speech by boundary padding.
         let encoded = if pcm.len() < 160 {
             None

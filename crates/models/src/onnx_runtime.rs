@@ -128,9 +128,19 @@ pub(crate) fn admit_model(directory: &Path, id: &str) -> Result<ModelAdmission, 
     admit_files(directory, &model_pin(id)?.all_files()?)
 }
 
-// Preparation needs pinned source handles before the prepared output exists.
-pub(crate) fn admit_source_files(directory: &Path, id: &str) -> Result<ModelAdmission, ChildError> {
-    admit_files(directory, &model_pin(id)?.files)
+// Historical CTC qualification only. Do not put these weights back in setup.
+pub(crate) fn admit_ctc_reference(
+    directory: &Path,
+    prepared: bool,
+) -> Result<ModelAdmission, ChildError> {
+    let pin: ModelPin =
+        serde_json::from_str(include_str!("ctc/windows-reference.json")).map_err(error)?;
+    let files = if prepared {
+        pin.all_files()?
+    } else {
+        pin.files
+    };
+    admit_files(directory, &files)
 }
 
 fn verify_files(directory: &Path, files: &BTreeMap<String, FilePin>) -> Result<(), ChildError> {

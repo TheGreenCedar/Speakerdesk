@@ -120,11 +120,22 @@ pub struct PassageCandidate {
 // of a word. Decode it once. Keep the exact activity ledger for attribution.
 fn three_voice_span(parts: &[ActivitySlice]) -> Option<(usize, Vec<String>)> {
     let first = parts.first()?;
+    let context = crate::live::turns::SHORT_CONTEXT_SAMPLES as f64 / crate::live::RATE as f64;
     let (index, peak) = parts
         .iter()
         .enumerate()
-        .take_while(|(_, part)| part.start - first.start <= TURN_GAP_SECONDS)
+        .take_while(|(_, part)| part.start - first.start < context)
         .find(|(_, part)| part.speakers.len() == 3)?;
+    // An instant of three-way activity at a handoff is not evidence for
+    // extending either end. Keep the original short boundary in that case.
+    let edge = if peak.end - peak.start > TURN_GAP_SECONDS {
+        context
+    } else {
+        TURN_GAP_SECONDS
+    };
+    if peak.start - first.start > edge {
+        return None;
+    }
     let belongs = |part: &ActivitySlice| {
         !part.speakers.is_empty()
             && part
@@ -137,7 +148,7 @@ fn three_voice_span(parts: &[ActivitySlice]) -> Option<(usize, Vec<String>)> {
     }
     let mut count = index + 1;
     for part in &parts[count..] {
-        if part.end - peak.end > TURN_GAP_SECONDS || !belongs(part) {
+        if part.end - peak.end > edge || !belongs(part) {
             break;
         }
         count += 1;
@@ -181,15 +192,21 @@ pub fn decode_regions(
         while index + 1 < regions.len() {
             let middle = &regions[index];
             let following = &regions[index + 1];
-            let compatible = middle.speakers.is_empty()
-                || (middle.speakers.len() > 1
-                    && owner
-                        .iter()
-                        .all(|speaker| middle.speakers.contains(speaker)));
+            // A brief dip to one of the same two voices must not split
+            // sustained overlap into clips too short to identify either voice.
+            let compatible = match owner.as_slice() {
+                [solo] => {
+                    middle.speakers.is_empty()
+                        || (middle.speakers.len() > 1 && middle.speakers.contains(solo))
+                }
+                [_, _] => {
+                    matches!(middle.speakers.as_slice(), [speaker] if owner.contains(speaker))
+                }
+                _ => false,
+            };
             let contiguous = (middle.start - region.end).abs() <= BOUNDARY_EPSILON
                 && (following.start - middle.end).abs() <= BOUNDARY_EPSILON;
-            if owner.len() != 1
-                || !compatible
+            if !compatible
                 || following.speakers != owner
                 || middle.end - middle.start > TURN_GAP_SECONDS
                 || !contiguous
@@ -3457,6 +3474,67 @@ pub(crate) mod tests {
         assert!(document.segments.iter().any(|segment| {
             segment.rest.get("audio_state").and_then(Value::as_str) == Some("model_non_speech")
         }));
+    }
+
+    #[test]
+    fn three_voices_need_sustained_overlap_for_longer_context() {
+        let track = |speaker: &str, start, end| Turn {
+            speaker: speaker.into(),
+            start,
+            end,
+        };
+        let handoff = [
+            track("A", 0., 2.41),
+            track("B", 2., 2.81),
+            track("C", 2.40, 4.80),
+        ];
+        assert!(decode_regions(&handoff, Some(18.), None).len() > 1);
+        let trio = [
+            track("D", 0., 3.),
+            track("A", 3., 6.),
+            track("B", 3.15, 7.26),
+            track("C", 3.3, 7.2),
+        ];
+        let parts = decode_regions(&trio, Some(18.), None);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].speakers, ["D"]);
+        assert_eq!(parts[1].speakers, ["A", "B", "C"]);
+        assert_eq!((parts[1].start, parts[1].end), (3., 7.26));
+        assert_eq!(
+            parts[1]
+                .activity_regions
+                .as_ref()
+                .unwrap()
+                .last()
+                .unwrap()
+                .speakers,
+            ["B"]
+        );
+    }
+
+    #[test]
+    fn interrupted_pair_stays_together_without_swallowing_a_new_voice_or_long_pause() {
+        let track = |speaker: &str, start, end| Turn {
+            speaker: speaker.into(),
+            start,
+            end,
+        };
+        for (name, end, expected) in [("B", 1.46, 1), ("B", 2.1, 3), ("C", 1.46, 3)] {
+            let turns = [
+                track("A", 0., 3.),
+                track("B", 0., 1.2),
+                track(name, end, 3.),
+            ];
+            let parts = decode_regions(&turns, Some(18.), None);
+            assert_eq!(parts.len(), expected);
+            if expected == 1 {
+                assert_eq!(parts[0].speakers, ["A", "B"]);
+                let activity = parts[0].activity_regions.as_ref().unwrap();
+                assert_eq!(activity.len(), 3);
+                assert_eq!(activity[1].speakers, ["A"]);
+                assert_eq!((activity[1].start, activity[1].end), (1.2, 1.46));
+            }
+        }
     }
 
     #[test]

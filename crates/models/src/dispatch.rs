@@ -25,10 +25,6 @@ macro_rules! load_network {
     }};
 }
 
-#[cfg(target_os = "linux")]
-const ALIGNMENT_CHECKPOINT: &str = speakerdesk_core::timing_policy::LINUX.checkpoint;
-#[cfg(windows)]
-const ALIGNMENT_CHECKPOINT: &str = speakerdesk_core::timing_policy::WINDOWS.checkpoint;
 #[cfg(target_os = "macos")]
 const RUNTIME_DEVICE: &str = "metal";
 #[cfg(target_os = "linux")]
@@ -43,8 +39,6 @@ pub struct Runtime {
     nemotron: Option<sortformer::network::Network>,
     cohere: Option<cohere::network::Network>,
     whisper: Option<whisper_lid::network::Network>,
-    #[cfg(any(windows, target_os = "linux"))]
-    ctc: Option<ctc::network::Network>,
     voice: Option<VoiceNetwork>,
     separation: Option<crate::mossformer2::network::Network>,
     three: Option<crate::mossformer2::network::ThreeNetwork>,
@@ -60,8 +54,7 @@ pub struct Runtime {
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 impl Runtime {
-    // One admitted checkpoint serves one-shot and cooperative decoding. On
-    // Mac it also owns both timing heads and the separate alignment tokenizer.
+    // One checkpoint serves one-shot and cooperative decoding and supplied-text timing.
     fn speech(&mut self) -> Result<&mut cohere::network::Network, ChildError> {
         if self.cohere.is_none() {
             self.cohere = Some(load_network!(
@@ -100,8 +93,6 @@ impl Runtime {
             nemotron: None,
             cohere: None,
             whisper: None,
-            #[cfg(any(windows, target_os = "linux"))]
-            ctc: None,
             voice: None,
             separation: None,
             three: None,
@@ -124,17 +115,36 @@ impl Runtime {
         Ok(self.three.as_mut().expect("loaded above"))
     }
 
+    /// A successful DirectML session says nothing about the separate trio backend.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn trio_uses_vulkan(&self) -> bool {
+        self.three
+            .as_ref()
+            .is_some_and(|network| network.uses_vulkan())
+    }
+
+    /// Active GPU paths for speech, decoding, tracking, recognition, pairs and trios.
+    /// A failed GPU run drops its stage back to CPU independently.
+    #[cfg(target_os = "linux")]
+    pub fn vulkan_stages(&self) -> [bool; 6] {
+        let speech = self.cohere.as_ref();
+        [
+            speech.is_some_and(cohere::network::Network::uses_vulkan),
+            speech.is_some_and(cohere::network::Network::decoder_uses_vulkan),
+            self.nemotron
+                .as_ref()
+                .is_some_and(sortformer::network::Network::uses_vulkan),
+            self.voice.as_ref().is_some_and(VoiceNetwork::uses_vulkan),
+            self.separation
+                .as_ref()
+                .is_some_and(|network| network.uses_vulkan()),
+            self.trio_uses_vulkan(),
+        ]
+    }
+
     fn device(&self) -> &'static str {
         #[cfg(target_os = "linux")]
-        if self
-            .cohere
-            .as_ref()
-            .is_some_and(cohere::network::Network::uses_vulkan)
-            || self
-                .nemotron
-                .as_ref()
-                .is_some_and(sortformer::network::Network::uses_vulkan)
-        {
+        if self.vulkan_stages().contains(&true) {
             return "vulkan+cpu";
         }
         RUNTIME_DEVICE
@@ -169,7 +179,22 @@ impl Runtime {
                         sortformer::WEIGHT_PIN.to_string()
                     }
                     cohere::MODEL_ID => {
+                        #[cfg(not(windows))]
                         self.speech()?;
+                        // DirectML can accept a graph before compiling its dynamic
+                        // shapes. Exercise the encoder (including both timing heads)
+                        // and decoder before reporting a working installation.
+                        #[cfg(windows)]
+                        {
+                            let network = self.speech()?;
+                            let probe: Vec<f32> = (0..16000)
+                                .map(|i| ((i * 67 % 310) as f32 - 155.) / 1024.)
+                                .collect();
+                            let mut session = network.begin(&probe, "en", (0, 0), cancel)?;
+                            if network.step(&mut session, cancel)?.is_none() {
+                                network.step(&mut session, cancel)?;
+                            }
+                        }
                         cohere::WEIGHT_PIN.to_string()
                     }
                     "whisper-language" => {
@@ -179,16 +204,19 @@ impl Runtime {
                         }
                         whisper_lid::WEIGHT_PIN.to_string()
                     }
-                    #[cfg(any(windows, target_os = "linux"))]
-                    "coarse-alignment" => {
-                        if self.ctc.is_none() {
-                            self.ctc = Some(load_network!(self, ctc::network::Network, model)?);
-                        }
-                        ALIGNMENT_CHECKPOINT.to_string()
-                    }
                     "redimnet2-b6" => {
                         if self.voice.is_none() {
-                            self.voice = Some(self.load_voice()?);
+                            let network = self.load_voice()?;
+                            // Core ML can specialize on first prediction. Charge that to
+                            // setup, before the short deadline for a user's first clip.
+                            #[cfg(target_os = "macos")]
+                            {
+                                let probe: Vec<f32> = (0..redimnet::INPUT_SAMPLES)
+                                    .map(|i| ((i * 67 % 310) as f32 - 155.) / 1024.)
+                                    .collect();
+                                network.embed(&probe, cancel)?;
+                            }
+                            self.voice = Some(network);
                         }
                         self.voice
                             .as_ref()
@@ -224,20 +252,23 @@ impl Runtime {
             return Ok(Response::Setup(reports));
         }
         match request {
-            #[cfg(any(windows, target_os = "linux"))]
-            Request::PrepareAlignment => {
-                ctc::prepare_windows::convert_cancellable(
-                    &self.model_root.join(".staging/coarse-alignment"),
-                    cancel,
-                )?;
-                Ok(Response::Ack)
-            }
             Request::PrepareSeparation | Request::PrepareThreeVoices => {
                 #[cfg(any(windows, target_os = "linux"))]
                 use crate::onnx_runtime::error as model_error;
                 #[cfg(target_os = "macos")]
                 use crate::weights::error as model_error;
                 let triple = matches!(request, Request::PrepareThreeVoices);
+                #[cfg(any(windows, target_os = "linux"))]
+                if !triple {
+                    return Err(ChildError::failed(
+                        if cfg!(windows) {
+                            "Windows separation requires downloaded prebuilt artifacts"
+                        } else {
+                            "Linux separation requires downloaded prebuilt artifacts"
+                        },
+                        false,
+                    ));
+                }
                 let (id, file) = if triple {
                     ("mossformer2-3spk", "three.safetensors")
                 } else {
@@ -258,11 +289,10 @@ impl Runtime {
                     crate::mossformer2::prepare::convert_three_cancellable(
                         &directory, &output, cancel,
                     )?;
-                } else {
-                    #[cfg(target_os = "macos")]
+                }
+                #[cfg(target_os = "macos")]
+                if !triple {
                     crate::mossformer2::prepare::convert_cancellable(&directory, &output, cancel)?;
-                    #[cfg(not(target_os = "macos"))]
-                    return Err(ChildError::Unimplemented);
                 }
                 if cancel.load(Ordering::Acquire) {
                     return Err(ChildError::Cancelled);
@@ -284,8 +314,6 @@ impl Runtime {
                     self.whisper
                         .as_ref()
                         .map(|_| whisper_lid::WEIGHT_PIN.into()),
-                    #[cfg(any(windows, target_os = "linux"))]
-                    self.ctc.as_ref().map(|_| ALIGNMENT_CHECKPOINT.into()),
                     self.voice
                         .as_ref()
                         .map(|network| network.identity().revision),
@@ -396,7 +424,6 @@ impl Runtime {
                 .speech()?
                 .transcribe(&pcm, &language, padding, cancel)
                 .map(Response::Text),
-            #[cfg(target_os = "macos")]
             Request::AlignText { pcm, text } => self
                 .speech()?
                 .align(&pcm, &text, cancel)
@@ -414,21 +441,6 @@ impl Runtime {
                     .expect("loaded above")
                     .probe(&pcm, cancel)
                     .map(Response::Probe)
-            }
-            #[cfg(any(windows, target_os = "linux"))]
-            Request::CtcScores { pcm, token_ids } => {
-                if self.ctc.is_none() {
-                    self.ctc = Some(load_network!(
-                        self,
-                        ctc::network::Network,
-                        "coarse-alignment"
-                    )?);
-                }
-                self.ctc
-                    .as_mut()
-                    .expect("loaded above")
-                    .scores(&pcm, &token_ids, cancel)
-                    .map(Response::Ctc)
             }
             Request::EmbedVoice { pcm } => {
                 if self.voice.is_none() {

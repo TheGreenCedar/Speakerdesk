@@ -37,6 +37,7 @@ pub(super) async fn transcribe(
             "Finish the current recording or processing before dictating.",
         );
     };
+    app.admission.wait_for_timing().await;
     let cancel = CancellationToken::new();
     let _disconnect = cancel.clone().drop_guard();
     blocking(move || {
@@ -86,6 +87,36 @@ pub(super) async fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn next_dictation_chunk_preempts_a_running_saved_timing_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::open(dir.path()).unwrap();
+        let window = app.admission.timing_window().await.unwrap();
+        let timing = app.admission.lease(Activity::Timing).unwrap();
+        let request = Request::post("/api/dictate")
+            .body(axum::body::Body::from(vec![0u8; 32000]))
+            .unwrap();
+        let dictation = transcribe(
+            State(app.clone()),
+            Query(Options {
+                language: "en".into(),
+            }),
+            request,
+        );
+        tokio::pin!(dictation);
+        tokio::select! {
+            biased;
+            response = &mut dictation => panic!("dictation returned {} before timing yielded", response.status()),
+            _ = window.cancelled() => {}
+        }
+        // A new timing worker cannot start while this chunk owns the child.
+        drop(timing);
+        assert!(app.admission.busy());
+        // Silence reaches the ordinary speech check rather than a busy error.
+        assert_eq!(dictation.await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!app.admission.busy());
+    }
 
     #[tokio::test]
     async fn dictation_rejects_bad_input_and_leaves_no_jobs() {

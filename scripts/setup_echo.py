@@ -152,8 +152,9 @@ def build():
     receipt=sources();learned=setup_localvqe.prepare();BUILD.mkdir(parents=True,exist_ok=True)
     receipt['localvqe']={'lock_sha256':hashlib.sha256(setup_localvqe.LOCK.read_bytes()).hexdigest(),
         'source':str(learned),'model_sha256':json.loads(setup_localvqe.LOCK.read_text())['artifacts'][setup_localvqe.MODEL]['sha256'],
-        'backend':'static CPU only','threads':'min(2,hardware), at least1; environment ignored','hard_gate':False,'abi':6}
+        'backend':'static CPU with Apple Accelerate SGEMM','threads':'1 GGML worker','hard_gate':False,'abi':6}
     if windows or linux:
+        receipt['localvqe']['backend']='static CPU with runtime AVX2 SGEMM where available'
         receipt['localvqe']['threads']='min(2 on AVX2 else 4,hardware), at least1; environment ignored'
     guard=f'{sys.executable};{ROOT}/scripts/echo_compile_guard.py'
     configure=['cmake','-S',str(ROOT/'desktop/capture/echo'),'-B',str(BUILD),f'-DWEBRTC_SOURCE={SOURCE}', f'-DLOCALVQE_SOURCE={learned}']

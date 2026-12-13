@@ -1,11 +1,10 @@
 // Each 8 x 8 workgroup covers 32 frames and 32 output features.
-// Packed nibbles are low-to-high. One scale and bias per 64 input features.
+// Packed nibbles are low-to-high. Symmetric scale per 32 input features.
 @group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> packed: array<u32>;
 @group(0) @binding(2) var<storage, read> scales: array<f32>;
-@group(0) @binding(3) var<storage, read> offsets: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<vec4<f32>>;
-@group(0) @binding(5) var<uniform> sizes: vec4<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform> sizes: vec4<u32>;
 
 var<workgroup> a: array<vec4<f32>,128>;
 var<workgroup> b: array<vec4<f32>,128>;
@@ -15,12 +14,36 @@ fn dequantize(bits: u32, scale: f32, bias: f32) -> vec4<f32> {
     return vec4<f32>(values) * scale + vec4<f32>(bias);
 }
 
+// One decoded token has a single row. Parallelize that row across the
+// input dimension instead of computing 32 identical copies of it.
+fn decode_token(group: u32, tid: u32, k: u32) {
+    var acc = vec4<f32>(0.);
+    for (var col=tid*8u; col<k; col+=512u) {
+        let x0 = x[col/4u];
+        let x1 = x[col/4u+1u];
+        for (var j=0u; j<4u; j++) {
+            let bi = (4u*group+j)*k + col;
+            let bits = packed[bi/8u];
+            let s = scales[bi/32u];
+            acc[j] += dot(x0, dequantize(bits,s,-8.0*s))
+                    + dot(x1, dequantize(bits>>16u,s,-8.0*s));
+        }
+    }
+    a[tid] = acc;
+    for (var stride=32u; stride>0u; stride>>=1u) {
+        workgroupBarrier();
+        if (tid<stride) { a[tid] += a[tid+stride]; }
+    }
+    if (tid==0u) { out[group] = a[0]; }
+}
+
 @compute @workgroup_size(8,8)
 fn project(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) work: vec3<u32>,
            @builtin(local_invocation_index) tid: u32) {
     let m = sizes.x;
     let n = sizes.y;
     let k = sizes.z;
+    if (m == 1u) { decode_token(group.x, tid, k); return; }
     let frame = group.y*32u;
     let channel = group.x*32u;
     let f = frame + tid/2u;
@@ -33,8 +56,8 @@ fn project(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         a[tid*2u+1u] = x[ai+1u];
         let bi = c*k + col;
         let bits = packed[bi/8u];
-        let scale = scales[bi/64u];
-        let bias = offsets[bi/64u];
+        let scale = scales[bi/32u];
+        let bias = -8.0*scale;
         b[tid*2u] = dequantize(bits,scale,bias);
         b[tid*2u+1u] = dequantize(bits>>16u,scale,bias);
         workgroupBarrier();

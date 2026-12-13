@@ -583,8 +583,31 @@ async fn exceptional_recovery_preserves_history_and_is_bounded_through_failure_o
                 assert_eq!(old["start"], 0.1);
                 assert_eq!(old["speaker"], old_speaker);
                 assert_eq!(old["canonical_state"], "sealed");
+                // Stop may add word timing. Verify the exact retained recording
+                // and compare every other field with the pre-crash snapshot.
+                let file = match protected_before["capture_source"]["source_id"].as_str() {
+                    Some("microphone_clean") => "microphone_clean.wav",
+                    Some("system") => "system.wav",
+                    None => "audio.wav",
+                    other => panic!("unexpected source {other:?}"),
+                };
+                let samples = speakerdesk_core::audio::read_pcm16_range(
+                    root.join("data").join(&id).join(file),
+                    protected_before["start"].as_f64().unwrap(),
+                    protected_before["end"].as_f64().unwrap(),
+                )
+                .unwrap();
+                let digest = speakerdesk_core::alignment::pcm_sha256(&samples);
+                let receipt = &old["reading_alignment"];
+                assert_eq!(receipt["raw_text"], protected_before["text"]);
+                assert_eq!(receipt["text_source"], "editor");
+                assert_eq!(receipt["audio_float32_sha256"], digest);
+                assert_eq!(receipt["audio_anchor"]["start_sample"], 1600);
+                let mut expected = protected_before.clone();
+                expected["audio_float32_sha256"] = json!(digest);
+                expected["reading_alignment"] = receipt.clone();
                 assert_eq!(
-                    old, &protected_before,
+                    old, &expected,
                     "{mode}: later recovery publication must preserve the sealed edited prefix"
                 );
                 assert_eq!(final_job["document"]["speakers"][&old_speaker], "Casey");
@@ -692,21 +715,32 @@ async fn recovery_covers_asr_and_final_eof_child_loss() {
 #[tokio::test]
 async fn editing_open_live_words_preserves_the_edit_and_publishes_continued_speech() {
     for mode in [
-        "text", "bounds", "inflight", "empty", "language", "recovery",
+        "text", "bounds", "inflight", "empty", "auto", "language", "recovery",
     ] {
+        let pending = matches!(mode, "empty" | "auto");
+        let switch_language = matches!(mode, "language" | "auto");
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        if mode == "empty" {
+        if pending {
             fs::write(root.join("first-stage-samples"), b"32000").unwrap();
         }
         let host = Running::open(root, false).await;
         trigger(root, 1);
-        let id = host.start_live_only(json!(["microphone"])).await;
+        let id = if mode == "auto" {
+            let id = host.start_language(json!(["microphone"]), "auto").await;
+            let response = host
+                .post(&format!("api/jobs/{id}/refinement/pause"), json!({}))
+                .await;
+            assert_eq!(response.status(), 200);
+            id
+        } else {
+            host.start_live_only(json!(["microphone"])).await
+        };
         let path = format!("api/jobs/{id}");
         host.wait(&path, |v| {
             v["document"]["segments"].as_array().is_some_and(|rows| {
                 rows.iter().any(|r| {
-                    if mode == "empty" {
+                    if pending {
                         r["text"] == ""
                     } else {
                         r["text"] == "Replay transcript"
@@ -716,7 +750,7 @@ async fn editing_open_live_words_preserves_the_edit_and_publishes_continued_spee
         })
         .await;
         host.wait("api/meeting", |v| {
-            v["processed_seconds"].as_f64().unwrap_or(0.) >= if mode == "empty" { 1.4 } else { 6.4 }
+            v["processed_seconds"].as_f64().unwrap_or(0.) >= if pending { 1.4 } else { 6.4 }
         })
         .await;
         let first = if mode == "inflight" {
@@ -756,7 +790,7 @@ async fn editing_open_live_words_preserves_the_edit_and_publishes_continued_spee
         if mode == "inflight" {
             fs::remove_file(root.join("hold-live-asr")).unwrap();
         }
-        if mode == "language" {
+        if switch_language {
             let response = host
                 .client
                 .patch(format!("{}api/meetings/{id}/language", host.url))
@@ -778,7 +812,7 @@ async fn editing_open_live_words_preserves_the_edit_and_publishes_continued_spee
         }
         trigger(root, 2);
         trigger(root, 3);
-        let end = if mode == "empty" { 256513 } else { 336513 };
+        let end = if pending { 256513 } else { 336513 };
         host.wait("api/meeting", |v| {
             v["duration"].as_f64().unwrap_or(0.) >= (end - 8513) as f64 / 16000.
         })
@@ -788,6 +822,13 @@ async fn editing_open_live_words_preserves_the_edit_and_publishes_continued_spee
         let rows = final_job["document"]["segments"].as_array().unwrap();
         let original = rows.iter().find(|r| r["id"] == sid).unwrap();
         assert_eq!(original["text"], "Human corrected introduction");
+        if mode == "auto" {
+            assert_eq!(original["language_mode"], "auto");
+            assert!(original["language"].is_null());
+            let timing = &original["reading_alignment"];
+            assert_eq!(timing["raw_text"], original["text"]);
+            assert_eq!(timing["language"], "auto");
+        }
         if mode == "bounds" || mode == "inflight" {
             assert_eq!(original["start"], 0.1);
             assert_eq!(original["end"], 6.);
@@ -806,10 +847,10 @@ async fn editing_open_live_words_preserves_the_edit_and_publishes_continued_spee
                 .iter()
                 .all(|r| r["start_sample"].as_i64().unwrap() >= coverage)
         );
-        if mode != "language" {
+        if !switch_language {
             assert_eq!(continuations[0]["start_sample"], coverage);
         }
-        if mode == "language" {
+        if switch_language {
             assert!(continuations.iter().any(|r| r["language"] == "de"));
         }
         if mode == "recovery" {
@@ -980,6 +1021,17 @@ async fn live_saved_audio_candidates_preserve_edits_language_eof_and_reopen() {
     let rows = final_job["document"]["segments"].as_array().unwrap();
     assert!(rows.iter().any(|s| s["language"] == "en"));
     assert!(rows.iter().any(|s| s["language"] == "fr"));
+    let corrected = rows.iter().find(|row| row["id"] == segment_id).unwrap();
+    assert_eq!(
+        corrected["reading_alignment"]["raw_text"],
+        "Words corrected during capture"
+    );
+    assert_eq!(corrected["reading_alignment"]["language"], "en");
+    assert_eq!(
+        corrected["reading_alignment"]["audio_anchor"]["start_sample"],
+        1600
+    );
+    assert!(corrected["reading_turns"].is_null());
     let exported = host
         .client
         .get(format!("{}{path}/export/txt", host.url))
@@ -1006,6 +1058,74 @@ async fn live_saved_audio_candidates_preserve_edits_language_eof_and_reopen() {
         .unwrap();
     assert_eq!(stale.status(), 409);
     assert_eq!(reopened.get(&path).await["document"], after["document"]);
+    let mut doc = after["document"].clone();
+    let row = doc["segments"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["id"] == segment_id)
+        .unwrap();
+    let corrected_text = "Edited after reopening";
+    row["text"] = json!(corrected_text);
+    let saved = reopened
+        .client
+        .put(format!("{}{path}/transcript", reopened.url))
+        .header("X-Speakerdesk-Token", &reopened.token)
+        .json(&json!({"revision":after["revision"],"document":doc}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    let visible = saved.json::<Value>().await.unwrap();
+    let timed = reopened
+        .wait(&path, |job| {
+            job["document"]["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| {
+                    s["id"] == segment_id && s["reading_alignment"]["raw_text"] == corrected_text
+                })
+        })
+        .await;
+    assert_eq!(timed["revision"], visible["revision"]);
+    assert_eq!(timed["document"]["speakers"]["speaker_0"], "Casey");
+    // Save the editor's copy from before the timing pass. Both parts of
+    // the server's receipt must survive the stale client payload together.
+    let mut stale = visible["document"].clone();
+    let row = stale["segments"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["id"] == segment_id)
+        .unwrap();
+    row["audio_float32_sha256"] = json!("stale");
+    stale["speakers"]["speaker_0"] = json!("Updated name");
+    let renamed = reopened
+        .client
+        .put(format!("{}{path}/transcript", reopened.url))
+        .header("X-Speakerdesk-Token", &reopened.token)
+        .json(&json!({"revision":visible["revision"],"document":stale}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let row = renamed["document"]["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == segment_id)
+        .unwrap();
+    assert_eq!(row["reading_alignment"]["raw_text"], corrected_text);
+    assert_eq!(
+        row["audio_float32_sha256"],
+        row["reading_alignment"]["audio_float32_sha256"]
+    );
+    assert_ne!(row["audio_float32_sha256"], "stale");
     reopened.close(root).await;
 }
 
@@ -3881,7 +4001,13 @@ async fn accepted_language_repair_resumes_remaining_saved_accuracy_once() {
         let remaining_id = dual.then(|| rows[1]["id"].as_str().unwrap().to_owned());
         let captured_epoch = rows[0]["language_epoch"].clone();
         let captured_source = rows[0]["capture_source"].clone();
-        fs::write(root.join("replay-transcript"), "Accepted language repair").unwrap();
+        // Same words with a corrected language still need new timing.
+        let accepted_text = if case == "retained_detector" {
+            rows[0]["text"].as_str().unwrap()
+        } else {
+            "Accepted language repair"
+        };
+        fs::write(root.join("replay-transcript"), accepted_text).unwrap();
         assert_eq!(
             host.post(
                 &format!("{path}/retry"),
@@ -3894,8 +4020,7 @@ async fn accepted_language_repair_resumes_remaining_saved_accuracy_once() {
         let ready = host
             .wait(&path, |job| {
                 job["inference_owned"] == false
-                    && job["document"]["segments"][0]["retry_candidate"]["text"]
-                        == "Accepted language repair"
+                    && job["document"]["segments"][0]["retry_candidate"]["text"] == accepted_text
             })
             .await;
         assert_eq!(
@@ -3922,7 +4047,7 @@ async fn accepted_language_repair_resumes_remaining_saved_accuracy_once() {
         let ready = host.get(&path).await;
         let mut document = ready["document"].clone();
         let repaired = &mut document["segments"][0];
-        repaired["text"] = json!("Accepted language repair");
+        repaired["text"] = json!(accepted_text);
         repaired["language"] = json!("en");
         repaired["language_detection"] = json!({"mode":"manual","reason":"passage_retry"});
         repaired["transcription_review"] = Value::Null;
@@ -3967,10 +4092,7 @@ async fn accepted_language_repair_resumes_remaining_saved_accuracy_once() {
                 fs::remove_file(root.join("hold-live-asr")).unwrap();
                 let reopened = Running::open(root, dual).await;
                 let retained = reopened.get(&path).await;
-                assert_eq!(
-                    retained["document"]["segments"][0]["text"],
-                    "Accepted language repair"
-                );
+                assert_eq!(retained["document"]["segments"][0]["text"], accepted_text);
                 assert_eq!(retained["document"]["segments"][1]["text"], "");
                 assert_eq!(
                     fs::read_to_string(root.join("transcribe-crops"))
@@ -3996,7 +4118,13 @@ async fn accepted_language_repair_resumes_remaining_saved_accuracy_once() {
             .iter()
             .find(|r| r["id"] == repaired_id)
             .unwrap();
-        assert_eq!(repaired["text"], "Accepted language repair");
+        assert_eq!(repaired["text"], accepted_text);
+        assert_eq!(
+            repaired["reading_alignment"]["raw_text"], accepted_text,
+            "{case}"
+        );
+        assert_eq!(repaired["reading_alignment"]["text_source"], "editor");
+        assert_eq!(repaired["reading_alignment"]["language"], "en");
         assert_eq!(repaired["protected_fields"], json!(["text"]));
         assert_eq!(
             repaired["language_mode"], "auto",

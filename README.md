@@ -18,8 +18,8 @@ Choose **New meeting** to record or **Import audio** to transcribe a file. Click
 Click **New note** to write on its own or beside a meeting. The first line becomes the title. Open **…** in the note to quote someone or link back to the recording. Your notes save separately and stay out of transcript exports.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notes-dark-0.8.0.jpg">
-  <img alt="An Opening night note beside the gallery transcript, with Hold to dictate below the note" src="docs/screenshots/notes-light-0.8.0.jpg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notes-dark-dictation.jpg">
+  <img alt="The Opening night note beside the transcript, with a Dictate button and its keyboard shortcut" src="docs/screenshots/notes-light-dictation.jpg">
 </picture>
 
 ## Dictate in a note or another app
@@ -49,7 +49,7 @@ Choose from five palettes in **Settings → Appearance**. Each works in light mo
 
 Upgrading a fully set-up 0.8.0 installation adds a three-voice model. Choose **Download models** in **Settings** for about 225 MB of downloads and 449 MB of additional disk space. Your existing model files stay in place.
 
-Apple Silicon with macOS 15 or later uses Cohere Transcribe 2 Nano for speech and word timing. A fresh setup downloads about 1.67 GB. Windows x64 uses a separate timing model alongside the March Cohere model and downloads about 3.45 GB. Both platforms use Whisper tiny for language detection. Allow additional space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
+This checkout uses Cohere Transcribe 2 Nano for speech and word timing. A fresh setup downloads about 1.67 GB on Apple Silicon with macOS 15 or later and 1.53 GB on Windows x64 or [Linux x86-64](docs/linux.md). Auto uses Whisper tiny to detect language changes and unsupported speech. Allow extra space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
 
 ## Development
 

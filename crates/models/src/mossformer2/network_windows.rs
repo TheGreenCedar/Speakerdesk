@@ -20,6 +20,8 @@ pub struct Network {
     backend: Backend,
     admission: Rc<ModelAdmission>,
     graphs: Vec<Graph>,
+    #[cfg(target_os = "linux")]
+    gpu: Option<super::blocks::Blocks>,
 }
 
 /// Dropping or invalidating a session releases only this recording's native tensors.
@@ -102,6 +104,11 @@ impl Program {
 }
 
 impl Network {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uses_vulkan(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
         let admission = Rc::new(crate::onnx_runtime::admit_model(
             directory,
@@ -118,6 +125,8 @@ impl Network {
         }
         Ok(Self {
             backend: backend.clone(),
+            #[cfg(target_os = "linux")]
+            gpu: super::blocks::Blocks::pair(directory),
             admission,
             graphs: program.graphs,
         })
@@ -168,6 +177,24 @@ impl Network {
         cancel.check()?;
         let mut state =
             state.ok_or_else(|| error("completed or invalidated MossFormer2 session"))?;
+        #[cfg(target_os = "linux")]
+        if state.phase < BLOCK_STEPS
+            && let Some(blocks) = &mut self.gpu
+        {
+            let (_, x) = state.x.try_extract_tensor::<f32>().map_err(error)?;
+            if let Some(values) = blocks.run(state.phase, x) {
+                cancel.check()?;
+                state.x = Tensor::from_array(([1, state.frames, 512], values))
+                    .map_err(error)?
+                    .into_dyn();
+                state.phase += 1;
+                session.state = Some(state);
+                return Ok(None);
+            }
+            cancel.check()?;
+            self.gpu = None;
+            eprintln!("Retrying two-voice separation block on CPU");
+        }
         if state.phase < BLOCK_STEPS {
             let mut graph = self.backend.load_without_memory_arena(
                 &self

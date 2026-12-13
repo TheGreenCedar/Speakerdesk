@@ -29,8 +29,8 @@ fn public_generated_voice_inputs_through_the_real_child() {
     let report = models
         .setup_check(&[
             "silero-speech".into(),
-            if cfg!(windows) {
-                "cohere-speech"
+            if cfg!(any(windows, target_os = "linux")) {
+                "cohere-nano-onnx"
             } else {
                 "cohere-nano"
             }
@@ -89,6 +89,7 @@ fn public_generated_voice_inputs_through_the_real_child() {
         });
         calls.push(json!({"id":case["id"],"path":path,"wav_sha256":speakerdesk_core::memo::sha256_hex(&std::fs::read(&path).unwrap()),"candidate":candidate,"speech_regions":speech,"query_range":query,"embedding":embedding,"seconds":start.elapsed().as_secs_f64()}));
     }
+    #[cfg(unix)]
     let pid = host.child_pid().expect("real child ran");
     host.shutdown();
     assert!(host.child_pid().is_none());

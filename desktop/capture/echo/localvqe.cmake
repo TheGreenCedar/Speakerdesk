@@ -11,6 +11,9 @@ foreach(option GGML_NATIVE GGML_BACKEND_DL GGML_CPU_ALL_VARIANTS GGML_BUILD_TEST
     GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI GGML_AVX512_BF16)
   set(${option} OFF CACHE BOOL "" FORCE)
 endforeach()
+if(APPLE)
+  set(GGML_ACCELERATE ON CACHE BOOL "" FORCE)
+endif()
 add_subdirectory("${LOCALVQE_SOURCE}/vendor/ggml" ggml EXCLUDE_FROM_ALL)
 add_library(speakerdesk_localvqe STATIC
   "${LOCALVQE_SOURCE}/common.cpp" "${LOCALVQE_SOURCE}/model_hash.cpp"
@@ -27,13 +30,17 @@ else()
   set_source_files_properties("${LOCALVQE_SOURCE}/daf_frontend.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 target_link_libraries(speakerdesk_echo PRIVATE speakerdesk_localvqe)
-if(WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
+if(APPLE OR WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
   # Use only the SGEMM dispatch point in pinned GGML. No upstream SIMD kernels.
   set(cpu_dir "${LOCALVQE_SOURCE}/vendor/ggml/src/ggml-cpu")
-  set(ordered_sgemm "${CMAKE_CURRENT_LIST_DIR}/ordered_sgemm.c")
-  target_sources(ggml-cpu PRIVATE "${ordered_sgemm}")
   set_source_files_properties("${cpu_dir}/ggml-cpu.c" TARGET_DIRECTORY ggml-cpu
     PROPERTIES COMPILE_DEFINITIONS GGML_USE_LLAMAFILE=1)
+endif()
+if(APPLE)
+  target_sources(ggml-cpu PRIVATE "${CMAKE_CURRENT_LIST_DIR}/accelerate_sgemm.c")
+elseif(WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
+  set(ordered_sgemm "${CMAKE_CURRENT_LIST_DIR}/ordered_sgemm.c")
+  target_sources(ggml-cpu PRIVATE "${ordered_sgemm}")
   if(MSVC)
     # Only the non-inlined intrinsic kernel may execute AVX2 instructions.
     set_source_files_properties("${ordered_sgemm}" TARGET_DIRECTORY ggml-cpu

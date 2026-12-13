@@ -5293,6 +5293,7 @@ dependencies = [
  "block2",
  "bytemuck",
  "candle-core",
+ "half",
  "hound",
  "mlx-rs",
  "mlx-sys",

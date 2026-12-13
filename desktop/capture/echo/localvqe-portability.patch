@@ -1,5 +1,5 @@
 Speakerdesk portability/policy delta against LocalVQE f53063c9eb2a85f96479867d1dd911dc3bf6319b.
-UTF-8 opens, exact v1.2 pre-parser integrity, static CPU registration only.
+UTF-8 opens, exact v1.2 integrity, static CPU, per-stream workers and checked compute.
 
 --- a/localvqe_api.cpp
 +++ b/localvqe_api.cpp
@@ -105,3 +105,62 @@ UTF-8 opens, exact v1.2 pre-parser integrity, static CPU registration only.
    #ifdef LOCALVQE_BUILD
      #define LOCALVQE_API __declspec(dllexport)
    #else
+--- a/localvqe_graph.h
++++ b/localvqe_graph.h
+@@ -22,4 +22,5 @@
+     // Backend (CPU or CUDA)
+     ggml_backend_t backend = nullptr;
++    ggml_threadpool_t workers = nullptr;
+ 
+     // Weight storage — kept as ggml tensors (may be quantized)
+--- a/localvqe_graph.cpp
++++ b/localvqe_graph.cpp
+@@ -8,4 +8,6 @@
+ #include "localvqe_graph.h"
+ #include "gguf.h"
++#include "ggml-cpu.h"
++#include <stdexcept>
+ #include "model_hash.h"
+ 
+@@ -807,4 +809,13 @@
+         ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+     if (fn) fn(model.backend, n_threads);
++    // The capture writer processes a new graph every 16 ms. Reuse its workers
++    // for the life of the model, sleeping while the input queue is empty.
++    if (ggml_backend_is_cpu(model.backend)) {
++        auto pool = ggml_threadpool_params_default(n_threads);
++        pool.poll = 0;
++        model.workers = ggml_threadpool_new(&pool);
++        if (!model.workers) return fail();
++        ggml_backend_cpu_set_threadpool(model.backend, model.workers);
++    }
+ 
+     if (verbose) {
+@@ -850,4 +861,5 @@
+ void free_graph_model(dvqe_graph_model& model) {
+     if (model.weight_buf) { ggml_backend_buffer_free(model.weight_buf); model.weight_buf = nullptr; }
++    if (model.workers) { ggml_threadpool_free(model.workers); model.workers = nullptr; }
+     if (model.backend) { ggml_backend_free(model.backend); model.backend = nullptr; }
+     if (model.weight_ctx) { ggml_free(model.weight_ctx); model.weight_ctx = nullptr; }
+@@ -1607,5 +1619,6 @@
+     ggml_backend_tensor_set(sg.ref_pcm_in, ref_pcm_window, 0, K * sizeof(float));
+ 
+-    ggml_backend_graph_compute(m.backend, sg.graph);
++    if (ggml_backend_graph_compute(m.backend, sg.graph) != GGML_STATUS_SUCCESS)
++        throw std::runtime_error("Failed to enhance capture frame");
+ 
+     ggml_backend_tensor_get(sg.enhanced_pcm_out, enhanced_pcm_window, 0, K * sizeof(float));
+--- a/vendor/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/vendor/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3117,6 +3117,9 @@
+ 
+     // Update the number of active threads and the graph count
+-    int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
+-    n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | (n_threads & GGML_THREADPOOL_N_THREADS_MASK);
++    // Advance the generation in unsigned arithmetic. A long recording wraps
++    // the high 16 bits every 65,536 frames (about 17.5 minutes).
++    unsigned previous = (unsigned)atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed);
++    int n_graph = (int)(((previous & ~GGML_THREADPOOL_N_THREADS_MASK) + (1u << GGML_THREADPOOL_N_THREADS_BITS)) |
++                        (n_threads & GGML_THREADPOOL_N_THREADS_MASK));
+ 
+     GGML_PRINT_DEBUG("compute-kickoff: n_threads %d n_graph %d\n", n_threads, n_graph);

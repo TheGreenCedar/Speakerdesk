@@ -197,9 +197,16 @@ impl Linker {
     }
 
     pub fn qualified(&self) -> bool {
-        self.memory.len() > limits::SPEAKER_TRACK_LIMIT
-            && self.memory.iter().all(|t| t.observations >= 2)
-            && self.missing * 20 <= self.total
+        // A brief unassigned turn is safer than reusing an eight-slot
+        // channel for someone else. Require a majority of covered speech
+        // and more independently returning voices than slots.
+        self.missing * 2 < self.total
+            && self
+                .memory
+                .iter()
+                .filter(|track| track.observations >= 2)
+                .count()
+                > limits::SPEAKER_TRACK_LIMIT
     }
 
     /// A false result invalidates the whole candidate for this source.
@@ -314,6 +321,34 @@ impl Linker {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn short_unidentified_turns_do_not_erase_independently_returning_voices() {
+    let mut room = Linker {
+        total: 100 * RATE,
+        missing: 11 * RATE,
+        ..Default::default()
+    };
+    for _ in 0..limits::SPEAKER_TRACK_LIMIT {
+        room.memory.push(Track {
+            observations: 2,
+            ..Default::default()
+        });
+    }
+    assert!(!room.qualified());
+    room.memory.push(Track {
+        observations: 2,
+        ..Default::default()
+    });
+    assert!(room.qualified());
+    room.memory.push(Track {
+        observations: 1,
+        ..Default::default()
+    });
+    assert!(room.qualified());
+    room.missing = room.total / 2;
+    assert!(!room.qualified());
 }
 
 #[test]

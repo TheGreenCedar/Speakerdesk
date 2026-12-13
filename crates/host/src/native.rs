@@ -57,7 +57,7 @@ fn linux_voice_model() -> speakerdesk_core::voice::VoiceModel {
         192,
         16000,
     )
-    .expect("pinned Linux CPU voice model")
+    .expect("pinned Linux voice model")
 }
 
 impl ApplicationModels for NativeModels {
@@ -143,8 +143,15 @@ impl ApplicationModels for NativeModels {
     fn voice_policy(&self) -> Option<speakerdesk_core::voice::Calibration> {
         self.voice.read().expect("voice capability").clone()
     }
-    fn separated_voice_policy(&self) -> Option<speakerdesk_core::voice::separation::Policy> {
-        let policy = native_separated_voice_policy()?;
+    fn separated_voice_policy(
+        &self,
+        separator: &str,
+    ) -> Option<speakerdesk_core::voice::separation::Policy> {
+        let policy = match separator {
+            speakerdesk_core::separation::MODEL => native_separated_voice_policy()?,
+            speakerdesk_core::separation::THREE_MODEL => native_trio_voice_policy()?,
+            _ => return None,
+        };
         (self.separation_available()
             && self
                 .voice
@@ -221,7 +228,7 @@ impl ApplicationModels for NativeModels {
         hash.update(env!("CARGO_PKG_VERSION"));
         hash.update(crate::setup::import_artifact_identity());
         #[cfg(target_os = "linux")]
-        hash.update(native_alignment_descriptor().candidate_runtime);
+        hash.update(speakerdesk_core::timing_policy::NATIVE_NANO.candidate_runtime);
         Some(format!("bounded-import-v1:{:x}", hash.finalize()))
     }
     fn infer_progress(
@@ -276,6 +283,7 @@ impl NativeModels {
         }
         let handle = tokio::spawn(async move {
             let _lease = lease;
+            app.admission.wait_for_timing().await;
             if download {
                 native.record_setup_attempt(&app);
             }
@@ -402,7 +410,6 @@ impl NativeModels {
             }
             let identity = match artifact.id.as_str() {
                 "silero-speech" => format!("{}@{}", artifact.repo, &artifact.revision[..7]),
-                "coarse-alignment" => native_alignment_descriptor().checkpoint.into(),
                 "mossformer2-16k" => speakerdesk_core::separation::MODEL.into(),
                 "redimnet2-b6" => expected_voice
                     .as_ref()
@@ -420,16 +427,15 @@ impl NativeModels {
                 if loaded.len() != 1 || !loaded[0].ok || loaded[0].model != identity {
                     return Err("Model initialization returned an unexpected identity".into());
                 }
-                if artifact.id == "cohere-nano" {
-                    alignment = Some(Arc::new(speakerdesk_core::alignment::Vocabulary::Nano));
-                } else if artifact.id == "coarse-alignment" {
-                    let tokens = std::fs::read_to_string(
-                        self.model_root.join("coarse-alignment/tokens.txt"),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    alignment = Some(Arc::new(speakerdesk_core::alignment::Vocabulary::parse(
-                        &tokens,
-                    )?));
+                if matches!(artifact.id.as_str(), "cohere-nano" | "cohere-nano-onnx") {
+                    let descriptor = if artifact.id == "cohere-nano" {
+                        &speakerdesk_core::timing_policy::NANO
+                    } else {
+                        speakerdesk_core::timing_policy::NATIVE_NANO
+                    };
+                    alignment = Some(Arc::new(speakerdesk_core::alignment::Vocabulary::Nano(
+                        descriptor,
+                    )));
                 }
                 if artifact.id == "redimnet2-b6" {
                     voice = Some(expected_voice.clone().ok_or_else(|| {
@@ -449,10 +455,7 @@ impl NativeModels {
                 Err(error) => {
                     ordinary_errors &= ordinary_error;
                     let message = format!("{}: {error}", artifact.name);
-                    if !matches!(
-                        artifact.id.as_str(),
-                        "whisper-language" | "coarse-alignment" | "redimnet2-b6"
-                    ) {
+                    if !matches!(artifact.id.as_str(), "whisper-language" | "redimnet2-b6") {
                         core_failures.push(message.clone());
                     }
                     failures.push(message);
@@ -510,23 +513,14 @@ impl NativeModels {
                     .await
                     .map_err(|e| e.to_string())?
                 {
-                    let triple = model.id == "mossformer2-3spk";
-                    let separation = triple || model.id == "mossformer2-16k";
-                    self.setup.phase(if separation {
-                        "Preparing separation weights"
-                    } else {
-                        "Preparing native timing weights"
-                    });
+                    let id = model.id.clone();
+                    self.setup.phase("Preparing separation weights");
                     let supervisor = self.supervisor.clone();
                     let cancellation = cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if triple {
-                            supervisor.prepare_three(&cancellation)
-                        } else if separation {
-                            supervisor.prepare_separation(&cancellation)
-                        } else {
-                            supervisor.prepare_alignment(&cancellation)
-                        }
+                    tokio::task::spawn_blocking(move || match id.as_str() {
+                        "mossformer2-3spk" => supervisor.prepare_three(&cancellation),
+                        "mossformer2-16k" => supervisor.prepare_separation(&cancellation),
+                        _ => Err(speakerdesk_core::error::ChildError::Unimplemented),
                     })
                     .await
                     .map_err(|e| e.to_string())?
@@ -564,21 +558,6 @@ impl NativeModels {
         self.initialize_async(app.clone(), cancel.clone(), true)
             .await?;
         Ok(())
-    }
-}
-
-fn native_alignment_descriptor() -> &'static speakerdesk_core::timing_policy::Descriptor {
-    #[cfg(windows)]
-    {
-        &speakerdesk_core::timing_policy::WINDOWS
-    }
-    #[cfg(target_os = "linux")]
-    {
-        &speakerdesk_core::timing_policy::LINUX
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        &speakerdesk_core::timing_policy::NANO
     }
 }
 
@@ -719,6 +698,39 @@ fn coreml_voice_policy() -> Option<speakerdesk_core::voice::Calibration> {
         )
         .expect("measured voice policy"),
     )
+}
+
+// A trio uses a different separator at 8 kHz. Only attach names with
+// evidence for this specific voice backend and the three-output model.
+fn native_trio_voice_policy() -> Option<speakerdesk_core::voice::separation::Policy> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        use speakerdesk_core::voice::{Calibration, separation::Policy};
+        let base = native_voice_policy()?;
+        #[cfg(target_os = "linux")]
+        let dataset = "librispeech-three-voice-linux-pilot-v1";
+        #[cfg(not(target_os = "linux"))]
+        let dataset = "librispeech-three-voice-coreml-pilot-v1";
+        Some(Policy {
+            separator_model: speakerdesk_core::separation::THREE_MODEL.into(),
+            calibration: Calibration::new(
+                base.model,
+                dataset,
+                base.threshold,
+                base.margin,
+                27,
+                29,
+                0.,
+                20. / 27.,
+                base.minimum_clips,
+            )
+            .ok()?,
+        })
+    }
 }
 
 pub(crate) fn native_separated_voice_policy() -> Option<speakerdesk_core::voice::separation::Policy>
@@ -903,7 +915,17 @@ mod voice_policy_tests {
         assert_ne!(separated.calibration.dataset_id, policy.dataset_id);
         assert_eq!((policy.genuine_trials, policy.impostor_trials), (12, 4));
         assert_eq!(policy.false_reject_rate, 1. / 12.);
-        for calibration in [&policy, &separated.calibration] {
+        let trio = native_trio_voice_policy().unwrap();
+        assert_eq!(trio.calibration.model, policy.model);
+        assert_eq!(
+            trio.separator_model,
+            speakerdesk_core::separation::THREE_MODEL
+        );
+        assert_ne!(
+            trio.calibration.dataset_id,
+            separated.calibration.dataset_id
+        );
+        for calibration in [&policy, &separated.calibration, &trio.calibration] {
             assert_eq!(calibration.threshold, 0.7264125328398843);
             assert_eq!(calibration.margin, 0.10003429964182987);
             assert_eq!(calibration.minimum_clips, 2);
@@ -1469,9 +1491,9 @@ async fn setup(State(app): State<AppState>) -> Response {
         let can_download = supported && app.native.get().is_some() && !app.admission.busy() && !app.admission.closed() && !app.admission.reserved();
         let models: Vec<_> = catalog.iter().enumerate().map(|(index, model)| json!({"id":model.id,"name":model.name,"installed":reports.get(index).is_some_and(|r| r.ok),"bytes":model.download_bytes(),"checkpoint":reports.get(index).map(|r| &r.model)})).collect();
         let remaining = catalog.iter().zip(&models).filter(|(_,row)| row["installed"] != true).map(|(model,_)| model);
-        let alignment = catalog.iter().find(|m| m.id == "coarse-alignment");
-        let timing_bytes = alignment.map_or(0, crate::setup::ModelArtifact::stored_bytes);
-        let timing_languages = native_alignment_descriptor().accuracy_languages;
+        let timing_id = catalog.iter().find(|m|matches!(m.id.as_str(), "cohere-nano" | "cohere-nano-onnx")).map(|m|m.id.as_str());
+
+        let timing_languages = speakerdesk_core::timing_policy::NATIVE_NANO.accuracy_languages;
         let timing_accuracy = if timing_languages.is_empty() { "Word times are uncalibrated estimates." } else { "Non-English word times are uncalibrated estimates." };
         let separation = catalog.iter().filter(|model|matches!(model.id.as_str(),"mossformer2-16k"|"mossformer2-3spk"));
         let separation_setup = separation.clone().any(|model|progress.models.contains(&model.id));
@@ -1487,8 +1509,8 @@ async fn setup(State(app): State<AppState>) -> Response {
             "separation":{"installed":separation_installed,"ready":app.models().separation_available() && core_ready,"bytes":separation.map(crate::setup::ModelArtifact::download_bytes).sum::<u64>(),"can_download":can_download,"active":separation_setup && busy},
             "downloaded_bytes":progress.downloaded_bytes,"required_free_bytes":catalog.iter().map(|m| m.stored_bytes()).sum::<u64>(),
             "can_download":can_download,"can_cancel":busy && app.native.get().is_some(),
-            "alignment":{"embedded":alignment.is_none(),"id":alignment.map_or("cohere-nano", |m| m.id.as_str()),"status":if busy {progress.status}else if timing {"ready"}else {"idle"},"ready":timing,"can_download":false,
-                "supported_languages":languages::LANGUAGES.iter().map(|(code,_)| *code).collect::<Vec<_>>(),"timing_accuracy_calibrated_languages":timing_languages,"total_bytes":alignment.map_or(0, crate::setup::ModelArtifact::download_bytes),"stored_bytes":timing_bytes,"required_free_bytes":timing_bytes,
+            "alignment":{"embedded":true,"id":timing_id,"status":if busy {progress.status}else if timing {"ready"}else {"idle"},"ready":timing,"can_download":false,
+                "supported_languages":languages::LANGUAGES.iter().map(|(code,_)| *code).collect::<Vec<_>>(),"timing_accuracy_calibrated_languages":timing_languages,"total_bytes":0,"stored_bytes":0,"required_free_bytes":0,
                 "message":"Supplied-text timing preserves authoritative transcript words. Use Download models below to finish setup for all local models.","phase":progress.phase,"downloaded_bytes":0},
             "voice":{"status":if voice {"ready"}else if busy {progress.status}else {"unavailable"},"enabled":enabled,"available":voice,"released":false,
                 "message":if voice {"Native voice enrollment and manual and automatic checks are available."}else if busy {crate::people_routes::VOICE_SETUP_PENDING}else {"The native voice model did not initialize. Saved voices and names are kept."}},

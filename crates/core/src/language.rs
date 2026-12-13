@@ -20,7 +20,9 @@ use crate::speech::{
 pub const RECENT_CONTEXT_SECONDS: i64 = 60;
 pub const RECENT_CONTEXT_SAMPLES: i64 = RECENT_CONTEXT_SECONDS * limits::SAMPLE_RATE as i64;
 pub const PROBE_SECONDS: f64 = 3.0;
-pub const MIN_COHERE_SAMPLES: usize = 320;
+/// One complete Nano encoder step spans eight 10 ms feature frames.
+/// Check physical speech before adding silence around a canonical cut.
+pub const MIN_COHERE_SAMPLES: usize = 8 * 160;
 pub const SHORT_CONTEXT_SAMPLES: usize = 3_200;
 pub const CANONICAL_PAD_SAMPLES: u32 = 3_200;
 pub const MIN_ASR_SECONDS: f64 = 0.75;
@@ -1518,7 +1520,7 @@ mod tests {
         assert_eq!(RECENT_CONTEXT_SECONDS, 60);
         assert_eq!(RECENT_CONTEXT_SAMPLES, 60 * 16_000);
         assert_eq!(PROBE_SECONDS, 3.0);
-        assert_eq!(MIN_COHERE_SAMPLES, 320);
+        assert_eq!(MIN_COHERE_SAMPLES, 1_280);
         assert_eq!(SHORT_CONTEXT_SAMPLES, 3_200);
         assert_eq!(CANONICAL_PAD_SAMPLES, 3_200);
         assert_eq!(TOKEN_LIMIT, 448);
@@ -2034,6 +2036,46 @@ mod tests {
     }
 
     #[test]
+    fn physical_fragments_shorter_than_one_nano_step_are_retained_without_decoding() {
+        for language in ["en", languages::AUTOMATIC] {
+            let mut rig = rig(
+                language,
+                vec![pair("en", 0.99, "de")],
+                SpeechDecision::Speech,
+                0.8,
+                None,
+                Vec::new(),
+            );
+            for n in [320, 1120, 1279] {
+                let row = rig
+                    .router
+                    .transcribe(
+                        &varying(n),
+                        16_000,
+                        &names(&["a"]),
+                        TranscribeOptions {
+                            asr_padding: (CANONICAL_PAD_SAMPLES, CANONICAL_PAD_SAMPLES),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .remove(0);
+                assert!(row.text.is_empty() && row.cohere_raw_text.is_none());
+                assert_eq!(
+                    row.audio_state,
+                    Some(AudioState::InsufficientAcousticContext)
+                );
+                assert_eq!(
+                    row.transcription_review.unwrap().reason,
+                    "insufficient_acoustic_context"
+                );
+            }
+            assert_eq!(rig.router.cohere_calls, 0);
+            assert_eq!(rig.detects.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn manual_override_skips_detection_and_marks_short_or_overlap() {
         let mut rig = rig(
             "fr",
@@ -2046,7 +2088,7 @@ mod tests {
         let short = rig
             .router
             .transcribe(
-                &varying(1_000),
+                &varying(MIN_COHERE_SAMPLES),
                 16_000,
                 &names(&["a", "b"]),
                 TranscribeOptions::default(),

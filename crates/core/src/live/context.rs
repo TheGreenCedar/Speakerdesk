@@ -61,7 +61,7 @@ impl Context {
         let mut previous_frame = -1;
         let mut previous_start = 0;
         let mut previous_end = 0;
-        if descriptor == &NANO {
+        if descriptor.functional_policy_id == NANO.functional_policy_id {
             let units = timing::raw_units(&part.text, TIMING_UNIT_POLICY_ID).ok()?;
             let words = result["words"].as_array()?;
             if units.len() != words.len() {
@@ -656,7 +656,7 @@ impl Refinement {
         "timing_accuracy_calibrated_languages":if self.english_calibrated{vec!["en"]}else{vec![]},
         "status":if complete{"aligned"}else{"partial"},"complete":complete,"words":words,
         "alignment_backend":"speakerdesk-rust-selected-context-ctc","assembly_policy":AUTHORITATIVE_POLICY});
-        if descriptor == &NANO {
+        if descriptor.functional_policy_id == NANO.functional_policy_id {
             alignment["timing_kind"] = json!("nano_word_boundary");
             alignment["alignment_backend"] = json!("speakerdesk-selected-nano-context");
             alignment
@@ -719,6 +719,42 @@ mod tests {
                     .iter()
                     .all(|word| word.start_sample.is_some())
             );
+        }
+    }
+
+    #[test]
+    fn nano_context_uses_word_boundaries_on_every_runtime() {
+        use crate::timing_policy::{NANO_LINUX, NANO_WINDOWS};
+        for provider in [&NANO, &NANO_WINDOWS, &NANO_LINUX] {
+            let text = "SpeakerName";
+            let part = TailPart {
+                request: DecodeRequest {
+                    utterance_id: "nano-edit".into(),
+                    start_sample: 0,
+                    end_sample: 16000,
+                    core_start_sample: 0,
+                    core_end_sample: 16000,
+                    machine_revision: 1,
+                    audio_revision: 1,
+                    language_epoch: 0,
+                },
+                text: text.into(),
+                complete: true,
+                alignment: Some(json!({
+                    "language":"en", "raw_text":text, "text_sha256":sha256_hex(text.as_bytes()),
+                    "audio_anchor":{"start_sample":0,"end_sample":16000},
+                    "complete":true,"status":"aligned","model_sha256":provider.model_sha256,
+                    "provider_id":provider.provider_id,"provider_identity_sha256":provider.provider_identity_sha256,
+                    "normalization_policy_id":provider.normalization, "timing_unit_policy_id":TIMING_UNIT_POLICY_ID,
+                    "frame_calibration_id":provider.functional_policy_id,"score_calibration_id":provider.functional_policy_id,
+                    "words":[{"text":text,"start_char":0,"end_char":11,"start_utf16":0,"end_utf16":11,
+                              "start_sample":0,"end_sample":12000,"status":"aligned"}]
+                })),
+            };
+            let context =
+                Context::parse(part).expect("Nano alignment has no legacy character frames");
+            assert_eq!(context.descriptor, provider);
+            assert_eq!(context.words.len(), 1);
         }
     }
 

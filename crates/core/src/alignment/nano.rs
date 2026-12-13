@@ -4,24 +4,30 @@ use super::*;
 use crate::ipc::TimedUnit;
 
 pub(super) fn align<M: Models + ?Sized>(
+    provider: &Descriptor,
     models: &M,
     pcm: &[f32],
     text: &str,
     start: i64,
     language: &str,
 ) -> Result<Value, ChildError> {
-    if text.chars().count() > 4096 || !languages::is_supported(language) {
+    // Supplied-text alignment needs no language prompt. A user can fill
+    // pending speech before Auto has identified a language.
+    if text.chars().count() > 4096
+        || (language != languages::AUTOMATIC && !languages::is_supported(language))
+    {
         return Err(ChildError::failed(
             "unsupported supplied-text timing request",
             false,
         ));
     }
     let spans = models.align_text(pcm, text)?;
-    project(&spans, pcm, text, start, language)
+    project(provider, &spans, pcm, text, start, language)
         .ok_or_else(|| ChildError::failed("Invalid Nano timing ranges", false))
 }
 
 fn project(
+    provider: &Descriptor,
     spans: &[TimedUnit],
     pcm: &[f32],
     text: &str,
@@ -65,14 +71,15 @@ fn project(
         "audio_float32_sha256":pcm_sha256(pcm),"language":language,"words":words,
         "status":if complete {"aligned"} else {"partial"},"complete":complete,
         "offset_unit":"unicode_codepoint","timing_kind":"nano_word_boundary",
-        "normalization_policy_id":NANO.normalization,"timing_unit_policy_id":TIMING_UNIT_POLICY_ID,
-        "alignment_backend":NANO.provider_id,"linguistic_word_claim":false,"non_speech_proof":false
+        "normalization_policy_id":provider.normalization,"timing_unit_policy_id":TIMING_UNIT_POLICY_ID,
+        "alignment_backend":provider.provider_id,"linguistic_word_claim":false,"non_speech_proof":false
     });
-    bind_descriptor(&mut result, &NANO);
+    bind_descriptor(&mut result, provider);
     Some(result)
 }
 
 pub(super) fn matches_input(
+    provider: &Descriptor,
     saved: &Value,
     pcm: &[f32],
     text: &str,
@@ -102,7 +109,7 @@ pub(super) fn matches_input(
         })
         .collect();
     spans
-        .and_then(|s| project(&s, pcm, text, start, language))
+        .and_then(|s| project(provider, &s, pcm, text, start, language))
         .as_ref()
         == Some(saved)
 }
@@ -124,14 +131,20 @@ mod tests {
                 samples: Some([1600, 4000]),
             },
         ];
-        let result = project(&spans, &pcm, text, 37, "en").unwrap();
+        let result = project(&NANO, &spans, &pcm, text, 37, "en").unwrap();
         assert_eq!(result["words"][1]["end_sample"], 4037);
         assert_eq!(result["timing_accuracy_calibrated_languages"], json!([]));
         assert_eq!(descriptor_for_alignment(&result), Some(&NANO));
-        assert!(matches_input(&result, &pcm, text, 37, "en"));
-        assert!(!matches_input(&result, &[0.1; 8000], text, 37, "en"));
-        assert!(!matches_input(&result, &pcm, "No! 𠀀", 37, "en"));
-        assert!(!matches_input(&result, &pcm, text, 38, "en"));
+        assert!(matches_input(&NANO, &result, &pcm, text, 37, "en"));
+        assert!(!matches_input(&NANO, &result, &[0.1; 8000], text, 37, "en"));
+        assert!(!matches_input(&NANO, &result, &pcm, "No! 𠀀", 37, "en"));
+        assert!(!matches_input(&NANO, &result, &pcm, text, 38, "en"));
+        for descriptor in [&NANO_WINDOWS, &NANO_LINUX] {
+            let timed = project(descriptor, &spans, &pcm, text, 37, "en").unwrap();
+            assert_eq!(descriptor_for_alignment(&timed), Some(descriptor));
+            assert!(matches_input(descriptor, &timed, &pcm, text, 37, "en"));
+            assert!(!matches_input(&NANO, &timed, &pcm, text, 37, "en"));
+        }
         for (utf16, samples) in [
             ([4, 5], [1600, 4000]),
             ([4, 6], [1440, 4000]),
@@ -143,12 +156,12 @@ mod tests {
                 utf16,
                 samples: Some(samples),
             };
-            assert!(project(&wrong, &pcm, text, 37, "en").is_none());
+            assert!(project(&NANO, &wrong, &pcm, text, 37, "en").is_none());
         }
         let mut partial = spans;
         partial[1].samples = None;
         assert_eq!(
-            project(&partial, &pcm, text, 37, "en").unwrap()["complete"],
+            project(&NANO, &partial, &pcm, text, 37, "en").unwrap()["complete"],
             false
         );
     }

@@ -61,7 +61,7 @@ pub fn convert_cancellable(directory: &Path, cancel: &AtomicBool) -> Result<(), 
         ));
     }
     let manifest = super::manifest::parse_manifest(MANIFEST).map_err(error)?;
-    let admission = crate::onnx_runtime::admit_source_files(directory, "coarse-alignment")?;
+    let admission = crate::onnx_runtime::admit_ctc_reference(directory, false)?;
     let mut source = admission.file("model.int8.onnx")?;
     let part = directory.join("ctc.weights.part");
     match fs::symlink_metadata(&part) {
@@ -433,8 +433,6 @@ mod tests {
     #[test]
     #[ignore = "writes CTC staging beneath the explicitly supplied private model root; no inference"]
     fn pinned_source_reconstructs_qualified_store() {
-        use crate::{dispatch::Runtime, operation::Operation};
-        use speakerdesk_core::ipc::{Request, Response};
         use windows_sys::Win32::System::{
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
             Threading::GetCurrentProcess,
@@ -449,15 +447,9 @@ mod tests {
             "prepare a fresh private copy"
         );
         let started = std::time::Instant::now();
-        let mut runtime = Runtime::new(root).unwrap();
-        assert_eq!(
-            runtime
-                .execute(Request::PrepareAlignment, &Operation::native().unwrap())
-                .unwrap(),
-            Response::Ack
-        );
+        super::convert_cancellable(&directory, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         // Independent readback admits and locks both downloaded and prepared files.
-        let admission = crate::onnx_runtime::admit_model(&directory, "coarse-alignment").unwrap();
+        let admission = crate::onnx_runtime::admit_ctc_reference(&directory, true).unwrap();
         assert!(
             File::options()
                 .write(true)

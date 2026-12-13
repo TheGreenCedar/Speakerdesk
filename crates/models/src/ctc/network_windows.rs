@@ -19,8 +19,8 @@ pub struct Network {
 
 impl Network {
     pub fn load(directory: &Path, backend: &Backend) -> Result<Self, ChildError> {
-        // Qualification and production use the same immutable artifact admission.
-        let admission = crate::onnx_runtime::admit_model(directory, "coarse-alignment")?;
+        // The original qualification stays pinned independently of current downloads.
+        let admission = crate::onnx_runtime::admit_ctc_reference(directory, true)?;
         let directory = admission.directory();
         Ok(Self {
             graph: backend.load(&directory.join("ctc-mha.onnx"))?,

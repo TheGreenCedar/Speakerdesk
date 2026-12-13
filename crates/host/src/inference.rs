@@ -101,10 +101,6 @@ impl InferenceSupervisor {
         ack(self.call(Some(Request::PrepareThreeVoices), cancellation.clone())?)
     }
 
-    pub fn prepare_alignment(&self, cancellation: &CancellationToken) -> Result<(), ChildError> {
-        ack(self.call(Some(Request::PrepareAlignment), cancellation.clone())?)
-    }
-
     fn call(
         &self,
         request: Option<Request>,

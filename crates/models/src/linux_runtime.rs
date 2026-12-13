@@ -40,7 +40,8 @@ fn snapshot_directory(
                 item.is_ok_and(|item| {
                     item.file_type().is_ok_and(|kind| kind.is_file())
                         && item.file_name().to_str().is_some_and(|name| {
-                            matches!(name, MARKER | vulkan::GENERATED) || files.contains_key(name)
+                            matches!(name, MARKER | vulkan::GENERATED | "voice-vulkan.onnx")
+                                || files.contains_key(name)
                         })
                 })
             })
@@ -100,6 +101,19 @@ impl Backend {
         self.session(path, GraphOptimizationLevel::Level3, false, false)
     }
 
+    pub(crate) fn accelerated_voice(
+        &self,
+        admission: &ModelAdmission,
+        reference: &mut Session,
+    ) -> Option<Session> {
+        if std::env::var("SPEAKERDESK_LINUX_CPU").as_deref() == Ok("1") {
+            return None;
+        }
+        vulkan::recognition(self, admission, reference)
+            .map_err(|cause| eprintln!("Using CPU voice recognition: {cause}"))
+            .ok()
+    }
+
     pub(crate) fn accelerated_speakers(&self, admission: &ModelAdmission) -> Option<Session> {
         if std::env::var("SPEAKERDESK_LINUX_CPU").as_deref() == Ok("1") {
             return None;
@@ -109,14 +123,18 @@ impl Backend {
             .ok()
     }
 
-    pub(crate) fn accelerated_encoder(&self, admission: &ModelAdmission) -> Option<Session> {
+    pub(crate) fn accelerated_speech(
+        &self,
+        admission: &ModelAdmission,
+        name: &str,
+    ) -> Option<Session> {
         if std::env::var("SPEAKERDESK_LINUX_CPU").as_deref() == Ok("1") {
             return None;
         }
-        match vulkan::load(&self.environment, admission) {
+        match vulkan::load(&self.environment, admission, name) {
             Ok(session) => Some(session),
             Err(cause) => {
-                eprintln!("Using CPU speech encoder: {cause}");
+                eprintln!("Using CPU for {name}: {cause}");
                 None
             }
         }
@@ -127,19 +145,8 @@ impl Backend {
         admission: &ModelAdmission,
         graph: &str,
     ) -> Result<Session, ChildError> {
-        if !matches!(graph, "encoder" | "decoder-init" | "decoder-step") {
-            return Err(error("Unknown Cohere graph"));
-        }
         let path = admission.directory().join(format!("{graph}.onnx"));
-        // The decoder revisits identical compressed matrices on every token.
-        // Let ORT fold their affine reconstruction once per resident session.
-        // Keep the much larger encoder packed to bound setup memory.
-        self.session(
-            &path,
-            GraphOptimizationLevel::Level3,
-            true,
-            graph != "encoder",
-        )
+        self.session(&path, GraphOptimizationLevel::Level3, true, true)
     }
 
     fn session(

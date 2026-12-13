@@ -1,11 +1,11 @@
 //! Bounded simulated-room DSP diagnostic, not speaker/headset acoustic qualification.
 //! No playback, recording, ASR, learned room, lag search or fitted output gain.
-//! Run the same frozen test on both platforms, with a fresh output directory:
+//! Run the same frozen test on each platform, with a fresh output directory:
 //! SPEAKERDESK_TEST_ECHO=/absolute/native/library \
 //! SPEAKERDESK_ECHO_QUALITY_FIXTURES=/private/voice-ordinary-v1 \
 //! SPEAKERDESK_ECHO_QUALITY_OUTPUT=/private/fresh-echo-quality \
 //! cargo test --locked -p speakerdesk-host --test echo_quality -- --ignored --nocapture
-#![cfg(any(target_os = "macos", windows))]
+#![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

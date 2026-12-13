@@ -317,22 +317,17 @@ impl Drop for EchoMixer {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod tests {
     use super::*;
 
     fn native_library() -> std::path::PathBuf {
-        let name = if cfg!(windows) {
-            "speakerdesk_echo.dll"
-        } else {
-            "libspeakerdesk_echo.dylib"
-        };
         std::env::var_os("SPEAKERDESK_TEST_ECHO")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../desktop/capture/echo")
-                    .join(name)
+                    .join(libloading::library_filename("speakerdesk_echo"))
             })
     }
 

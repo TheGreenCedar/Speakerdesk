@@ -19,8 +19,8 @@ Storage defaults to the app data directory (`SPEAKERDESK_HOME` overrides); `SPEA
 
 - `speakerdesk-core`: domain types and product rules, with no I/O to models or Metal. Holds the document, edit, import, live, language, speech, timing/alignment, review, export, people and voice rules, plus the store, IPC payloads, `messages` and `security`.
 - `speakerdesk-host`: the axum process. It runs routes, the inference supervisor (`inference.rs`), capture transport/writer/processing, admission, setup and workers. The `fixtures` feature builds `speakerdesk-dev` and `inference-fixture` for tests.
-- `speakerdesk-models`: the inference child. On macOS it runs Silero, Nemotron (Sortformer), Cohere Transcribe 2 Nano with word timing, Whisper language scoring and MossFormer separation with mlx-rs, and ReDimNet through Core ML. Windows native model adapters sit beside their Mac counterparts and use the pinned Windows ML/ONNX Runtime distribution with DirectML through the same dispatcher and IPC server. Linux x86-64 uses the same seven ONNX models as Windows, with a distinct ONNX Runtime 1.27.0 CPU backend and optional Vulkan acceleration. Three-voice separation uses MLX on macOS and Candle on CPU on Windows and Linux. [Windows qualification](../experiments/windows/README.md) records platform evidence and remaining limits.
-- `speakerdesk-echo`: buffering and reference clock for the pinned native WebRTC AEC3 + LocalVQE CPU library (`desktop/capture/echo`, built by `scripts/setup_echo.py`).
+- `speakerdesk-models`: the inference child. On macOS it runs Silero, Nemotron (Sortformer), Cohere Transcribe 2 Nano with word timing, Whisper language scoring and MossFormer separation with mlx-rs, and ReDimNet through Core ML. Windows native model adapters sit beside their Mac counterparts and use the pinned Windows ML/ONNX Runtime distribution with DirectML through the same dispatcher and IPC server. Linux x86-64 uses the same ONNX catalog as Windows, with a distinct ONNX Runtime 1.27.0 CPU backend and optional Vulkan acceleration. Three-voice separation uses MLX on macOS. Windows and Linux can run its 24 main blocks with Vulkan. The input and output stages use Candle on CPU, which can also run the blocks if acceleration fails. [Windows qualification](../experiments/windows/README.md) records platform evidence and remaining limits.
+- `speakerdesk-echo`: buffering and reference clock for the pinned native WebRTC AEC3 + LocalVQE CPU library (`desktop/capture/echo`, built by `scripts/setup_echo.py`). Each 16 ms block reuses the native worker pool. Apple builds use Accelerate for dense matrix products. This runs inside capture, independently of the speech model worker.
 - `xtask`: bundle verification, Python-sidecar checks and the native model comparison probe (`cargo xtask --help`).
 
 The editor frontend lives in `speakerdesk/static/` and `speakerdesk/templates/` and is embedded into the host with `rust-embed`. The JSON files under `speakerdesk/` are model and voice policy metadata. There is no Python at runtime.
@@ -32,8 +32,7 @@ The editor frontend lives in `speakerdesk/static/` and `speakerdesk/templates/` 
 - The parent owns cancellation and the child's lifecycle. Control stays responsive while inference runs. Termination is a bounded fallback, followed by reaping and generation invalidation, so old session handles cannot survive a restart.
 - Offline diarization uses the same open/feed/close sessions as live capture. The child never reads files and has no whole-recording request.
 - Diarization turns use absolute sample coordinates.
-- On macOS the child owns both Nano tokenizers. `AlignText` supplies the original transcript and crop. `TimedText` returns only UTF-16 and sample ranges. Core validates every range against the original text and crop, leaves missing evidence unresolved and matches adjacent windows by exact shared words and time. Setup verifies one Nano checkpoint for both operations.
-- On Windows and Linux, CTC scores carry audio length, valid frame count, frame hop/origin, explicit column IDs, model identity and vocabulary digest. Core owns the supplied-text alignment; model output never replaces Cohere's transcript text.
+- All three platforms use Nano’s acoustic timing heads. The child aligns supplied text against unpadded audio and returns offsets into the original text and recording. Core validates those offsets. An alignment request cannot replace user text. On a saved correction, the serial worker reads the exact retained input or separated channel. It attaches timing only if the words, source, language and operation still match. This metadata does not advance the editor revision. It cannot change protected speakers. Corrections made during capture are timed after Stop. Recording, dictation and setup interrupt background timing. Dictation and setup reserve the child before waiting for the cancelled request to release it. The worker then resumes from the latest saved document. After automatic separation or a manual retry, the same worker reads back the isolated channel files and publishes their word times in one batch. This keeps timing changes out of the snapshots used for speaker matching. Legacy CTC timing metadata stays readable. The old graph pins in `ctc/windows-reference.json` are for reproducing historical qualification only.
 - `timing_policy.rs` binds each known score model to its provider and qualification. Alignment, continuation and export validate that same tuple. No current provider inherits the older English calibration. Existing recordings keep their original timing identities.
 - Numerical comparisons must identify the native MLX runtime and Metal library, not just the MLX version. The build pins the macOS 15 MLX 0.32.2 archive in `scripts/fetch_mlx_runtime.sh`, and `vendor/mlx-sys` patches the build to link it (see `vendor/mlx-sys/SPEAKERDESK.md`).
 
@@ -50,8 +49,8 @@ On Linux, `models/src/linux_runtime.rs` loads the pinned runtime through the
 verified file descriptor. Model sessions use private, verified snapshots
 beside the model folders. The loader prefers reflinks, falls back to copies
 and reclaims known abandoned snapshots after acquiring their locks. Linux
-has its own CTC identity. ReDimNet initializes without enabling saved-voice
-matching, which requires an approved calibration for the runtime.
+uses its own Nano timing identity and calibrated ReDimNet voice profiles.
+Stored profiles from another model remain intact and ineligible.
 
 ### Inference performance
 
@@ -60,20 +59,25 @@ On Apple Silicon, MLX uses Metal and Core ML selects CPU or GPU for voice
 embeddings. Windows requests a high-performance DirectML GPU. If a graph
 cannot load or fails placement checks, it tries hardware adapters by their
 original DXGI indices, skipping software adapters. Each attempt starts with a
-fresh session. A foreign runtime stops the search. Cohere still requires
-DirectML for all numerical operations. CPU workers sleep between tasks.
+fresh session. A foreign runtime stops the search. For Nano the loader compares runtime placement with the pinned graphs.
+Nano matrix products and convolutions must use DirectML. Other operators can use the CPU. Before reporting setup ready on Windows, the child runs one second of synthetic audio through the encoder, checks both timing outputs and exercises the decoder for up to two steps. For other ONNX sessions the loader reports actual assigned node counts separately, including CPU matrix products and convolutions. A successful load alone does not measure GPU time. CPU workers sleep between tasks.
 
-On Linux, the Cohere speech encoder can send 433 matrix multiplications to
-Vulkan. The Nemotron speaker tracker can run its 31 encoder blocks in one
-Vulkan submission. Its frontend, masks, final layers and cache updates stay
-on CPU, along with Cohere decoding and the other models.
+On Linux, the Nano encoder has 243 quantized matrix products and its decoder
+has 45. The encoder produces both speech and timing scores. The Nemotron
+speaker tracker can run its 31 encoder blocks in one Vulkan submission.
+Its frontend, masks, final layers and cache updates stay on CPU.
+ReDimNet compares a probe against the original voice model before using
+Vulkan. The two-voice separator can use Vulkan for its main blocks too.
+A single saved separation pass reuses a clean solo embedding only for the
+same reference audio digest, model and recognition preference generation.
+It checks each new separated voice afresh and drops the vectors at the end.
 
 For each graph independently, the loader tries hardware Vulkan adapters with
 compute support, preferring discrete GPUs. Speech needs five storage buffers
 per shader stage and speaker tracking needs six. It checks output length, finite
 values and reference points from synthetic input against known CPU results.
 If no device passes or execution fails, that model falls back to CPU.
-Cohere checks each crop’s shape, mask and finite values before decoding.
+Cohere checks crop and tensor shapes and finite values before decoding.
 Nemotron retries the same block before advancing the streaming cache.
 `SPEAKERDESK_LINUX_CPU=1` forces CPU execution. The CPU uses up to eight
 threads for Whisper and Nemotron.
@@ -169,7 +173,7 @@ the start of a requested accuracy operation; reads and exports remain passive.
 
 A failed speaker model can leave a usable import. The first checkpoint always has at least an unassigned track. The speaker-only retry checks the operation and revision before applying observations. It neither transcribes the audio again nor takes a name from a manually added track.
 
-On all three platforms, seven or more observed channels can trigger a second, windowed pass. It compares eligible solo samples across 20-second sections with up to four seconds of context per side. A replacement needs 9–32 tracks with repeated observations and no simultaneous reuse. Insufficient evidence retains the original pass. Transient voice vectors never become profiles. For eligible saved meetings the same comparison runs after Ready and publishes only to an unchanged snapshot. Live name checks retain source coordinates for a later contradiction within that operation.
+On all three platforms, seven or more observed channels can trigger a second, windowed pass. It compares eligible solo samples across 20-second sections with up to four seconds of context per side. A replacement supports at most 32 tracks. At least nine must have two independent observations each. Identified speech must cover more than half the observed speaker time, with no simultaneous reuse. Brief unmatched stretches remain unassigned. One unconfirmed visitor no longer discards all the confirmed returns. Insufficient evidence retains the original pass. Transient voice vectors never become profiles. For eligible saved meetings the same comparison runs after Ready and publishes only to an unchanged snapshot. Live name checks retain source coordinates for a later contradiction within that operation.
 
 ## Refinement and publication
 
@@ -227,12 +231,17 @@ The serial recording worker checks observed solo speech while the live draft is 
 1. Reconcile anonymous tracks per input. The crowded-room pass links repeated solo appearances across 20-second windows. For two to six tracks, `live::aliases` can merge a mutually consistent pair using independent solo clips across the meeting. This requires recognition to be on. Tracks observed together cannot merge. Temporary comparisons never enter the saved voice library.
 2. `refinement::turns` partitions unchanged mixed passages on the original sample clock. Reuse verified words, or decode bounded source crops and require complete agreement in order. Keep the parent in revision history. Publish a complete group or leave its parent alone. Saved voice checks then use the updated meeting.
 3. `separation::finish_meeting` processes eligible overlaps serially. Simultaneous activity selects the two-output 16 kHz or three-output 8 kHz MossFormer2 model. The latter resamples back to the 16 kHz source clock. Each channel gets its own transcript and speech ranges. Imports and manual retries use the same publication path.
-4. `separation_identity::automatic` checks distinct speech, transcript coverage and timing. A verified pair can also use two independent matches to original meeting tracks. Otherwise usable tracks can stand on their own without a name. Recheck the operation, source and edit state at publication. Commit all rows with their original in one transaction or keep the original and remove the unused clips. The editor never has to accept a new proposal.
-5. Pairs can use compatible, consented profiles if recognition is enabled. Trios stay unnamed. Generated estimates cannot enroll a person. Undo restores an unchanged group, including its original timeline, before revision history can restore an entire split passage. Older pending estimates are readable for cleanup.
+4. `separation_identity::automatic` checks distinct speech, transcript coverage and timing. The combined channels must have at least as many words as the original. With a verified, timed overlap, a strict majority of the mixed words must remain. Otherwise two thirds must remain. Every attributed solo turn must survive in order on a single channel. A verified pair can also use two independent matches to original meeting tracks. Otherwise usable tracks can stand on their own without a name. Recheck the operation, source and edit state at publication. Commit all rows with their original in one transaction or keep the original and remove the unused clips. The editor never has to accept a new proposal.
+5. Pairs and trios can use compatible, consented profiles if recognition is enabled and the specific separator and voice backend have a measured policy. The Windows three-output path has no such policy. Reuse solo voice measurements only within the pass, with the same model, source, clip bounds and audio digest. Generated estimates cannot enroll a person. Undo restores an unchanged group, including its original timeline, before revision history can restore an entire split passage. Older pending estimates are readable for cleanup.
 
 ## Capture
 
 The helper streams PCM and events to the host (`host/src/capture/`). Apple voice-processing input is used when the route qualifies. Raw dual-source capture and Windows microphone-only capture run the bundled multichannel AEC3 linear stage and LocalVQE v1.2 AEC/noise model on one writer thread. Original selected tracks flush before DSP, and only completed clean/mixed output advances the inference endpoint. The required 5,173,088-byte GGUF ships beside the one native library on both platforms; it is verified before parsing, has no runtime download, and is not a user setting. This development branch caps LocalVQE at two workers on Apple Silicon and on Windows or Linux x86-64 CPUs with AVX2, four elsewhere. AGC and the optional hard gate remain off. Noise suppression also runs without detected echo. ABI 6 owns both native histories: the mixer removes the fixed 64-sample linear prefix, pairs its output with the original mono projection of the same clock-corrected stereo reference, frames 256-sample enhancement calls, then removes the learned 256-sample prefix (320 samples / 20 ms total coordinate delay). On Pause/Stop it supplies zero microphone and reference beyond EOF, passes continued linear drain through enhancement, publishes exactly the original sample count paired with system audio, and resets both histories. Framing adds bounded scheduling delay beyond that fixed coordinate delay. Resume requires a fresh producer observation that matches the original route and formats. Physical device restart is a hardware test gate; replay tests cover the protocol.
+
+The 16 ms enhancement loop stays on the CPU. On Apple Silicon a single
+worker calls Accelerate. In a 625-frame replay, experimental Metal and
+Vulkan paths both missed the first frame deadline. Steady throughput alone
+does not protect the start of a recording.
 
 On Windows and Linux x86-64, LocalVQE checks AVX2 support at runtime. On capable CPUs
 it uses two workers and supplies an ordered float32 matrix product through
@@ -265,7 +274,7 @@ the interruption even when playback repair succeeds.
 
 ## Model installation
 
-The parent owns installation (`host/src/setup.rs`, Mac pins in `host/src/model-artifacts.json` and `host/src/separation-artifact.json`, Windows and Linux pins shared with native loading in `models/src/windows-model-artifacts.json`, shared three-voice pin in `host/src/three-voice-artifact.json`). It holds an fs4 installer lock and an exclusive setup admission lease. Downloads are pinned and hash-checked. On macOS, Nano supplies timing directly and only the separation weights need local preparation. Windows and Linux use a separate timing model. All three platforms convert the pinned three-voice weights to safetensors locally. Linux replaces model directories using renameat2 with RENAME_EXCHANGE. The child prepares weights only in each model's fixed private staging path. Publication is atomic and is followed by a parent-controlled child restart. Readiness comes from initializing the activated model identities. The installer never enrolls voices and never holds a SQLite transaction during I/O.
+The parent owns installation (`host/src/setup.rs`, Mac pins in `host/src/model-artifacts.json` and `host/src/separation-artifact.json`, Windows and Linux pins shared with native loading in `models/src/windows-model-artifacts.json`, shared three-voice pin in `host/src/three-voice-artifact.json`). It holds an fs4 installer lock and an exclusive setup admission lease. Downloads are pinned and hash-checked. Nano supplies timing directly. Only the separation weights need local preparation. All three platforms convert the pinned three-voice weights to safetensors locally. Linux replaces model directories using renameat2 with RENAME_EXCHANGE. The child prepares weights only in each model's fixed private staging path. Publication is atomic and is followed by a parent-controlled child restart. Readiness comes from initializing the activated model identities. The installer never enrolls voices and never holds a SQLite transaction during I/O.
 
 One required catalog includes overlapping voice separation on all platforms.
 The explicit model setup operation installs missing or invalid artifacts, reuses
