@@ -39,7 +39,7 @@ From the checkout root, use a new app folder without spaces. Both staging and la
 
 ```bash
 bash scripts/build_linux.sh
-app="$HOME/.local/opt/speakerdesk-fedora-0.8.1"
+app="$HOME/.local/opt/speakerdesk-fedora-0.8.2"
 mkdir -p "$HOME/.local/opt"
 bash scripts/stage_linux.sh "$app"
 bash scripts/register_linux.sh "$app"

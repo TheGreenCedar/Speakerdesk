@@ -47,9 +47,9 @@ Choose from five palettes in **Settings → Appearance**. Each works in light mo
 
 ## Setup and upgrades
 
-Upgrading a fully set-up 0.8.0 installation adds a three-voice model. Choose **Download models** in **Settings** for about 225 MB of downloads and 449 MB of additional disk space. Your existing model files stay in place.
+On Windows, upgrading from 0.8.1 replaces the speech and word timing models with Cohere Transcribe 2 Nano. Choose **Download models** in **Settings** for a 547 MB download. Existing model files stay on disk. A fully set-up Mac already has Nano.
 
-This checkout uses Cohere Transcribe 2 Nano for speech and word timing. A fresh setup downloads about 1.67 GB on Apple Silicon with macOS 15 or later and 1.53 GB on Windows x64 or [Linux x86-64](docs/linux.md). Auto uses Whisper tiny to detect language changes and unsupported speech. Allow extra space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
+A fresh setup downloads about 1.67 GB on Apple Silicon with macOS 15 or later and 1.53 GB on Windows x64 or [Linux x86-64](docs/linux.md). Auto uses Whisper tiny to detect language changes and unsupported speech. Allow extra space for prepared files and recordings. See the [download page](https://rootandruntime.com/software/speakerdesk) for features and versions available on each platform.
 
 ## Development
 
