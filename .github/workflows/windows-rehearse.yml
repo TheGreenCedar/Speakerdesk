@@ -1,0 +1,133 @@
+name: Rehearse Windows packaging without credentials
+on:
+  push:
+    branches: [codex/windows-cloud-build-083]
+    paths: [.github/workflows/windows-rehearse.yml]
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.repository_id == '1406057260' && github.run_attempt == 1 && github.repository == 'TheGreenCedar/Speakerdesk' && github.actor == 'TheGreenCedar'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      SOURCE_SHA: fa6dd0ae71a7221ccd682d80da4e793ea4615b0f
+      CARGO_BUILD_JOBS: "3"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.99.0
+      - name: Check the reviewed main source, tree and model inventory
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne '5a605f0ac7943241b721b1740cd97f1e8961576f' -or (git status --porcelain)) { throw 'Wrong checkout' }
+          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.3') { throw 'Version changed' }
+          $models = @(Get-Content crates/models/src/windows-model-artifacts.json -Raw | ConvertFrom-Json | ForEach-Object { $_ })
+          $models += Get-Content crates/host/src/three-voice-artifact.json -Raw | ConvertFrom-Json
+          if (($models.id -join ',') -cne 'silero-speech,nemotron,cohere-nano-onnx,whisper-language,redimnet2-b6,mossformer2-16k,mossformer2-3spk') { throw 'Expected seven setup models' }
+      - name: Prepare pinned WebView2 bootstrapper
+        run: |
+          $pin = (Get-Content scripts/windows-signing.json -Raw | ConvertFrom-Json).webview2_bootstrapper
+          $dir = Join-Path $env:LOCALAPPDATA tauri
+          New-Item $dir -ItemType Directory -Force | Out-Null
+          $webview = Join-Path $dir MicrosoftEdgeWebview2Setup.exe
+          Invoke-WebRequest -Uri $pin.resolved_url -OutFile $webview
+          if ((Get-Item $webview).Length -ne $pin.bytes -or (Get-FileHash $webview).Hash -ne $pin.sha256) { throw 'WebView2 pin mismatch' }
+      - name: Prepare the pinned Azure signing tools
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA -or (git status --porcelain)) { throw 'Source mismatch' }
+          ./scripts/windows_signing.ps1 -Action PrepareTools -Tools "$env:RUNNER_TEMP\tools-sd"
+          ./scripts/windows_signing.ps1 -Action PrepareMetadata -Path "$env:RUNNER_TEMP\metadata.json" -Endpoint https://eus.codesigning.azure.net -Account thegreencedar-signing -Profile public-release -Correlation "speakerdesk-$env:SOURCE_SHA"
+          ./scripts/windows_signing.ps1 -Action Check -Tools "$env:RUNNER_TEMP\tools-sd" -Metadata "$env:RUNNER_TEMP\metadata.json" | Out-Null
+      - name: Build unsigned test installer
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./scripts/build_windows.ps1 -OutputDirectory "$env:RUNNER_TEMP\unsigned"
+      - name: Check installer and installed payloads in the disposable runner
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP unsigned
+          $m = Get-Content "$out\artifact-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.3' -or $m.public_ready -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected package identity' }
+          $file = Join-Path $out $m.installer.name
+          if ((Get-FileHash $file).Hash -ne $m.installer.sha256) { throw 'Unexpected installer digest' }
+          $proc = Start-Process -FilePath $file -ArgumentList '/S', '/CurrentUser', '/NS' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
+          $key = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Speakerdesk'
+          $dest = $key.InstallLocation.Trim('"')
+          if (!$dest.StartsWith("$env:LOCALAPPDATA\", [StringComparison]::OrdinalIgnoreCase) -or $key.DisplayVersion -ne $m.version -or $key.CurrentUser -ne '1') { throw 'Invalid per-user installation' }
+          foreach ($item in $m.installed_payloads.psobject.Properties) {
+            if ((Get-FileHash (Join-Path $dest $item.Name)).Hash -ne $item.Value) { throw "Installed file mismatch $($item.Name)" }
+          }
+          $info = & "$dest\speakerdesk-capture.exe" --describe | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $info.capture_started -ne $false -or $info.type -ne 'helper_check') { throw 'Unexpected helper status' }
+          Write-Output "Unsigned test installer verified $($m.installer.sha256), $(@($m.installed_payloads.psobject.Properties).Count) installed hashes matched"
+      - name: Observe all packaging hooks without signing or cloud authentication
+        shell: powershell
+        run: |
+          # Tauri invokes powershell.exe. Use its native module path for all hook processes.
+          powershell.exe -NoProfile -Command "Get-Command Get-FileHash,Get-AuthenticodeSignature -ErrorAction Stop | Select-Object Name,Source"
+          if ($LASTEXITCODE -ne 0) { throw 'Required Windows PowerShell commands unavailable' }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $stage = "$PWD\.cache\windows-bundle"
+          $scratch = "$PWD\.cache\windows-signing\$([guid]::NewGuid().ToString('N'))"
+          $bin = "$PWD\target\windows\x86_64-pc-windows-msvc\release"
+          $env:SPEAKERDESK_SIGNING_TOOLS = "$env:RUNNER_TEMP\tools-sd"
+          $env:SPEAKERDESK_SIGNING_METADATA = "$env:RUNNER_TEMP\metadata.json"
+          $env:SPEAKERDESK_SIGNING_PYTHON = (Get-Command python).Source
+          $env:SPEAKERDESK_SIGNING_STAGE = $stage
+          $env:SPEAKERDESK_SIGNING_TARGET = $bin
+          $env:SPEAKERDESK_SIGNING_TEMP = "$scratch\temp"
+          $env:SPEAKERDESK_SIGNING_RECEIPTS = $scratch
+          $env:SPEAKERDESK_SIGNING_VERSION = '0.8.3'
+          $env:CARGO_TARGET_DIR = "$PWD\target\windows"
+          New-Item "$scratch\temp" -ItemType Directory -Force | Out-Null
+          $script = Get-Content scripts/windows_signing.ps1 -Raw
+          $probe = $script.Substring(0,$script.IndexOf('if($classification.disposition'))
+          $probe += @'
+          if ($classification.disposition -eq 'owned_signed' -and $authenticode.Status -ne 'NotSigned') { throw 'Expected unsigned input' }
+          $receipt = Join-Path $env:SPEAKERDESK_SIGNING_RECEIPTS ($classification.role+'.json')
+          if (Test-Path $receipt) {
+            if ((Get-Content $receipt -Raw | ConvertFrom-Json).sha256 -ne $before) { throw 'Rehearsal input changed' }
+          } else { Write-FreshJson $receipt @{role=$classification.role;sha256=$before;rehearsal=$true} }
+          '@
+          if ($probe.Contains('signtool sign ')) { throw 'No signing permitted' }
+          $signer = "$PWD\scripts\probe.ps1"
+          Set-Content $signer $probe -Encoding ascii
+          $hook = @{bundle=@{windows=@{signCommand=@{cmd='powershell.exe';args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$signer,'-Action','Sign','-Path','%1')}}}}
+          [IO.File]::WriteAllText("$scratch\rehearse.json", ($hook | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
+          & $signer -Action Sign -Path "$stage\speakerdesk-capture.exe"
+          & $signer -Action Sign -Path "$stage\speakerdesk_echo.dll"
+          Push-Location desktop
+          npm.cmd ci
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependencies failed' }
+          node node_modules/@tauri-apps/cli/tauri.js icon src-tauri/icons/icon.png --output "$stage\icons"
+          if ($LASTEXITCODE -ne 0) { throw 'Icon preparation failed' }
+          $env:TEMP = $env:TMP = "$scratch\temp"
+          node node_modules/@tauri-apps/cli/tauri.js bundle --target x86_64-pc-windows-msvc --bundles nsis --config "$scratch\rehearse.json" -vv
+          if ($LASTEXITCODE -ne 0) { throw 'Rehearsal bundle failed' }
+          Pop-Location
+          ./scripts/windows_signing.ps1 -Action VerifyPackage -Path "$bin\nsis\x64\installer.nsi"
+          foreach ($role in 'app','capture','echo','uninstaller','installer') {
+            if ((Get-Content "$scratch\$role.json" -Raw | ConvertFrom-Json).rehearsal -ne $true) { throw 'Rehearsal incomplete' }
+            Write-Output "Observed $role without signing"
+          }
+          openssl version
