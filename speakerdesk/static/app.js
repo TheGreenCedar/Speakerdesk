@@ -1080,7 +1080,10 @@ function refreshPassageSeparation(card,segment) {
   if(panel && !panel.contains(document.activeElement))renderPassageSeparation(panel,segment);
 }
 function renderPassageSeparation(panel,segment) {
-  const signature=JSON.stringify([segment,selected.status,selected.passage_separation,selected.passage_retry,selected.separation_error,selected.separation_error_segment_id,setupState?.separation]);
+  // A setup refresh must not replace an audio element while it plays.
+  const signature=segment.separation
+    ? JSON.stringify([segment.separation,segment.start,segment.end,isLive()])
+    : JSON.stringify([segment,selected.status,selected.passage_separation,selected.passage_retry,selected.separation_error,selected.separation_error_segment_id,setupState?.separation]);
   if(panel.dataset.signature===signature)return;
   panel.dataset.signature=signature;panel.replaceChildren();
   if(isLive())return;
