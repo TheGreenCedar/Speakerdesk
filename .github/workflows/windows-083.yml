@@ -1,0 +1,17 @@
+name: Speakerdesk 0.8.3 Windows signing
+on:
+  push:
+    branches: [codex/windows-cloud-build-083]
+    paths: [.github/workflows/windows-083.yml]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  release:
+    if: github.event.before == '3d4e22b839c7c680e4052f1dc8a09df9869cd5b7' && github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
+    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@3d4e22b839c7c680e4052f1dc8a09df9869cd5b7
+    secrets:
+      SD_CLIENT: ${{ secrets.SD_CLIENT }}
+      SD_TENANT: ${{ secrets.SD_TENANT }}
+      SD_SUBSCRIPTION: ${{ secrets.SD_SUBSCRIPTION }}
+# Match the immutable repository and owner IDs in the GitHub subject.
