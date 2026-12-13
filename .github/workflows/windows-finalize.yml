@@ -2,7 +2,7 @@ name: Verify and install Speakerdesk 0.8.1
 on:
   push:
     branches: [codex/windows-cloud-build-081]
-    paths: [.github/workflows/windows-finalize.yml]
+    paths: [.github/workflows/windows-finalize.yml, '.github/installed-qa/**']
 permissions:
   contents: read
   actions: read

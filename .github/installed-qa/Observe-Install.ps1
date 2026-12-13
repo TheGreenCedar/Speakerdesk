@@ -137,7 +137,15 @@ function Find-Control([string]$Text,[switch]$ByName,[switch]$Prefix) {
 }
 function Invoke-Button($Control) {
     if (!$Control.Current.IsEnabled) { throw 'Control is disabled.' }
-    $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # WebView2 exposes buttons with aria-expanded as expandable controls.
+    $pattern = $null
+    if ($Control.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {
+        $pattern.Invoke()
+    } elseif ($Control.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pattern)) {
+        if ($pattern.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Collapsed) {
+            $pattern.Expand()
+        } else { throw 'Expected collapsed control before opening it.' }
+    } else { throw "Unsupported action on $($Control.Current.AutomationId): $($Control.GetSupportedPatterns().ProgrammaticName -join ', ')" }
 }
 function Get-ValuePattern($Control) {
     return $Control.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
