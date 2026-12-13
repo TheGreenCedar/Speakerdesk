@@ -42,8 +42,9 @@ use crate::timing::{self, ReadingRow, ReadingTurn, TimedWord};
 pub const RATE: i64 = limits::SAMPLE_RATE as i64;
 /// Largest single canonical decode, in samples (`24.5 * RATE`).
 pub const MAX_DECODE_SAMPLES: i64 = 392_000;
-/// Silence that seals an open utterance.
+/// Silence that seals an open utterance unless the same voice resumes.
 pub const SILENCE_SAMPLES: i64 = 8_000;
+const TURN_GAP_SAMPLES: i64 = (crate::import::TURN_GAP_SECONDS * RATE as f64) as i64;
 /// Left context retained before the first speech sample.
 pub const UTTERANCE_CONTEXT_SAMPLES: i64 = 3_200;
 /// Declared capture inputs. Local diarization slots stay inside 32 ids each.
@@ -360,6 +361,31 @@ pub struct UtteranceBook {
     retired_end: i64,
 }
 
+// Speaker activity can stop before the last syllable and resume after the next.
+// Only bridge a pause with a single, matching voice on both sides.
+pub(crate) fn same_voice_across_pause(turns: &[Turn], left: i64, right: i64) -> bool {
+    if right - left >= TURN_GAP_SAMPLES {
+        return false;
+    }
+    let mut speaker = None;
+    let mut before = false;
+    let mut after = false;
+    for turn in turns {
+        let start = round_samples(turn.start);
+        let end = round_samples(turn.end);
+        if end <= left - SILENCE_SAMPLES || start >= right + SILENCE_SAMPLES {
+            continue;
+        }
+        if speaker.is_some_and(|name| name != turn.speaker) {
+            return false;
+        }
+        speaker = Some(turn.speaker.as_str());
+        before |= start < left;
+        after |= end > right;
+    }
+    before && after
+}
+
 impl UtteranceBook {
     pub fn new(job_id: impl Into<String>) -> Result<Self, LiveError> {
         let job_id = job_id.into();
@@ -434,6 +460,35 @@ impl UtteranceBook {
     }
 
     pub fn observe(&mut self, evidence: &Admission) -> Result<(), LiveError> {
+        self.observe_with_turns(evidence, &[])
+    }
+
+    // At a possible continuation, wait for the same amount of speaker evidence
+    // on both sides. Otherwise feed packet sizes can change where we cut.
+    fn pending_onset(&self, evidence: &Admission) -> Option<i64> {
+        let mut left = self
+            .active
+            .as_ref()
+            .map(|id| self.rows[id].last_speech_sample);
+        for region in &evidence.speech_regions {
+            let onset = region.start_sample;
+            if evidence.end_sample - onset < SILENCE_SAMPLES
+                && left.is_some_and(|last| {
+                    (SILENCE_SAMPLES..TURN_GAP_SAMPLES).contains(&(onset - last))
+                })
+            {
+                return Some(onset);
+            }
+            left = Some(region.end_sample);
+        }
+        None
+    }
+
+    fn observe_with_turns(
+        &mut self,
+        evidence: &Admission,
+        turns: &[Turn],
+    ) -> Result<(), LiveError> {
         let start = evidence.start_sample;
         let end = evidence.end_sample;
         if self.closed
@@ -469,8 +524,9 @@ impl UtteranceBook {
         }
         for region in &evidence.speech_regions {
             if self.active.as_ref().is_some_and(|active| {
-                region.start_sample - self.rows.get(active).expect("active").last_speech_sample
-                    >= SILENCE_SAMPLES
+                let row = &self.rows[active];
+                region.start_sample - row.last_speech_sample >= SILENCE_SAMPLES
+                    && !same_voice_across_pause(turns, row.last_speech_sample, region.start_sample)
             }) {
                 self.seal(region.start_sample);
             }
@@ -537,7 +593,12 @@ impl UtteranceBook {
             let row = self.rows.get_mut(&active).expect("active");
             let capped = end.min(row.last_speech_sample + UTTERANCE_CONTEXT_SAMPLES);
             Self::set_end(row, capped);
-            if end - row.last_speech_sample >= SILENCE_SAMPLES {
+            let silence = if turns.is_empty() {
+                SILENCE_SAMPLES
+            } else {
+                TURN_GAP_SAMPLES
+            };
+            if end - row.last_speech_sample >= silence {
                 self.seal(end);
             }
         }
@@ -2659,7 +2720,22 @@ impl<M: Models + 'static> Engine<M> {
                 .lock()
                 .expect("speech ledger")
                 .admission(self.book.cursor(), end)?;
-            self.book.observe(&admission)?;
+            if !final_pass
+                && !self.capture_finished
+                && boundary.is_none()
+                && let Some(onset) = self.book.pending_onset(&admission)
+            {
+                if onset > self.book.cursor() {
+                    let prefix = self
+                        .ledger
+                        .lock()
+                        .expect("speech ledger")
+                        .admission(self.book.cursor(), onset)?;
+                    self.book.observe_with_turns(&prefix, &self.turns)?;
+                }
+                break;
+            }
+            self.book.observe_with_turns(&admission, &self.turns)?;
         }
         if self.capture_finished && available == self.received && !self.book.closed() {
             self.book.finish();
@@ -2722,7 +2798,9 @@ impl<M: Models + 'static> Engine<M> {
                 .as_ref()
                 .and_then(|activity| activity.observed_end_sample)
                 .unwrap_or(row.start_sample);
-            earliest = earliest.min(tail);
+            earliest = earliest
+                .min(tail)
+                .min(row.last_speech_sample - SILENCE_SAMPLES);
         }
         let expired = self
             .turns
@@ -7921,6 +7999,45 @@ mod tests {
         runtime.handle(notice(0, 512, 0)).unwrap();
         runtime.handle(LiveCommand::Stop).unwrap();
         assert_eq!(runtime.received, 512);
+    }
+
+    #[test]
+    fn only_one_returning_voice_bridges_a_pause_across_feed_boundaries() {
+        let turn = |start, end, name: &str| Turn {
+            start,
+            end,
+            speaker: name.into(),
+        };
+        let first = turn(0., 0.9, "speaker_0");
+        let same = turn(1.6, 2., "speaker_0");
+        let other = turn(1.6, 2., "speaker_1");
+        for (turns, expected) in [
+            (vec![first.clone(), same.clone()], 1),
+            (vec![first.clone(), other.clone()], 2),
+            (vec![first.clone(), same, other], 2),
+            (vec![first], 2),
+        ] {
+            let mut book = UtteranceBook::new("job").unwrap();
+            for (start, end, onset) in [(0, 24_000, 0), (24_000, 35_200, 25_600)] {
+                let mut evidence = no_speech(start, end);
+                evidence.decision = SpeechDecision::Speech;
+                evidence.speech_regions.push(SampleSpan {
+                    start_sample: onset,
+                    end_sample: end.min(onset + RATE),
+                });
+                if onset > 0 {
+                    let mut partial = evidence.clone();
+                    partial.end_sample = onset + 512;
+                    partial.speech_regions[0].end_sample = partial.end_sample;
+                    assert_eq!(book.pending_onset(&partial), Some(onset));
+                }
+                assert_eq!(book.pending_onset(&evidence), None);
+                book.observe_with_turns(&evidence, if start == 0 { &turns[..1] } else { &turns })
+                    .unwrap();
+            }
+            book.finish();
+            assert_eq!(book.speech_regions().count(), expected);
+        }
     }
 
     #[test]

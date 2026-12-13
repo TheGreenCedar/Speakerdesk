@@ -38,6 +38,12 @@ For a second check a test capture helper supplied all 28,800,000 samples at four
 
 On Fedora, “their” became “the” nine times, and “militated” became “mitigated” eight times. Solo word errors rose from 0.52% to 1.14%. Known solo word coverage fell from 100% to 98.55%. The corrected build retained word timing for all 204 isolated channels across the two imports and two replays. Matching each stored audio digest to the saved channel confirms the source, without establishing the perceptual accuracy of each word boundary.
 
+## Brief pauses
+
+With Nano unchanged, keeping the same voice together across brief pauses fixed all three “springy” errors in the 30-minute Fedora replay. Solo errors fell from 48 to 45 in 4,197 words. Counting only the first solo appearance of each of the 24 readings, both runs had 7 errors in 570 words. The older Fedora model had 3. Ready after Stop took 65.48 seconds and finishing took 169.37 seconds, both slower in this run. The number of splits and saved names stayed the same.
+
+On Apple M5, the same change reduced import errors from 61 to 55. On 28 other public readings without repeats (604 words), import errors fell from 34 to 27 and replay errors stayed at 25. The saved transcripts reopened with the same words, timings and names.
+
 ## Mac integration checks
 
 The native dispatcher loaded Nano from a fresh model root and served a public Mandarin crop over the child’s framed protocol. The test suspended decoding after one token, transcribed the padded crop in a separate request, timed edited text on the original unpadded audio, and resumed the session. Both decoding paths returned the same text and token count. The server and client used a socket pair in one test process.

@@ -172,6 +172,15 @@ pub fn decode_regions(
     max_seconds: Option<f64>,
     coverage: Option<(f64, f64)>,
 ) -> Vec<DecodeRegion> {
+    plan_regions(turns, max_seconds, coverage, &[])
+}
+
+fn plan_regions(
+    turns: &[Turn],
+    max_seconds: Option<f64>,
+    coverage: Option<(f64, f64)>,
+    spans: &[SampleSpan],
+) -> Vec<DecodeRegion> {
     let regions = speech_crops(turns, ENVELOPE_SECONDS, coverage);
     let mut envelopes = Vec::new();
     let mut index = 0;
@@ -206,12 +215,24 @@ pub fn decode_regions(
             };
             let contiguous = (middle.start - region.end).abs() <= BOUNDARY_EPSILON
                 && (following.start - middle.end).abs() <= BOUNDARY_EPSILON;
-            if !compatible
-                || following.speakers != owner
-                || middle.end - middle.start > TURN_GAP_SECONDS
-                || !contiguous
-            {
+            if !compatible || following.speakers != owner || !contiguous {
                 break;
+            }
+            if middle.end - middle.start > TURN_GAP_SECONDS {
+                // A gap in speaker labels can be longer than the actual pause.
+                // Use one decode only when speech spans both edges of the gap.
+                let i = spans
+                    .partition_point(|span| samples_to_seconds(span.end_sample) <= middle.start);
+                if !middle.speakers.is_empty()
+                    || middle.end - middle.start > TURN_GAP_SECONDS + 2. * CROP_PADDING_SECONDS
+                    || following.end - region.start > IMPORT_MAX_SECONDS
+                    || !spans.get(i).is_some_and(|span| {
+                        samples_to_seconds(span.start_sample) < middle.start
+                            && samples_to_seconds(span.end_sample) > middle.end
+                    })
+                {
+                    break;
+                }
             }
             ledger.push(middle.clone());
             ledger.push(following.clone());
@@ -3297,6 +3318,89 @@ pub(crate) mod tests {
         let retry = Scripted::new(Vec::new(), models.speech.clone());
         retry_passage(&retry, &pcm, 0.0, 3.0, "en").unwrap();
         assert_eq!(retry.calls().len(), 1);
+    }
+
+    #[test]
+    fn same_voice_across_a_brief_pause_keeps_one_import_decode() {
+        // 640 ms of quiet. The speaker detector also misses the edges of both words.
+        let pcm = tone(64_000);
+        let speech = vec![(0, 24_576), (34_816, 59_392)];
+        let models = Scripted::new(
+            vec![
+                Turn {
+                    start: 0.,
+                    end: 1.45,
+                    speaker: "speaker_0".into(),
+                },
+                Turn {
+                    start: 2.25,
+                    end: 4.,
+                    speaker: "speaker_0".into(),
+                },
+            ],
+            speech,
+        );
+        let doc = import_recording(&models, &pcm, "en", None).unwrap();
+        assert_eq!(models.calls().len(), 1);
+        let row = doc
+            .segments
+            .iter()
+            .find(|row| !row.text.is_empty())
+            .unwrap();
+        assert_eq!(
+            row.rest["activity_regions"][1]["speakers"],
+            serde_json::json!([])
+        );
+        assert_eq!(row.rest["voice_eligible"], false);
+    }
+
+    #[test]
+    fn a_long_phrase_keeps_its_two_word_edges_instead_of_decoding_the_gap() {
+        let models = Scripted::new(
+            vec![
+                Turn {
+                    start: 0.,
+                    end: 10.,
+                    speaker: "speaker_0".into(),
+                },
+                Turn {
+                    start: 10.8,
+                    end: 20.,
+                    speaker: "speaker_0".into(),
+                },
+            ],
+            vec![(0, 161_280), (171_520, 320_000)],
+        );
+        import_recording(&models, &tone(320_000), "en", None).unwrap();
+        assert_eq!(models.calls().len(), 2);
+        assert!(models.calls().iter().all(|call| call.samples >= 9 * 16_000));
+    }
+
+    #[test]
+    fn padding_cannot_assign_an_unknown_interjection_to_the_surrounding_voice() {
+        let models = Scripted::new(
+            vec![
+                Turn {
+                    start: 0.,
+                    end: 1.,
+                    speaker: "speaker_0".into(),
+                },
+                Turn {
+                    start: 1.8,
+                    end: 3.,
+                    speaker: "speaker_0".into(),
+                },
+            ],
+            vec![(0, 5120), (17_920, 27_136), (39_936, 48_000)],
+        );
+        let doc = import_recording(&models, &tone(48_000), "en", None).unwrap();
+        let middle = doc
+            .segments
+            .iter()
+            .find(|s| s.start < 1.4 && 1.4 < s.end)
+            .unwrap();
+        assert!(!middle.text.is_empty());
+        assert_eq!(middle.speaker, "unassigned");
     }
 
     #[test]
