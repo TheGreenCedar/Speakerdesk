@@ -39,6 +39,9 @@ Transcription models are downloaded separately at the user's request.
 export CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true
 export CARGO_BUILD_JOBS=%{_smp_build_ncpus}
 export CARGO_PROFILE_RELEASE_STRIP=symbols
+# The upstream CMake builder keeps the required per-file flags for
+# jitterentropy even when RPM injects optimization flags into CFLAGS.
+export AWS_LC_SYS_CMAKE_BUILDER=1
 bash scripts/build_linux.sh
 
 %install
