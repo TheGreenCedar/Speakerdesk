@@ -24,7 +24,7 @@ window.speakerdeskGlobal=(()=>{
     const labels=assigned?assigned.split('+'):parts.map(key=>names[key] || key);
     keys.replaceChildren(...labels.map(label=>node('kbd',label)));
     change.title='Change shortcut ('+labels.join('+')+')';
-    hint.textContent=approving?'Approve the shortcut on your desktop. You can still dictate in notes.':directions;
+    hint.textContent=approving?'Approve the shortcut or assign keys in System Settings. You can still dictate in notes.':directions;
     reset.hidden=binding===defaultKey;
     $('note-shortcut').textContent=labels.join('+');
     $('note-dictate').title='Press '+labels.join('+')+' to start or stop dictation';
@@ -104,7 +104,8 @@ window.speakerdeskGlobal=(()=>{
     approving=awaitingApproval;
     assigned=active?portalLabel:null;
     binding=key;
-    toggle.checked=enabled;
+    // Turning off must also cancel a pending request from a saved opt-out.
+    toggle.checked=enabled || awaitingApproval;
     open.classList.toggle('enabled',active);
     retry.hidden=!enabled || active || awaitingApproval;
     if(!retry.hidden && !problem)problem='The shortcut is unavailable outside Speakerdesk. Retry or choose another combination.';

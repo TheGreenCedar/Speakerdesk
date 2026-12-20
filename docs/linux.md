@@ -31,6 +31,63 @@ The stricter temporary matching policy is specific to the Linux ReDimNet2-B6 mod
 
 Tests used synthetic speech on virtual devices, isolated KDE Wayland and X11 sessions, and a simulated shortcut portal with a real GTK text field. Real KDE permission approval, physical microphones, room echo and insertion into other kinds of controls remain unverified.
 
+## Fedora 45 RPM and COPR
+
+For Fedora x86-64, open the local RPM in Discover or install it with
+`dnf install ./speakerdesk-0.8.3-5.fc45.x86_64.rpm` with administrator
+authorization. Fedora supplies WebKitGTK and the tray library. Run
+`/usr/bin/speakerdesk` to select the RPM explicitly. The old per-user
+launcher may appear alongside the new one. Linux uses
+`com.speakerdesk.Speakerdesk` for the portal and launcher. KDE treats IDs
+ending in `.desktop` as launcher filenames, which prevented it from saving
+the dictation action. Approve the shortcut once for the new ID. Storage
+still uses `com.speakerdesk.desktop` so existing libraries stay in place. The RPM does not change user launchers or recordings.
+
+On KDE, exports use the desktop file chooser through the portal by default.
+Set `GTK_USE_PORTAL=0` to use the GTK dialog instead.
+
+Open the tray menu to show or quit Speakerdesk. KDE may place the icon in
+the hidden items area. If a global dictation shortcut was denied, choose
+**Retry** under Dictation. Assign keys to Speakerdesk in **System Settings →
+Shortcuts** if prompted. The desktop can choose different keys from the
+suggested combination. In-app dictation works without this permission.
+
+### Build and hand off a Fedora candidate
+
+From a [LinuxRelease checkout](https://github.com/TheGreenCedar/LinuxRelease), run
+`python3 -m scripts.candidate speakerdesk --build` to start **Fedora package**
+on `main` and review the result. To reuse a successful GitHub Actions run,
+replace `--build` with `--run RUN_ID`.
+The workflow prepares an unsigned source RPM from the selected Git commit,
+installs its declared build dependencies in a fresh Fedora 45 container and
+rebuilds it offline. A separate container installs the resulting RPM with DNF
+and checks the native host, editor and simulated shortcut portal. These checks
+do not cover a live KDE session, a microphone or installation from COPR.
+
+The source RPM includes vendored Rust sources and their test fixtures,
+the pinned prebuilt ONNX Runtime, echo cancellation inputs and license
+texts. The installed package includes the small LocalVQE capture enhancer.
+Speech models download separately in Settings. Review bundled dependencies
+and redistribution terms before publication.
+
+The `linuxrelease-fedora` artifact contains the source RPM, matching x86-64
+RPM and manifest. Submit the exact successful main run and artifact for owner
+approval in [LinuxRelease](https://github.com/TheGreenCedar/LinuxRelease).
+The workflow uses no signing or COPR credentials and publishes no packages.
+COPR setup and installation from the signed repository remain pending.
+
+For local development, install the build requirements in
+`packaging/linux/speakerdesk.spec` plus rpm-build, redhat-rpm-config, curl
+and gzip. From a Git checkout with the packaging files tracked, run
+
+```bash
+bash scripts/fedora_srpm.sh
+rpmbuild --rebuild release/fedora/speakerdesk-0.8.3-5.fc45.src.rpm
+```
+
+Source preparation needs network access on a cold cache. Increment
+`Release` in the spec when shipping revised packaging for the same app version.
+
 ## Build and install for one user
 
 Use the repository's pinned Rust toolchain, Python 3.13+, GCC with C++20, CMake, Ninja, pkg-config, curl, tar and desktop-file-utils. Fedora development packages include `gtk3-devel`, `webkit2gtk4.1-devel`, `pulseaudio-libs-devel`, `json-glib-devel`, `at-spi2-core-devel` and `libappindicator-gtk3-devel`. Global dictation needs a desktop portal supporting GlobalShortcuts and applications with AT-SPI editing support.

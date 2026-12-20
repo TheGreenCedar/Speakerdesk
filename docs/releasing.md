@@ -1,6 +1,8 @@
 # Releasing
 
-A release moves one exact build of a commit through four stages. Speakerdesk builds the candidate, AppleRelease signs it, promotion publishes it, and the website serves it. Nothing gets rebuilt for signing or release. Model weights and recordings never ship in an installer.
+For Fedora, follow the [LinuxRelease handoff](linux.md#build-and-hand-off-a-fedora-candidate).
+
+A macOS release moves one exact build of a commit through four stages. Speakerdesk builds the candidate, AppleRelease signs it, promotion publishes it, and the website serves it. Nothing gets rebuilt for signing or release. Transcription models and recordings stay out of the installer.
 
 ## 1. Build the candidate
 

@@ -24,6 +24,12 @@ Silero v6 runs on two views of the original audio: raw, and a peak-conditioned v
 - Meetings and Notes are separate, collapsible lists. The time or date is beside each title. Search looks in both lists. Use the panel button beside Speakerdesk to hide or show the library.
 - A meeting opens on the transcript. The speaker count opens the people in this meeting and **Add speaker**. Selecting a timestamp plays that passage. The player supports continuous playback, seeking, ten-second jumps, volume and speed. Hover a passage or focus it with the keyboard for editing controls. Text wraps below the name in narrow panes.
 
+## Fedora desktop
+
+- KDE exports open the desktop save dialog by default.
+- The tray menu offers **Show Speakerdesk** and **Quit Speakerdesk**. Show restores the window. Quit uses the same save and shutdown checks as closing the window. Without a tray host the window still works.
+- On KDE, the global shortcut follows the desktop assignment across restarts. The new Linux launcher requests its own approval once. A cancelled or expired approval leaves note dictation available. If an existing shortcut has no keys, choose **Retry** and assign keys in System Settings. Turning off **Use in other apps** cancels a pending request.
+
 ## Notes and dictation
 
 - **New note** opens a blank page on its own or beside the open meeting. No title or download is required. The first line identifies the note in the library. It saves independently of the recording. If another editor saves first, keep the unsaved text in a new note.

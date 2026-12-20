@@ -255,6 +255,9 @@ pub fn menu_item(app: &App) -> tauri::Result<CheckMenuItem<Wry>> {
         }
     });
     if enabled {
+        #[cfg(target_os = "linux")]
+        portal::defer_startup();
+        #[cfg(not(target_os = "linux"))]
         update(app.handle(), "on");
     }
     Ok(item)

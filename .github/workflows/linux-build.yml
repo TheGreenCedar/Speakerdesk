@@ -1,0 +1,26 @@
+name: Fedora package
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: speakerdesk-fedora-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  fedora:
+    if: github.repository == 'TheGreenCedar/Speakerdesk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare source, rebuild offline and test the installed Fedora 45 package
+        shell: bash
+        run: |
+          git archive "$GITHUB_SHA" | docker buildx build --platform linux/amd64 --no-cache \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")" \
+            --file packaging/linux/Containerfile --output type=local,dest=release/fedora -
+      - uses: TheGreenCedar/LinuxRelease@1add2f5d592fd69c64a251ce5f370dd35dc6c09d # LinuxRelease handoff v1
+        with:
+          directory: release/fedora

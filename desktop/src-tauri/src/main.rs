@@ -19,6 +19,10 @@ mod menus;
 #[cfg(any(target_os = "macos", windows))]
 mod permissions;
 mod recovery;
+#[cfg(target_os = "linux")]
+mod tray;
+#[cfg(target_os = "linux")]
+mod portal_parent;
 mod update_control;
 mod update_location;
 mod updates;
@@ -552,6 +556,8 @@ fn main() {
                     true
                 }).build()?;
             #[cfg(target_os = "linux")]
+            portal_parent::watch(&window.gtk_window()?);
+            #[cfg(target_os = "linux")]
             window.with_webview(|view| {
                 use webkit2gtk::{SettingsExt, WebViewExt};
                 if let Some(settings) = view.inner().settings() {
@@ -573,6 +579,10 @@ fn main() {
             app.manage(updates::Updates::start(app.handle().clone()));
             start_runtime(app.handle()).map_err(std::io::Error::other)?;
             recovery::start(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            if let Err(error) = tray::install(app) {
+                eprintln!("Speakerdesk could not add its tray icon: {error}");
+            }
             Ok(())
         })
         .build(tauri::generate_context!()).expect("Speakerdesk startup failed");
