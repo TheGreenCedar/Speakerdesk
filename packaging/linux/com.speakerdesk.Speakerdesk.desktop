@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Speakerdesk
+GenericName=Meeting Transcription
+Comment=Record meetings, transcribe audio and dictate notes
+Exec=/usr/bin/speakerdesk
+Icon=com.speakerdesk.Speakerdesk
+StartupWMClass=com.speakerdesk.Speakerdesk
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+Keywords=meeting;transcription;dictation;notes;speech to text;

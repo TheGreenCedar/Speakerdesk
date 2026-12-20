@@ -67,6 +67,15 @@ def validate(directory):
         if path.name in {'apple-build.yml', 'ci.yml'}:
             cache_input = workflow['on']['workflow_dispatch']['inputs']['cache']
             assert cache_input['type'] == 'boolean' and cache_input['default'] == 'true'
+        if path.name == 'linux-build.yml':
+            assert set(workflow['on']) == {'workflow_dispatch', 'push'}
+            assert workflow['on']['push']['branches'] == ['codex/linuxrelease'], 'Only the integration branch may auto-build'
+            assert workflow['on']['push']['paths'], 'Integration builds must be path filtered'
+            assert workflow['concurrency']['cancel-in-progress'] == 'false'
+            job = workflow['jobs']['fedora']
+            assert job['if'] == ("github.repository == 'TheGreenCedar/Speakerdesk' && "
+                                 "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/linuxrelease')")
+            assert job['steps'][-1]['uses'].startswith('TheGreenCedar/LinuxRelease@')
         if path.name == 'apple-build.yml':
             assert set(workflow['on']) == {'workflow_dispatch'}, 'No automatic native builds'
             assert workflow['concurrency']['cancel-in-progress'] == 'false', 'Never cancel producer/release runs'

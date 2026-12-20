@@ -1,0 +1,34 @@
+# Use only a git archive as the build context. See .github/workflows/linux-build.yml.
+FROM registry.fedoraproject.org/fedora:45@sha256:fb43adac0dba253d719715aa2fe34f7067c2cc90e6d259066f48a50849f28d6f AS fedora
+
+FROM fedora AS source
+RUN dnf5 -y install rpm-build redhat-rpm-config git-core cargo python3 gawk tar gzip zstd /usr/bin/curl
+WORKDIR /src
+COPY . .
+# Restore the tracked file list expected by the source checks without copying .git.
+ARG SOURCE_DATE_EPOCH
+RUN test -n "$SOURCE_DATE_EPOCH" && test ! -e .git && \
+    git init -q && git add -f . && bash scripts/fedora_srpm.sh /out
+
+FROM fedora AS rebuild
+COPY --from=source /out/*.src.rpm /rpms/
+RUN dnf5 -y install rpm-build redhat-rpm-config dnf5-plugins shadow-utils && \
+    dnf5 -y builddep /rpms/*.src.rpm && useradd -m builder
+USER builder
+WORKDIR /home/builder
+RUN --network=none rpmbuild --rebuild --define '_topdir /home/builder/rpmbuild' /rpms/*.src.rpm
+
+FROM fedora AS verify
+COPY --from=source /out/*.src.rpm /rpms/
+COPY --from=rebuild /home/builder/rpmbuild/RPMS/x86_64/*.rpm /rpms/
+COPY tests/linux_package.py tests/linux_shortcut_portal.py /tests/
+RUN dnf5 -y install /rpms/*.x86_64.rpm && rpm -V speakerdesk && \
+    test "$(rpm -q --qf '%{SOURCERPM}' speakerdesk)" = "$(basename /rpms/*.src.rpm)" && \
+    dnf5 -y install python3-gobject-base dbus-daemon shadow-utils && useradd -m tester
+USER tester
+WORKDIR /home/tester
+RUN --network=none timeout 30 python3 /tests/linux_package.py /usr/libexec/speakerdesk && \
+    timeout 45 python3 /tests/linux_shortcut_portal.py /usr/libexec/speakerdesk/speakerdesk-dictation
+
+FROM scratch
+COPY --from=verify /rpms/ /

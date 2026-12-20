@@ -11,7 +11,7 @@ if [[ ! "$app" =~ ^/[a-zA-Z0-9_./+-]+$ ]]; then
 fi
 dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$dir"
-entry="$dir/com.speakerdesk.desktop.desktop"
+entry="$dir/com.speakerdesk.Speakerdesk.desktop"
 temp=$(mktemp --suffix=.desktop "$dir/.speakerdesk-XXXXXXXX")
 trap 'rm -f "$temp"' EXIT
 cat >"$temp" <<ENTRY
@@ -21,7 +21,7 @@ Name=Speakerdesk
 Comment=Record meetings, transcribe audio and dictate notes
 Exec=$app/launch
 Icon=$app/icon.png
-StartupWMClass=com.speakerdesk.desktop
+StartupWMClass=com.speakerdesk.Speakerdesk
 Terminal=false
 Categories=AudioVideo;Audio;
 ENTRY

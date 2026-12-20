@@ -8,13 +8,25 @@ use std::{
     io::{BufRead, BufReader},
     process::Child,
 };
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 const UNAVAILABLE: &str =
-    "The desktop did not bind this shortcut. Check Global Shortcuts in System Settings.";
+    "The desktop shortcut service is unavailable. Check System Settings → Shortcuts and try again.";
 thread_local! {
     static STARTUP: Cell<bool> = const { Cell::new(false) };
+    static PROBLEM: Cell<&'static str> = const { Cell::new("") };
     static PENDING: RefCell<Option<Registration>> = const { RefCell::new(None) };
+}
+
+fn problem(reason: &str) -> &'static str {
+    match reason {
+        "cancelled" => "Shortcut approval was cancelled. Try again to use dictation in other apps.",
+        "unassigned" => "No keys are assigned to Speakerdesk. Retry and assign keys in System Settings → Shortcuts.",
+        "settings" => "Assign keys to Speakerdesk in System Settings → Shortcuts, then retry.",
+        "timeout" => "Shortcut approval timed out. Check System Settings → Shortcuts and try again.",
+        "identity" => "The desktop could not identify Speakerdesk. Check the installed application launcher.",
+        _ => UNAVAILABLE,
+    }
 }
 
 pub(super) struct Registration {
@@ -66,18 +78,18 @@ pub(super) fn pending() -> bool {
     PENDING.with_borrow(Option::is_some)
 }
 
+// Wait for the first local status request. Restoring a preference must
+// never open System Settings as though the user had clicked Retry.
+pub(super) fn defer_startup() {
+    STARTUP.set(true);
+}
+
 pub(super) fn update(app: &AppHandle, action: &str) {
-    // The menu is installed before the main window. Wait for its first local
-    // status request so it cannot cover the desktop's approval prompt.
-    if action == "on" && app.get_webview_window("main").is_none() {
-        STARTUP.set(true);
-        return;
+    let startup = STARTUP.replace(false) && action == "status";
+    let action = if startup { "on" } else { action };
+    if action != "status" {
+        PROBLEM.set("");
     }
-    let action = if STARTUP.replace(false) && action == "status" {
-        "on"
-    } else {
-        action
-    };
     let value = KEYS.with_borrow(|slot| {
         let keys = slot.as_ref()?;
         if action == "on" && keys.registration.is_none() {
@@ -91,15 +103,24 @@ pub(super) fn update(app: &AppHandle, action: &str) {
         PENDING.set(None);
     }
     let Some(value) = value else {
-        finish_update(app, action, |_, _| Err(UNAVAILABLE), "");
+        finish_update(app, action, |_, _| Err(UNAVAILABLE), PROBLEM.get());
         return;
     };
     if pending() {
         finish_update(app, "status", |_, _| Err(UNAVAILABLE), "");
         return;
     }
-    let Ok(mut child) = helper(&["--shortcut", &trigger(&value)]) else {
-        finish_update(app, "status", |_, _| Err(UNAVAILABLE), UNAVAILABLE);
+    let mode = if startup {
+        "--shortcut"
+    } else if action == "on" {
+        "--retry"
+    } else {
+        "--change"
+    };
+    let Ok(mut child) = helper(&[mode, &trigger(&value), &crate::portal_parent::identifier()])
+    else {
+        PROBLEM.set("The Linux dictation helper is missing. Reinstall Speakerdesk.");
+        finish_update(app, "status", |_, _| Err(UNAVAILABLE), PROBLEM.get());
         return;
     };
     let pid = child.id();
@@ -112,7 +133,12 @@ pub(super) fn update(app: &AppHandle, action: &str) {
     let app = app.clone();
     let action = action.to_owned();
     std::thread::spawn(move || {
+        let mut message = UNAVAILABLE;
         while let Some(Ok(line)) = lines.next() {
+            if let Some(reason) = line.strip_prefix("error ") {
+                message = problem(reason);
+                break;
+            }
             let handle = app.clone();
             let action = action.clone();
             if app
@@ -150,16 +176,15 @@ pub(super) fn update(app: &AppHandle, action: &str) {
         }
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if take_pending(pid).is_some() {
-                finish_update(&handle, "status", |_, _| Err(UNAVAILABLE), UNAVAILABLE);
+            let action = if take_pending(pid).is_some() {
+                "status"
             } else if active(pid) {
-                finish_update(
-                    &handle,
-                    "disconnected",
-                    |_, _| Err(UNAVAILABLE),
-                    UNAVAILABLE,
-                );
-            }
+                "disconnected"
+            } else {
+                return;
+            };
+            PROBLEM.set(message);
+            finish_update(&handle, action, |_, _| Err(UNAVAILABLE), message);
         });
     });
 }

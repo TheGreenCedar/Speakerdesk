@@ -73,6 +73,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_unsafe_workflow_mutations_are_rejected(self):
         cases = [
+            ('linux-build.yml', 'branches: [codex/linuxrelease]', 'branches: [main]'),
+            ('linux-build.yml', "github.repository == 'TheGreenCedar/Speakerdesk' && ", ''),
+            ('linux-build.yml', 'TheGreenCedar/LinuxRelease@', 'other/LinuxRelease@'),
             ('ci.yml', "- name: Prepare stable vendored native source timestamps\n        if: github.event.inputs.cache != 'false'",
              '- name: Prepare stable vendored native source timestamps'),
             ('apple-build.yml', "- name: Prepare stable vendored native source timestamps\n        if: github.event.inputs.cache != 'false'",

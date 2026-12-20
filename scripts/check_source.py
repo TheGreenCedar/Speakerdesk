@@ -12,6 +12,8 @@ deleted = set(subprocess.check_output(['git', 'ls-files', '--deleted', '-z'], cw
 # Local checks run before staging too. Required files below must still exist.
 tracked = [name for name in tracked if name and name not in deleted]
 required = {'scripts/promote_release.py', 'scripts/build_macos.sh',
+            'scripts/fedora_srpm.sh', 'scripts/build_linux.sh', 'scripts/stage_linux.sh',
+            'packaging/linux/speakerdesk.spec', 'packaging/linux/launch',
             'scripts/native_licenses.py', 'scripts/fetch_mlx_runtime.sh',
             'scripts/replay_capture.py', 'scripts/acceptance_fixtures.py',
             'tests/acceptance/recipes.json', 'tests/acceptance/holdout-recipes.json',
@@ -27,9 +29,11 @@ prohibited_prefixes = ('models/', 'vendor/', '.venv', '.cache/', 'speakerdesk/da
                        'speakerdesk/fixtures/', 'fixtures/', 'evidence/', 'attachments/',
                        'release/', 'desktop/node_modules/', 'desktop/src-tauri/target/',
                        'desktop/src-tauri/binaries/')
-prohibited_extensions = {'.wav', '.mp3', '.m4a', '.flac', '.sqlite', '.safetensors',
+prohibited_extensions = {'.wav', '.mp3', '.m4a', '.flac', '.ogg', '.sqlite', '.safetensors',
+                         '.onnx', '.gguf', '.rpm', '.AppImage',
                          '.dmg', '.zip', '.p12', '.p8', '.pem', '.key', '.pyc'}
 native_audio_fixtures = {'crates/core/tests/testdata/stereo-48k.flac',
+                         'crates/core/tests/testdata/authored-tone.ogg',
                          'crates/models/tests/data/two-voice.wav'}
 for name in filter(None, tracked):
     path = root/name
@@ -48,6 +52,7 @@ capture_info = plistlib.loads((root/'desktop/capture/Info.plist').read_bytes())
 versions.append(capture_info['CFBundleVersion'])
 versions.append(re.search(r'^version = "([^"]+)"', (root/'desktop/src-tauri/Cargo.toml').read_text(), re.M)[1])
 versions.append(re.search(r'^version = "([^"]+)"', (root/'Cargo.toml').read_text(), re.M)[1])
+versions.append(re.search(r'^Version:\s+(\S+)', (root/'packaging/linux/speakerdesk.spec').read_text(), re.M)[1])
 assert len(set(versions)) == 1, f'Version mismatch: {versions}'
 lock = (root/'Cargo.lock').read_text()
 for name in ('speakerdesk','speakerdesk-core','speakerdesk-echo','speakerdesk-host','speakerdesk-models','xtask'):

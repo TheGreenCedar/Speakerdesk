@@ -116,7 +116,11 @@ compiler/component persistence; the pinned Rust action owns pruned Cargo
 output persistence with an equivalent trusted-main save condition. All source/producer jobs retain read-only permissions and no
 signing credentials.
 
-Both workflows accept the boolean manual input `cache`, defaulting to `true`.
+The [Fedora producer](linux.md#build-and-hand-off-a-fedora-candidate) runs
+without CI caches. It exports only the checked package pair and manifest.
+Its manual and integration runs use read-only permissions.
+
+The CI and Apple workflows accept the boolean manual input `cache`, defaulting to `true`.
 Dispatch with `cache=false` for an uncached comparison: all cache restores/saves
 are skipped, `RUSTC_WRAPPER` is empty, and no exact echo or Swift component key
 is passed. Locked commands, integrity checks, packaging and provenance remain the

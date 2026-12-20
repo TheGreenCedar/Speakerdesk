@@ -1,4 +1,4 @@
-// User-enabled native dictation. One process owns a portal session. A separate,
+// User-enabled native dictation. One process owns a portal session. A separate
 // process holds a single focused AT-SPI field through key release.
 #include <atspi/atspi.h>
 #include <gio/gio.h>
@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -17,45 +18,88 @@ constexpr auto path = "/org/freedesktop/portal/desktop";
 constexpr auto shortcuts = "org.freedesktop.portal.GlobalShortcuts";
 constexpr auto request = "org.freedesktop.portal.Request";
 
+[[noreturn]] void fail(const char* reason) {
+    std::printf("error %s\n", reason);
+    std::exit(1);
+}
+
 struct Portal {
     GDBusConnection* bus;
     GMainLoop* loop;
     const char* trigger;
+    std::string_view mode;
+    const char* parent;
     std::string waiting{};
     std::string session{};
-    bool enabled = false;
+    std::string previous{};
+    enum class Step { Creating, Listing, Binding, Configuring, Active };
+    Step step = Step::Creating;
+    bool returning = false;
 
     void call(const char* method, GVariant* args) {
+        g_autoptr(GError) error = nullptr;
         g_autoptr(GVariant) response = g_dbus_connection_call_sync(
             bus, desktop, path, shortcuts, method, args, G_VARIANT_TYPE("(o)"),
-            G_DBUS_CALL_FLAGS_NONE, 4000, nullptr, nullptr);
-        if (!response) std::exit(1);
+            G_DBUS_CALL_FLAGS_NONE, 4000, nullptr, &error);
+        if (!response) {
+            if (step == Step::Listing &&
+                g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD)) return bind();
+            fail("unavailable");
+        }
         const char* handle;
         g_variant_get(response, "(&o)", &handle);
         waiting = handle;
     }
 
     void bind() {
+        step = Step::Binding;
         GVariantBuilder properties, bindings;
         g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
         g_variant_builder_add(&properties, "{sv}", "description",
                               g_variant_new_string("Dictate with Speakerdesk"));
-        g_variant_builder_add(&properties, "{sv}", "preferred_trigger", g_variant_new_string(trigger));
+        // ListShortcuts can describe a previous session. Activate the action
+        // for this session, leaving any choice already made in KDE intact.
+        if (!returning) {
+            g_variant_builder_add(&properties, "{sv}", "preferred_trigger", g_variant_new_string(trigger));
+        }
         g_variant_builder_init(&bindings, G_VARIANT_TYPE("a(sa{sv})"));
         g_variant_builder_add(&bindings, "(sa{sv})", "dictate", &properties);
-        call("BindShortcuts", g_variant_new("(oa(sa{sv})sa{sv})", session.c_str(), &bindings, "", nullptr));
+        call("BindShortcuts", g_variant_new("(oa(sa{sv})sa{sv})", session.c_str(), &bindings, parent, nullptr));
+    }
+
+    void configure(const char* current) {
+        // A refusal in KDE leaves the action saved with no keys. Repeating
+        // BindShortcuts cannot prompt again. Only a user request opens settings.
+        step = Step::Configuring;
+        previous = current;
+        g_autoptr(GVariant) response = g_dbus_connection_call_sync(
+            bus, desktop, path, shortcuts, "ConfigureShortcuts",
+            g_variant_new("(osa{sv})", session.c_str(), parent, nullptr), G_VARIANT_TYPE_UNIT,
+            G_DBUS_CALL_FLAGS_NONE, 4000, nullptr, nullptr);
+        if (!response) fail("settings");
     }
 
     void binding(GVariant* list) {
-        if (!list || g_variant_n_children(list) != 1) std::exit(1);
-        const char* id = nullptr;
-        const char* label = nullptr;
-        g_autoptr(GVariant) props = nullptr;
-        g_variant_get_child(list, 0, "(&s@a{sv})", &id, &props);
-        if (std::strcmp(id, "dictate") ||
-            !g_variant_lookup(props, "trigger_description", "&s", &label) ||
-            !*label || std::strlen(label) > 128 || std::strpbrk(label, "\r\n")) std::exit(1);
-        enabled = true;
+        if (!list) fail("unavailable");
+        g_autofree char* label = nullptr;
+        for (gsize i = 0; i < g_variant_n_children(list); ++i) {
+            const char* id;
+            g_autoptr(GVariant) props = nullptr;
+            g_variant_get_child(list, i, "(&s@a{sv})", &id, &props);
+            if (std::strcmp(id, "dictate")) continue;
+            if (label || !g_variant_lookup(props, "trigger_description", "s", &label) ||
+                std::strlen(label) > 128 || std::strpbrk(label, "\r\n")) fail("unavailable");
+        }
+        if (step == Step::Listing) {
+            returning = label != nullptr;
+            if (returning && !*label && mode == "--shortcut") fail("unassigned");
+            return bind();
+        }
+        if (step == Step::Binding && returning && label &&
+            (mode == "--change" || (!*label && mode == "--retry"))) return configure(label);
+        if (step == Step::Configuring && label && (!*label || previous == label)) return;
+        if (!label || !*label) fail("unassigned");
+        step = Step::Active;
         std::printf("ready %s\n", label);
     }
 
@@ -67,14 +111,15 @@ struct Portal {
             guint code;
             g_autoptr(GVariant) result = nullptr;
             g_variant_get(args, "(u@a{sv})", &code, &result);
-            if (code) std::exit(1);
-            if (session.empty()) {
+            if (code) fail(code == 1 ? "cancelled" : "unavailable");
+            if (step == Step::Creating) {
                 const char* handle = nullptr;
                 if ((!g_variant_lookup(result, "session_handle", "&s", &handle) &&
                      !g_variant_lookup(result, "session_handle", "&o", &handle)) ||
                     !g_variant_is_object_path(handle)) std::exit(1);
                 session = handle;
-                bind();
+                step = Step::Listing;
+                call("ListShortcuts", g_variant_new("(oa{sv})", session.c_str(), nullptr));
             } else {
                 g_autoptr(GVariant) list = g_variant_lookup_value(result, "shortcuts", G_VARIANT_TYPE("a(sa{sv})"));
                 binding(list);
@@ -82,13 +127,14 @@ struct Portal {
             return;
         }
         if (name == "Closed" && session == object) std::exit(1);
-        if (!enabled || std::strcmp(interface, shortcuts) || std::strcmp(object, path)) return;
+        if (std::strcmp(interface, shortcuts) || std::strcmp(object, path)) return;
+        if (step != Step::Active && step != Step::Configuring) return;
         const char* handle;
         if (name == "ShortcutsChanged" && g_variant_is_of_type(args, G_VARIANT_TYPE("(oa(sa{sv}))"))) {
             g_autoptr(GVariant) list = nullptr;
             g_variant_get(args, "(&o@a(sa{sv}))", &handle, &list);
             if (session == handle) binding(list);
-        } else if (g_variant_is_of_type(args, G_VARIANT_TYPE("(osta{sv})"))) {
+        } else if (step == Step::Active && g_variant_is_of_type(args, G_VARIANT_TYPE("(osta{sv})"))) {
             const char* id;
             g_variant_get_child(args, 0, "&o", &handle);
             g_variant_get_child(args, 1, "&s", &id);
@@ -106,11 +152,14 @@ struct Portal {
         g_autoptr(GError) error = nullptr;
         g_autoptr(GVariant) registered = g_dbus_connection_call_sync(
             bus, desktop, path, "org.freedesktop.host.portal.Registry", "Register",
-            g_variant_new("(sa{sv})", "com.speakerdesk.desktop", nullptr),
+            g_variant_new("(sa{sv})", "com.speakerdesk.Speakerdesk", nullptr),
             G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 4000, nullptr, &error);
         if (!registered &&
             !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE) &&
-            !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD)) return 1;
+            !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD)) fail("identity");
+
+        g_bus_watch_name_on_connection(bus, desktop, G_BUS_NAME_WATCHER_FLAGS_NONE, nullptr,
+            [](GDBusConnection*, const char*, gpointer) { fail("unavailable"); }, nullptr, nullptr);
 
         // Subscribe before making any call, including synchronous replies.
         for (auto interface : {request, shortcuts, "org.freedesktop.portal.Session"}) {
@@ -131,7 +180,7 @@ struct Portal {
         g_variant_builder_add(&options, "{sv}", "session_handle_token", g_variant_new_string(token.c_str()));
         call("CreateSession", g_variant_new("(a{sv})", &options));
         g_timeout_add_seconds(90, [](gpointer data) -> gboolean {
-            if (!static_cast<Portal*>(data)->enabled) std::exit(1);
+            if (static_cast<Portal*>(data)->step != Step::Active) fail("timeout");
             return G_SOURCE_REMOVE;
         }, this);
         g_main_loop_run(loop);
@@ -235,7 +284,9 @@ int destination() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc == 2 && std::string_view(argv[1]) == "--field") return destination();
-    if (argc != 3 || std::string_view(argv[1]) != "--shortcut") return 1;
-    Portal portal{g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr), g_main_loop_new(nullptr, false), argv[2]};
+    if (argc != 3 && argc != 4) return 1;
+    std::string_view mode(argv[1]);
+    if (mode != "--shortcut" && mode != "--retry" && mode != "--change") return 1;
+    Portal portal{g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr), g_main_loop_new(nullptr, false), argv[2], mode, argc == 4 ? argv[3] : ""};
     return portal.run();
 }
