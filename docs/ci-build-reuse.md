@@ -118,7 +118,7 @@ signing credentials.
 
 The [Fedora producer](linux.md#build-and-hand-off-a-fedora-candidate) runs
 without CI caches. It exports only the checked package pair and manifest.
-Its manual and integration runs use read-only permissions.
+The owner starts it manually on `main` with read-only permissions.
 
 The CI and Apple workflows accept the boolean manual input `cache`, defaulting to `true`.
 Dispatch with `cache=false` for an uncached comparison: all cache restores/saves

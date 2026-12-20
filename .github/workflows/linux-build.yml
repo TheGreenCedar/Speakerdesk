@@ -1,14 +1,6 @@
 name: Fedora package
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/linuxrelease]
-    paths:
-      - .github/workflows/linux-build.yml
-      - packaging/linux/**
-      - scripts/fedora_srpm.sh
-      - scripts/*linux*.sh
-      - tests/linux_*.py
 permissions:
   contents: read
 concurrency:
@@ -16,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   fedora:
-    if: github.repository == 'TheGreenCedar/Speakerdesk' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/linuxrelease')
+    if: github.repository == 'TheGreenCedar/Speakerdesk' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -29,6 +21,6 @@ jobs:
           git archive "$GITHUB_SHA" | docker buildx build --platform linux/amd64 --no-cache \
             --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")" \
             --file packaging/linux/Containerfile --output type=local,dest=release/fedora -
-      - uses: TheGreenCedar/LinuxRelease@e7191e9ad525ecbdbfda0e02ec1445d48b092e80 # LinuxRelease handoff v1
+      - uses: TheGreenCedar/LinuxRelease@1add2f5d592fd69c64a251ce5f370dd35dc6c09d # LinuxRelease handoff v1
         with:
           directory: release/fedora

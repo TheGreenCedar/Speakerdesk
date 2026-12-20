@@ -54,8 +54,10 @@ suggested combination. In-app dictation works without this permission.
 
 ### Build and hand off a Fedora candidate
 
-Run **Fedora package** on `main` in GitHub Actions. During integration, changes
-to the Fedora packaging paths on `codex/linuxrelease` also trigger a test run.
+From a [LinuxRelease checkout](https://github.com/TheGreenCedar/LinuxRelease), run
+`python3 -m scripts.candidate speakerdesk --build` to start **Fedora package**
+on `main` and review the result. To reuse a successful GitHub Actions run,
+replace `--build` with `--run RUN_ID`.
 The workflow prepares an unsigned source RPM from the selected Git commit,
 installs its declared build dependencies in a fresh Fedora 45 container and
 rebuilds it offline. A separate container installs the resulting RPM with DNF
