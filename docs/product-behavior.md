@@ -47,7 +47,7 @@ Silero v6 runs on two views of the original audio: raw, and a peak-conditioned v
 
 Owner: `core/src/live.rs`, `host/src/routes/refinement.rs`.
 
-- Linux uses the default input and output from PipeWire or PulseAudio. A default device change interrupts capture. Choose the intended devices in Sound settings before recording again.
+- Linux uses the default input and output from PipeWire or PulseAudio. A filtered microphone such as EasyEffects works when its input can be traced to the selected mic. Changing a selected device or a capture stream’s endpoint interrupts recording, including on resume. Choose the intended devices in Sound settings before recording again.
 - Windows and Linux microphone recording includes echo cancellation and noise suppression using a small model bundled with the app; it needs no separate download or setup choice. Its playback reference follows the default speaker endpoint even when **System audio** is unchecked. That checkbox controls what is retained and transcribed; a private cancellation reference never becomes a saved system track. Capture fails visibly if required processing is unavailable instead of silently substituting unprocessed audio.
 - In live meetings and imports, Speakerdesk can keep a sentence together when the same speaker pauses briefly and continues. Extending the usual half-second pause to 0.65 seconds requires one matching voice on both sides.
 - Live meetings show provisional text, which becomes canonical utterances as speech settles. Rolling refinement improves canonical text during the meeting. Stop runs a bounded larger-context pass before the meeting is finalized.

@@ -1,6 +1,6 @@
 Name:           speakerdesk
 Version:        0.8.3
-Release:        5%{?dist}
+Release:        6%{?dist}
 Summary:        Record meetings, transcribe audio and dictate notes locally
 License:        MIT AND Apache-2.0 AND BSD-3-Clause AND OFL-1.1 AND MPL-2.0
 URL:            https://github.com/TheGreenCedar/Speakerdesk
@@ -12,7 +12,7 @@ BuildRequires:  rust >= 1.99
 BuildRequires:  git-core tar zstd
 BuildRequires:  gcc-c++ cmake ninja-build make python3 >= 3.13
 BuildRequires:  pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel
-BuildRequires:  pulseaudio-libs-devel json-glib-devel at-spi2-core-devel
+BuildRequires:  pulseaudio-libs-devel pipewire-devel json-glib-devel at-spi2-core-devel
 BuildRequires:  libappindicator-gtk3-devel libxdo-devel openssl-devel
 BuildRequires:  desktop-file-utils appstream
 Requires:       libappindicator-gtk3%{?_isa}
