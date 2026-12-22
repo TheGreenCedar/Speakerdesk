@@ -4,7 +4,7 @@ Speakerdesk records meetings, labels speakers and lets you write or dictate note
 
 [Download Speakerdesk for Windows x64 or macOS on Apple Silicon](https://rootandruntime.com/software/speakerdesk)
 
-[Build and run the experimental Linux desktop app on Fedora x86-64](docs/linux.md)
+[Install the experimental Linux build on Fedora 45 x86-64](https://github.com/TheGreenCedar/LinuxRelease#install-on-fedora-45-x86-64) · [Fedora setup and troubleshooting](docs/linux.md)
 
 ## Meetings and notes
 
