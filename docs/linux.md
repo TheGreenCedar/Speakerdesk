@@ -1,8 +1,10 @@
 # Speakerdesk for Fedora
 
-This experimental desktop build runs locally on Fedora x86-64. The Fedora RPM receives signed updates through DNF when the COPR repository is enabled. It was tested on Fedora 45 with KDE Plasma, a Ryzen 7 5700X3D and a Radeon RX 7900 XT.
+[Install Speakerdesk on Fedora 45 x86-64](https://github.com/TheGreenCedar/LinuxRelease#install-on-fedora-45-x86-64) with KDE Discover, GNOME Software or DNF. The experimental Linux build comes from the shared `thegreencedar/linux` COPR repository. Keep it enabled for signed updates through DNF.
 
-Open **Speakerdesk** from the application menu. Choose **New meeting**, **Import audio** or **New note**. If models are missing, open **Settings → Transcription models** and complete setup. Allow about 1.53 GB of downloads, 1.64 GiB for a fresh model set after setup and extra space for recordings and temporary model copies. Models and the library live under `~/.local/share/com.speakerdesk.desktop` by default. Removing the app folder leaves them intact.
+Open **Speakerdesk** from the application menu. Choose **New note** to start typing right away. For transcription and dictation, go to **Settings → Transcription models** and choose **Download models**. The models take about 1.53 GB to download and 1.76 GB on disk. Allow extra space for recordings and temporary model copies.
+
+Models and the library live under `~/.local/share/com.speakerdesk.desktop` by default. Removing the RPM leaves them intact.
 
 ## Recording and dictation
 
@@ -29,15 +31,15 @@ In a separate three-voice test, 29 of 36 isolated tracks were clean enough for a
 
 The stricter temporary matching policy is specific to the Linux ReDimNet2-B6 model. It requires two solo references, a score of at least 0.80 and a lead of 0.15. In a small check with four synthetic Flite voices, 11 of 12 solo queries matched and four of six two-voice mixtures matched both speakers. These tests measure matching only. They do not establish real meeting accuracy.
 
-Tests used synthetic speech on virtual devices, isolated KDE Wayland and X11 sessions, and a simulated shortcut portal with a real GTK text field. Recording also worked on KDE with a USB microphone and EasyEffects processing the input. Room echo and insertion into other kinds of controls still need testing.
+Tests ran on Fedora 45 with KDE Plasma, a Ryzen 7 5700X3D and a Radeon RX 7900 XT. They used synthetic speech on virtual devices, isolated KDE Wayland and X11 sessions, and a simulated shortcut portal with a real GTK text field. Recording also worked on KDE with a USB microphone and EasyEffects processing the input. Room echo and insertion into other kinds of controls still need testing.
 
 ## Fedora 45 RPM and COPR
 
-On Fedora 45 x86-64, enable [thegreencedar/linux](https://copr.fedorainfracloud.org/coprs/thegreencedar/linux/) once with `dnf copr enable thegreencedar/linux`. Install with `dnf install speakerdesk` or update with `dnf upgrade --refresh speakerdesk`. These commands need administrator privileges.
+To update an existing COPR installation, run `sudo dnf upgrade --refresh speakerdesk`.
 
 If you already have the local RPM, open it in Discover or install it with
-`dnf install ./speakerdesk-0.8.3-6.fc45.x86_64.rpm` with administrator
-authorization. Fedora supplies WebKitGTK and the tray library. Run
+`dnf install ./speakerdesk-VERSION-RELEASE.fc45.x86_64.rpm` with administrator
+authorization, substituting the filename of your RPM. Fedora supplies WebKitGTK and the tray library. Run
 `/usr/bin/speakerdesk` to select the RPM explicitly. The old per-user
 launcher may appear alongside the new one. Linux uses
 `com.speakerdesk.Speakerdesk` for the portal and launcher. KDE treats IDs

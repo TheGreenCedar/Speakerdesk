@@ -1,6 +1,6 @@
 # Architecture
 
-Speakerdesk is one executable that runs in three modes, plus native helpers. [Linux on Fedora](linux.md) is a local development build. The application is released for Apple Silicon macOS and [Windows x64](https://rootandruntime.com/software/speakerdesk). Windows qualification covers the available AMD PC; see [Windows qualification](../experiments/windows/README.md) for evidence and remaining limits. See [ADR-0001](adr/0001-rust-core-inference-child.md) for why inference lives in a separate process.
+Speakerdesk is one executable that runs in three modes, plus native helpers. Speakerdesk is available for [Apple Silicon macOS and Windows x64](https://rootandruntime.com/software/speakerdesk) and as an experimental RPM for [Fedora 45 x86-64](linux.md). Windows qualification covers the available AMD PC; see [Windows qualification](../experiments/windows/README.md) for evidence and remaining limits. See [ADR-0001](adr/0001-rust-core-inference-child.md) for why inference lives in a separate process.
 
 For feature entry points, targeted checks and debugging paths, start with
 [Maintaining Speakerdesk](maintaining.md).
@@ -142,7 +142,7 @@ A focused local editor can request registration or a fixed permission action thr
 
 Only an OS shortcut captures a destination outside the editor. The native shell keeps the OS field identity and selection, checks the local page and session, and consumes the destination once. The page signals readiness through a fixed title without any words in it. The shell rechecks focus, selection and length before writing directly. Another app can change state between the last check and the write. See [product behavior](product-behavior.md#notes-and-dictation) for supported controls and recovery.
 
-On Linux, the window and the shortcut helper use the desktop entry ID `com.speakerdesk.desktop`. The helper registers its own connection before asking the XDG GlobalShortcuts portal to bind a shortcut. The window shows the pending request while the desktop waits for approval.
+On Linux, the window and the shortcut helper use the app ID `com.speakerdesk.Speakerdesk`. The library stays under `com.speakerdesk.desktop`. The helper registers its own connection before asking the XDG GlobalShortcuts portal to bind a shortcut. The window shows the pending request while the desktop waits for approval.
 The shell validates the helper at each launch and executes the checked file
 descriptor. A separate helper keeps a reference to a focused, editable
 AT-SPI text field. It rejects selections and password roles and rechecks
