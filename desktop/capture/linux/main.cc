@@ -1,5 +1,6 @@
 // PulseAudio's native protocol also works on PipeWire's Pulse server. All
 // stream operations and producer fences run on this one thread.
+#include "filtered_input.h"
 #include <json-glib/json-glib.h>
 #include <pulse/pulseaudio.h>
 #include <poll.h>
@@ -137,32 +138,50 @@ struct Capture {
     }
 
     bool defaults_changed = false;
+    struct Defaults {
+        std::string source, sink;
+    } selected;
 
-    // DONT_MOVE pins the streams, but a desktop can select a different
-    // default device without disconnecting the previous one. Check before
-    // publishing any more audio, including after a pause.
-    void verify_defaults() {
-        struct Defaults {
-            std::string source, sink;
-        } defaults;
-        defaults_changed = false;
-        auto* op = pa_context_get_server_info(context, [](pa_context*, const pa_server_info* info, void* data) {
-            auto& result = *static_cast<Defaults*>(data);
-            if (!info) return;
-            if (info->default_source_name) result.source = info->default_source_name;
-            if (info->default_sink_name) result.sink = info->default_sink_name;
-        }, &defaults);
+    void complete(pa_operation* op) {
         require(op, "Cannot check audio devices.");
         const auto deadline = Clock::now() + 1s;
         while (pa_operation_get_state(op) == PA_OPERATION_RUNNING && Clock::now() < deadline) {
             pump();
             usleep(1000);
         }
-        if (pa_operation_get_state(op) == PA_OPERATION_RUNNING) pa_operation_cancel(op);
+        const bool done = pa_operation_get_state(op) == PA_OPERATION_DONE;
+        if (!done) pa_operation_cancel(op);
         pa_operation_unref(op);
-        require(!defaults.sink.empty() && system.device == defaults.sink + ".monitor" &&
-                    (!microphone || mic.device == defaults.source),
+        require(done, "Cannot check audio devices.");
+    }
+
+    // Compare server defaults with their own pre-open snapshot. PipeWire can
+    // put a filter between the selected microphone and our pinned stream.
+    // Source::ready independently checks that the stream stays on that route.
+    void verify_defaults() {
+        Defaults defaults;
+        defaults_changed = false;
+        complete(pa_context_get_server_info(context, [](pa_context*, const pa_server_info* info, void* data) {
+            auto& result = *static_cast<Defaults*>(data);
+            if (!info) return;
+            if (info->default_source_name) result.source = info->default_source_name;
+            if (info->default_sink_name) result.sink = info->default_sink_name;
+        }, &defaults));
+        require(!defaults.sink.empty() && (!microphone || !defaults.source.empty()),
+                "Check the default input and output in Sound settings.");
+        if (selected.sink.empty()) selected = defaults;
+        require(selected.sink == defaults.sink && (!microphone || selected.source == defaults.source),
                 "The default audio device changed. Check Sound settings and start a new meeting.");
+        require(!microphone || !selected.source.ends_with(".monitor"),
+                "Select a microphone as the default input in Sound settings.");
+    }
+
+    void verify_routes() {
+        require(system.device == selected.sink + ".monitor",
+                "Cannot capture the selected output. Check Sound settings.");
+        if (!microphone || mic.device == selected.source) return;
+        require(filtered_input(selected.source, mic.device),
+                "Cannot verify the microphone route. Check the filter input and Sound settings.");
     }
 
     void resume() {
@@ -180,12 +199,15 @@ struct Capture {
             [](pa_context*, pa_subscription_event_type_t, uint32_t, void* data) {
                 static_cast<Capture*>(data)->defaults_changed = true;
             }, this);
-        auto* subscription = pa_context_subscribe(context, PA_SUBSCRIPTION_MASK_SERVER, nullptr, nullptr);
-        require(subscription, "Cannot watch audio devices.");
-        pa_operation_unref(subscription);
+        bool subscribed = false;
+        complete(pa_context_subscribe(context, PA_SUBSCRIPTION_MASK_SERVER,
+            [](pa_context*, int ok, void* data) { *static_cast<bool*>(data) = ok != 0; }, &subscribed));
+        require(subscribed, "Cannot watch audio devices.");
+        verify_defaults();
         if (microphone) mic.open(context, position);
         if (monitor) system.open(context, position);
         while (!mic.ready() || !system.ready()) wait();
+        verify_routes();
         verify_defaults();
         started_at = last_clock = Clock::now();
         active = true;

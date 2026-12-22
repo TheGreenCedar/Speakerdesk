@@ -253,8 +253,17 @@ The Linux helper reads the default mono microphone and stereo output
 monitor at 16 kHz via PulseAudio or PipeWire's Pulse server. Both streams
 start on one monotonic timeline. It drains buffered samples before each
 250 ms progress fence and reports only their common prefix. A microphone-only
-meeting still takes a private echo reference. A default route change interrupts
-the recording. Pause releases the devices and resume checks their identities.
+meeting still takes a private echo reference. Record the server defaults before
+opening the streams and check them again after opening, on server changes
+and on resume. PipeWire can route the microphone through a virtual source
+such as EasyEffects. Track that stream separately from the selected input.
+At start and resume, inspect the PipeWire links for redirected inputs. Accept
+a virtual source only when all upstream paths lead to the selected microphone.
+This checks the route at open time. It cannot detect internal rewiring of a
+filter during a recording when both defaults and stream endpoints stay fixed.
+A different physical microphone, output monitor used as a microphone, or
+unexpected playback reference fails capture. Pause releases both streams.
+Resume must match both the original defaults and the original stream routes.
 
 The Windows helper owns WASAPI devices on one STA thread and stamps microphone
 and loopback samples on the QPC clock. Its raw capture capability qualifies
