@@ -1,6 +1,6 @@
 Name:           speakerdesk
-Version:        0.8.3
-Release:        7%{?dist}
+Version:        0.8.4
+Release:        1%{?dist}
 Summary:        Record meetings, transcribe audio and dictate notes locally
 License:        MIT AND Apache-2.0 AND BSD-3-Clause AND OFL-1.1 AND MPL-2.0
 URL:            https://github.com/TheGreenCedar/Speakerdesk
