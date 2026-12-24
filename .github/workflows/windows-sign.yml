@@ -17,7 +17,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 65
     env:
-      SOURCE_SHA: fa6dd0ae71a7221ccd682d80da4e793ea4615b0f
+      SOURCE_SHA: 80a9a850b441f722c1985db1df2590466611b4ba
       CARGO_BUILD_JOBS: "3"
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
@@ -39,8 +39,8 @@ jobs:
           toolchain: 1.99.0
       - name: Check the reviewed main source, tree and model inventory
         run: |
-          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne '5a605f0ac7943241b721b1740cd97f1e8961576f' -or (git status --porcelain)) { throw 'Wrong checkout' }
-          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.3') { throw 'Version changed' }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne '2823ffea886c71d77df3d9a97949cab0c31a8216' -or (git status --porcelain)) { throw 'Wrong checkout' }
+          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.4') { throw 'Version changed' }
           $models = @(Get-Content crates/models/src/windows-model-artifacts.json -Raw | ConvertFrom-Json | ForEach-Object { $_ })
           $models += Get-Content crates/host/src/three-voice-artifact.json -Raw | ConvertFrom-Json
           if (($models.id -join ',') -cne 'silero-speech,nemotron,cohere-nano-onnx,whisper-language,redimnet2-b6,mossformer2-16k,mossformer2-3spk') { throw 'Expected seven setup models' }
@@ -66,7 +66,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           ./scripts/build_windows.ps1 -OutputDirectory "$env:RUNNER_TEMP\unsigned"
           $m = Get-Content "$env:RUNNER_TEMP\unsigned\artifact-manifest.json" -Raw | ConvertFrom-Json
-          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.3' -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected warm-up inputs' }
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.4' -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected warm-up inputs' }
           if ((Get-FileHash "$env:RUNNER_TEMP\unsigned\$($m.installer.name)").Hash -ne $m.installer.sha256) { throw 'Unexpected installer hash' }
           if (git status --porcelain) { throw 'Source changed' }
       - name: Recheck reviewed main before login
@@ -90,7 +90,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           ./scripts/build_windows.ps1 -Sign -DeferUpdaterSignature -SigningTools "$env:RUNNER_TEMP\tools-sd" -SigningMetadata "$env:RUNNER_TEMP\metadata.json" -OutputDirectory "$env:RUNNER_TEMP\signed"
           $m = Get-Content "$env:RUNNER_TEMP\signed\artifact-manifest.json" -Raw | ConvertFrom-Json
-          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.3' -or $m.public_ready -or $m.authenticode_status -ne 'Valid' -or $m.updater_signature.pending -ne $true) { throw 'Unexpected package metadata' }
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.4' -or $m.public_ready -or $m.authenticode_status -ne 'Valid' -or $m.updater_signature.pending -ne $true) { throw 'Unexpected package metadata' }
           Write-Output "Verified installer SHA256 $($m.installer.sha256)"
       - name: Preserve the signed outputs in an encrypted archive
         if: always() && !cancelled()
@@ -107,28 +107,23 @@ jobs:
           }
           $receiver = @'
           -----BEGIN CERTIFICATE-----
-          MIIEHDCCAoSgAwIBAgIUcfT/nTvlM3kxix5CXPgnIcr+GZMwDQYJKoZIhvcNAQEL
-          BQAwLjEsMCoGA1UEAwwjU3BlYWtlcmRlc2sgMC44LjMgYXJ0aWZhY3QgdHJhbnNm
-          ZXIwHhcNMjYxMjEzMTExODA0WhcNMjYxMjIzMTExODA0WjAuMSwwKgYDVQQDDCNT
-          cGVha2VyZGVzayAwLjguMyBhcnRpZmFjdCB0cmFuc2ZlcjCCAaIwDQYJKoZIhvcN
-          AQEBBQADggGPADCCAYoCggGBAKRrUIABwwMxOmqW7fTCl9lV7uGJmli92HzgLg8S
-          ECCw2HOU9mc3gry2q+pkQy/2tJBRiIBt8EWPs2KlUERjPb3VJvFjxoppwsoYHXue
-          ycQDFbJpxQHlLD6YfhDqw94RfAAv1qM6SQ3zdM1TVbYH0GTYXCXAeF62PrdTlJ+M
-          vRzDicDrgHm9/XLfROo/wbSlQXIgvEs5pAThkqYHM3vEBPpqPH6yGpX02XSXZVDZ
-          cPeSIXHSsckKiOLcv2o+2qomhIXHAZY7Y0TR/TTrsDP56YgTh7husIQK8anyi8r/
-          R1PovZI0hzaRrJLGtYe6nmHURl89C4qkDHquefg0DEyL0NoL+2ntoNkDeZf8pCwp
-          ZSs9zWUz3B7kWomBw9jj+bx1+NB1TEOrYAI9faX2Y0oj5jea5IA5nrvqksf/7blm
-          t3rnkCgywUxtKKLerodr+5XKYi5e5/jNSmmjLwzmEapww8UmHlhDAbi7v8xExE76
-          nNPWyvMFEFt28vejUc1sccHHywIDAQABozIwMDAdBgNVHQ4EFgQUbjmoqFwJ0Wrv
-          Rjt7ZePjy65+vK8wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEA
-          abW3DFP8CFTpPGCpgP92C58E0eXs0x0cAPpYwQZO3+BGdAYRGSKbAFs83s+YvgNP
-          3sLeDeokN+EAqpfPV6PhzTfR3MclcAcitSN7ADc0MPsvIucikiO3hsClDkmL+NMM
-          FCvvrlSJKDpb0rnixt5A/pecPqgHN6H7Fsud+MdUe5D71f6lJF0lTXlLW488gp0e
-          L1MldPf5EQyWSPJjaZQY33FafHvZ8KAU/TnQaJIE1IwJJBeysxjXQQWJSstvYAVA
-          DoN+ppDBL4JAeba0NfFPPuuFrWFAHAgsbALx+VoS1Ice8NnWKlMiWdgyiVxPcfuk
-          tsCP8UK1qPcs94p6Z99/r9FF2Tpr9nOEcCxyex+IYpuBkMUXsudhwcNbjN5TmzDK
-          08OLrdf0Od363F9Uju61X4CYJRv3WxJ94bTjCsEQ930zKSm/C4AYTLg9EDdryGaz
-          p7G8N9Ooo5zf3oGa+GpNNTe00emOQPGlSM6voPTkDF97dNu4V+nD0QLnna+5CPR2
+          MIIDHDCCAgSgAwIBAgIUE9zyj9kf95UD+EMqmRrxKQjOAR0wDQYJKoZIhvcNAQEL
+          BQAwLjEsMCoGA1UEAwwjU3BlYWtlcmRlc2sgMC44LjQgYXJ0aWZhY3QgdHJhbnNm
+          ZXIwHhcNMjYxMjI0MjIzMzAxWhcNMjcwMTAzMjIzMzAxWjAuMSwwKgYDVQQDDCNT
+          cGVha2VyZGVzayAwLjguNCBhcnRpZmFjdCB0cmFuc2ZlcjCCASIwDQYJKoZIhvcN
+          AQEBBQADggEPADCCAQoCggEBAKTI/wDS6luco33duXlykfb4O3TjvZx7Er6mBIG5
+          NL40hL2pcOLtwzFlSrcYbqAG0C2r0zxhEnBqancSoUpsyieBhgZN3uT81YUgb2f/
+          pdcT9ZkKUUARKto1i8KwS0f0Cg8Uv+a7Ax+eW1ir/vp0oLtjD5sCpleyzxBAKjec
+          a4QA6vnaV52pvkM1UmI/k2K6kdz03J0bWi/yxGJ2j1nLdlN7WQKqFmGpwNtYOJlm
+          yGlojOScvj6P5IZmL4w8jD5uIsHdRyedUaDbKH+vUlkYRwf9aeADYzEDDGh2MBuB
+          LQT6g2wlYBQuQyc7u7Yhk/053xOxkD+eFl5eVaoMygaOlNUCAwEAAaMyMDAwHQYD
+          VR0OBBYEFK0a5/zcfodIE2fTlbbOEX1nuqC5MA8GA1UdEwEB/wQFMAMBAf8wDQYJ
+          KoZIhvcNAQELBQADggEBAHgFPoxGK1riXeUsD71w3zNRigHODJ1QPMHVDDTsC8f+
+          9wuU3NbuolW/pQRyoDWrWIXNZe63xpuvIFP5BScooBLIEVupG1pGTgIZeAaWAgFL
+          s84U5O6xpLSlZpUt9u01nTw11F0t0KzVyMkr/dcFIgrMV7jPjbK6mPkMYALyOd/N
+          M5JH0HFQqYl9tY99zPH0C8Hq/7rSuBdQ5fwGWCLAKFJ66KPD6uJfq2ODYeCabbJm
+          fJTNt3ZxgZ3vBTs6DzaWy9QlryRrkYz0GwJ8/nzHkbDP1sxcSs69fc6i3skR6Yqs
+          RKJoxM5ej8TA8kRq3tBM4ijGs2jAI9xtbubVrk60RQg=
           -----END CERTIFICATE-----
           '@
           Set-Content -Encoding ascii -Path "$env:RUNNER_TEMP\receiver.crt" -Value $receiver
