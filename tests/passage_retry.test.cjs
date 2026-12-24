@@ -562,3 +562,20 @@ test('cancel uses the existing job route, retains words and freezes only the req
   assert.equal(f.run('request.options.method'),'POST');assert.equal(f.run('doc.segments[0].text'),'Words 0');
   assert.equal(f.document.getElementById('editor').inert,false);assert.equal(f.run('!!selected.passage_retry'),false);
 });
+test('stopped repair panel refreshes incoming updates while summary or button is focused and keeps active select open',()=>{
+  const f=frontend(path.resolve(__dirname,'..'));f.seed(1);
+  f.run("doc.segments[0].refinement_state='provisional';doc.segments[0].refinement_issue={kind:'accuracy',message:'Initial issue.'};renderLiveSegments()");
+  const summary=f.document.getElementById('segments').querySelector('.passage-repair summary');
+  summary.focus();
+  f.document.getElementById('segments').querySelector('.passage-repair').open=true;
+  f.run("doc.segments[0]={...doc.segments[0],retry_candidate:{id:'cand-1',language:'fr',text:'Bonjour tout le monde',error:null},machine_revision:2};renderLiveSegments()");
+  const updated=f.document.getElementById('segments').children[0];
+  assert.match(updated.querySelector('.retry-result').textContent,/Bonjour tout le monde/);
+  assert.equal(updated.querySelector('.passage-repair').open,true);
+  assert.equal(f.document.activeElement.tagName,'SUMMARY');
+  const select=updated.querySelector('.passage-retry select');
+  select.focus();
+  f.run("doc.segments[0]={...doc.segments[0],refinement_issue:{kind:'accuracy',message:'Updated while selecting.'}};renderLiveSegments()");
+  assert.equal(f.document.activeElement,select,'An actively focused language select must stay connected');
+  assert.match(updated.querySelector('.passage-issue').textContent,/Updated while selecting/);
+});

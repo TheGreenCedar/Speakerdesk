@@ -86,7 +86,7 @@ and gzip. From a Git checkout with the packaging files tracked, run
 
 ```bash
 bash scripts/fedora_srpm.sh
-rpmbuild --rebuild release/fedora/speakerdesk-0.8.3-6.fc45.src.rpm
+rpmbuild --rebuild release/fedora/speakerdesk-0.8.4-1.fc45.src.rpm
 ```
 
 Source preparation needs network access on a cold cache. Increment
@@ -100,7 +100,7 @@ From the checkout root, use a new app folder without spaces. Both staging and la
 
 ```bash
 bash scripts/build_linux.sh
-app="$HOME/.local/opt/speakerdesk-fedora-0.8.3"
+app="$HOME/.local/opt/speakerdesk-fedora-0.8.4"
 mkdir -p "$HOME/.local/opt"
 bash scripts/stage_linux.sh "$app"
 bash scripts/register_linux.sh "$app"

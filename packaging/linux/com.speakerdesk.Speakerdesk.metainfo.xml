@@ -48,6 +48,12 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.4" date="2026-12-24">
+      <description>
+        <p>Aligned live EchoMixer microphone VAD gain with rolling refinement and fixed transcript review UI issues including status labels, Retry transcription updates, passage menu icons, truncation, duplicate retention copy, and short leading unassigned word display.</p>
+      </description>
+      <url type="details">https://github.com/TheGreenCedar/Speakerdesk/releases/tag/v0.8.4</url>
+    </release>
     <release version="0.8.3" date="2026-12-13">
       <description>
         <p>Fixed playback of separated voices immediately after a meeting finishes processing.</p>

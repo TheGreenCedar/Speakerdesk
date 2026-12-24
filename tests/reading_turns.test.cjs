@@ -46,6 +46,27 @@ test('a bounded unassigned tail remains inline with explicit uncertainty and unc
   assert.match(card(f).querySelector('textarea').getAttribute('aria-label'),/Full passage 00:00.000–05:39.000/);
 });
 
+test('a bounded unassigned lead remains inline with explicit uncertainty and unchanged acoustic ownership',()=>{
+  const f=fixture([{text:'Some ',speaker:'unassigned',attribution:'unknown'},
+    {text:'confirmed words follow.',speaker:'speaker_0',start:1,end:4}]);
+  f.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];window.original=JSON.stringify(doc);renderSegments()");
+  const rows=card(f).querySelectorAll('.reading-turn');
+  assert.equal(rows.length,1);assert.equal(rows[0].dataset.attribution,'single_with_unassigned');
+  const span=rows[0].querySelector('.reading-turn-unassigned');
+  assert.equal(span.textContent,'Some ');
+  assert.equal(span.getAttribute('aria-label'),'Unassigned words: Some ');
+  assert.equal(rows[0].querySelector('.reading-turn-time'),null);
+  assert.equal(rows[0].querySelector('.reading-turn-words').textContent,'Some confirmed words follow.');
+  assert.equal(f.run('JSON.stringify(doc)===original'),true);
+  card(f).querySelector('.edit-whole-passage').click();
+  assert.equal(card(f).querySelector('textarea').value,'Some confirmed words follow.');
+  const longer=fixture([{text:'This longer unassigned opening has more than six words. ',speaker:'unassigned',attribution:'unknown'},
+    {text:'Confirmed words follow.',speaker:'speaker_0',start:1,end:4}]);
+  longer.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];renderSegments()");
+  assert.equal(card(longer).querySelectorAll('.reading-turn').length,2);
+  assert.match(card(longer).querySelectorAll('.reading-turn')[0].textContent,/unassigned/i);
+});
+
 test('canonical unassigned words use current temporal concurrency, never candidate union, for overlap warnings',()=>{
   const f=fixture(parts);
   f.run(`(()=>{const s=doc.segments[0];delete s.reading_turns;

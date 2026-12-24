@@ -582,13 +582,17 @@ function refreshReadingTurnView(card,segment) {
       }
       paragraphs.push(turn);
     }
-    // A short uncertain tail stays inline under its own explicit attribution.
-    // It does not acquire the preceding speaker or an invented timestamp.
+    // A short uncertain edge stays inline under its own explicit attribution.
+    // It does not acquire the neighbouring speaker or an invented timestamp.
     const tail=paragraphs.at(-1),previous=paragraphs.at(-2);
     if(paragraphs.length===2 && previous?.attribution==='single' && previous.start!==null &&
        segment.speaker===previous.speaker && segment.speaker_candidates?.length===1 && shortUnknown(tail)) {
       previous.text+=tail.text;previous.slices.push(...tail.slices);previous.includesUnassigned=true;
       previous.start=previous.end=null;paragraphs.pop();
+    }else if(paragraphs.length===2 && tail?.attribution==='single' && tail.start!==null &&
+       segment.speaker===tail.speaker && segment.speaker_candidates?.length===1 && shortUnknown(previous)) {
+      tail.text=previous.text+tail.text;tail.slices.unshift(...previous.slices);tail.includesUnassigned=true;
+      tail.start=tail.end=null;paragraphs.shift();
     }
     for(const turn of paragraphs) {
       const row=node('section',undefined,'reading-turn');
@@ -773,7 +777,9 @@ function refreshPassageLanguageIssue(body,segment) {
     message.textContent=explanation+(segment.text.trim()?' Your current words are kept.':'');
   }else if(segment.refinement_issue?.kind==='accuracy') {
     if(!message){message=node('p',undefined,'passage-review passage-issue');body.insertBefore(message,repair);}
-    message.textContent=`Accuracy exception: ${segment.refinement_issue.message} Current words and original audio are kept.`;
+    const detail=String(segment.refinement_issue.message || '').trim();
+    const mentionsRetention=/\b(retained|kept)\b/i.test(detail);
+    message.textContent=`Accuracy exception: ${detail}${mentionsRetention?'':' Current words and original audio are kept.'}`;
   }else message?.remove();
   const summary=repair?.querySelector('summary');
   if(summary)summary.textContent=blocked?'Choose passage language':'Retry transcription';
@@ -1200,7 +1206,7 @@ function groupConsecutivePassages(host) {
     const section=card.dataset.transcriptSection || 'transcript',start=section!==previousSection;
     const continuation=!start && previous && !card.dataset.separationEpisode && !previous.dataset.separationEpisode && isSpeakerTrack(card.dataset.speaker) && speakerIdentity(previous.dataset.speaker)===speakerIdentity(card.dataset.speaker);
     setPassageClass(card,'speaker-continuation',!!continuation);
-    const exception=!!card.querySelector('.review-tag:not(.routine-state),.refinement-badge:not(.routine-state)');
+    const exception=!!card.querySelector('.review-tag:not(.routine-state),.refinement-badge:not(.routine-state),.passage-issue');
     const compact=continuation && !exception;
     setPassageClass(card,'has-passage-menu',!!compact);
     let menu=card.querySelector('.passage-actions-menu');
