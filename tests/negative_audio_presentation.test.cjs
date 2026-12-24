@@ -11,6 +11,8 @@ test('finished accuracy exceptions keep their reason beside retained words witho
     doc.segments[0].refinement_issue={kind:'accuracy',message:'The bounded decode returned no complete words.'};
     renderSegments();renderRefinementStatus();`);
   assert.match(f.document.getElementById('refinement-status').textContent,/finished.*exception/i);
+  assert.equal(f.document.getElementById('processing-label').textContent,'1 passage exception');
+  assert.doesNotMatch(f.document.getElementById('processing-label').textContent,/Processing/i);
   assert.match(f.document.getElementById('segments').children[0].textContent,/bounded decode/);
   assert.equal(f.document.getElementById('segments').children[0].querySelector('.passage-issue').closest('.rolling-review'),null);
   assert.equal(f.document.getElementById('pending-phrases').hidden,true);
@@ -249,4 +251,48 @@ test('a replaced saved passage cannot be edited through its old repair timing in
   assert.equal(f.run('doc.segments[0].end'),30);
   assert.equal(f.run('dirty'),false,'A detached inspector must not schedule a whole-document save');
   assert.match(f.document.getElementById('notice').textContent,/open the current passage/);
+});
+
+test('processing label reflects active refinement without prefixing finished exceptions',()=>{
+  const f=frontend(root);f.seed(2);
+  f.run(`selected.rolling_refinement={version:1};selected.refinement_status='refining';
+    doc.segments[0].refinement_issue={kind:'accuracy',message:'No complete words.'};
+    doc.segments[1].refinement_issue={kind:'accuracy',message:'No complete words.'};
+    renderRefinementStatus();`);
+  assert.equal(f.document.getElementById('processing-label').textContent,'Accuracy running… · 2 passage exceptions');
+  f.run(`selected.refinement_status='complete_with_exceptions';renderRefinementStatus();`);
+  assert.equal(f.document.getElementById('processing-label').textContent,'2 passage exceptions');
+  f.run(`selected.refinement_status='complete';delete doc.segments[0].refinement_issue;delete doc.segments[1].refinement_issue;renderRefinementStatus();`);
+  assert.equal(f.document.getElementById('processing-label').textContent,'');
+});
+
+test('accuracy exception avoids duplicate retention phrasing and marks continuation rows as exceptions',()=>{
+  const f=frontend(root);f.seed(2);
+  f.run(`selected.rolling_refinement={version:1};selected.refinement_status='complete_with_exceptions';
+    doc.segments[0].speaker='speaker_0';doc.segments[1].speaker='speaker_0';
+    doc.segments[1].refinement_issue={kind:'accuracy',message:'The new decode is incomplete or its language could not be routed; previous words and audio are retained.'};
+    renderSegments();`);
+  const card=f.document.getElementById('segments').children[1];
+  const issue=card.querySelector('.passage-issue').textContent;
+  assert.match(issue,/retained\.$/);
+  assert.doesNotMatch(issue,/Current words and original audio are kept/);
+  assert.ok(card.classList.contains('passage-exception'),'Accuracy exception continuation rows must not be locked to compact column width');
+  assert.equal(card.classList.contains('has-passage-menu'),false);
+  f.run(`doc.segments[1].refinement_issue={kind:'accuracy',message:'Decoder timed out.'};renderSegments();`);
+  assert.match(f.document.getElementById('segments').children[1].querySelector('.passage-issue').textContent,/Decoder timed out\. Current words and original audio are kept\.$/);
+});
+
+test('renderLiveSegments renders all lucide icon placeholders',()=>{
+  const f=frontend(root);f.seed(2,'recording');
+  f.context.lucide={createIcons({nameAttr}){
+    for(const el of [...f.document.querySelectorAll(`[${nameAttr}]`)]) {
+      const svg=f.document.createElement('svg');
+      svg.setAttribute('data-icon',el.getAttribute('data-lucide') || '');
+      el.replaceWith(svg);
+    }
+  }};
+  f.run('renderLiveSegments()');
+  const host=f.document.getElementById('segments');
+  assert.ok(host.querySelectorAll('svg').length>0,'Live passage action icons must be rendered as SVG elements');
+  assert.equal(host.querySelectorAll('i[data-lucide]').length,0,'No unrendered i[data-lucide] elements may remain after renderLiveSegments');
 });

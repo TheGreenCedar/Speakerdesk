@@ -63,7 +63,8 @@ function renderRefinementStatus() {
     $('refinement-toggle').textContent='Choose passage language';
   }
   const exceptions=(doc?.segments || []).filter(row=>!row.deleted && row.refinement_issue).length;
-  $('processing-label').textContent=status==='unresolved' && selected?.refinement_error?'Processing interrupted':exceptions?`Processing · ${exceptions} passage ${exceptions===1?'exception':'exceptions'}`:['waiting','refining'].includes(status)?'Accuracy running…':'';
+  const exceptionText=exceptions?`${exceptions} passage ${exceptions===1?'exception':'exceptions'}`:'';
+  $('processing-label').textContent=status==='unresolved' && selected?.refinement_error?'Processing interrupted':['waiting','refining'].includes(status)?(exceptionText?`Accuracy running… · ${exceptionText}`:'Accuracy running…'):exceptionText;
   if(status==='unresolved' && selected?.refinement_error)$('processing-details').open=true;
 }
 async function toggleRefinement() {
@@ -242,12 +243,31 @@ function refreshStoppedPassageRepair(card,segment,signature) {
   if(host.parentElement!==parent && (visible || !host.contains(document.activeElement)))parent.append(host);
   const visibleSource=()=>doc.segments.find(row=>row.id===segment.id)===segment && card.querySelector('textarea').value===segment.text;
   const key=JSON.stringify([signature,isLive(),selected.status,!!selected.passage_retry,!!selected.passage_separation,hasPassageDrafts(),hasPendingPassageSaves(),visibleSource()]);
-  if(host.dataset.signature===key || host.contains(document.activeElement))return;
+  if(host.dataset.signature===key)return;
+  const active=host.contains(document.activeElement)?document.activeElement:null;
+  if(active?.tagName==='SELECT' && !isLive()) {
+    const repair=host.querySelector('.passage-repair');
+    if(repair) {
+      refreshPassageLanguageIssue(host,segment);
+      if(blocked)repair.open=true;
+    }
+    return;
+  }
   const open=host.querySelector('.passage-repair')?.open;
-  host.replaceChildren();host.dataset.signature=key;
+  const focusSummary=active?.tagName==='SUMMARY';
+  const focusButtonText=active?.tagName==='BUTTON'?active.textContent:null;
+  const previousLanguage=host.dataset.segmentSignature===signature?host.querySelector('.passage-retry select')?.value:null;
+  host.replaceChildren();host.dataset.signature=key;host.dataset.segmentSignature=signature;
   if(!isLive()) {
     appendPassageRepair(host,segment,passageReviewReason(segment),visibleSource);
-    host.querySelector('.passage-repair').open=languageBlockedPassage(segment) || !!open;
+    const repair=host.querySelector('.passage-repair');
+    repair.open=languageBlockedPassage(segment) || !!open;
+    const select=repair.querySelector('.passage-retry select');
+    if(select && previousLanguage && !select.disabled)select.value=previousLanguage;
+    if(!repair.closest('[hidden]')) {
+      if(focusSummary)repair.querySelector('summary')?.focus({preventScroll:true});
+      else if(focusButtonText)Array.from(repair.querySelectorAll('button')).find(button=>button.textContent===focusButtonText && !button.disabled)?.focus({preventScroll:true});
+    }
   }
 }
 function renderLiveSegments() {
@@ -333,5 +353,6 @@ function renderLiveSegments() {
     pane.scrollTop=target?scroll+target.getBoundingClientRect().top-pane.getBoundingClientRect().top-offset:scroll;
   }else pane.scrollTop=scroll;
   renderRefinementStatus();
+  renderIcons();
   refreshPlaybackCards();
 }

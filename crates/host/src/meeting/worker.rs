@@ -614,6 +614,43 @@ fn publish(
     Ok((finished, changed))
 }
 
+fn apply_capture_contracts(config: &mut EngineConfig, dual: bool, capture: &CaptureSnapshot) {
+    if let Some(receipt) = &capture.processing {
+        config.processed_microphone_contract = Some(receipt.sha256.clone());
+    }
+    if let Some(catalog) = &capture.source_catalog {
+        use sha2::{Digest, Sha256};
+        let catalog_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(catalog).expect("catalog JSON"))
+        );
+        if !dual {
+            // Mic-only Windows/Linux capture still owns a cleaned source; the
+            // playback reference is private and never becomes a passage source.
+            config.source_id = catalog["sources"][0]["source_id"]
+                .as_str()
+                .map(str::to_owned);
+        }
+        // Align EchoMixer-cleaned microphone_clean live VAD with rolling refinement
+        // (live::processed_catalog -> import::admit_source): GainMode::Unity without
+        // requiring an Apple capture-processing receipt. SourceRuntime::new clears
+        // processed_microphone_contract for non-microphone sources (system).
+        let has_microphone_clean = catalog["sources"].as_array().is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|source| source["source_id"] == "microphone_clean")
+        });
+        if config.processed_microphone_contract.is_none()
+            && catalog["policy"] == "aligned_aec_microphone_and_original_system_v1"
+            && has_microphone_clean
+            && (dual || config.source_id.as_deref() == Some("microphone_clean"))
+        {
+            config.processed_microphone_contract = Some(catalog_sha256.clone());
+        }
+        config.capture_catalog_sha256 = Some(catalog_sha256);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn worker(
     app: AppState,
@@ -647,23 +684,7 @@ pub(super) async fn worker(
             config.recovery = recovery.as_ref().map(|r| r.boundary.clone());
             let accuracy_audio_budget = config.audio_batch_seconds * speakerdesk_core::live::RATE;
             let folder = app.data_dir().join(id.as_str());
-            if let Some(receipt) = capture.processing {
-                config.processed_microphone_contract = Some(receipt.sha256);
-            }
-            if let Some(catalog) = capture.source_catalog {
-                use sha2::{Digest, Sha256};
-                if !dual {
-                    // Mic-only Windows capture still owns a cleaned source; the
-                    // playback reference is private and never becomes a passage source.
-                    config.source_id = catalog["sources"][0]["source_id"]
-                        .as_str()
-                        .map(str::to_owned);
-                }
-                config.capture_catalog_sha256 = Some(format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&catalog).expect("catalog JSON"))
-                ));
-            }
+            apply_capture_contracts(&mut config, dual, &capture);
             let mut engine = if dual {
                 let mic = RecordingReader::open(folder.join("microphone_clean.wav"))
                     .map_err(|e| e.to_string())?;
@@ -1137,5 +1158,138 @@ mod tests {
         );
         assert_eq!(app.store().get(&id, false).unwrap().unwrap(), recovered);
         assert!(RecoveryPlan::prepare(&mut recovered.clone(), 32037).is_err());
+    }
+
+    #[test]
+    fn echo_source_catalog_enables_unity_without_overriding_apple_receipt() {
+        use sha2::{Digest, Sha256};
+
+        let digest = |value: &Value| {
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(value).expect("catalog JSON"))
+            )
+        };
+        let dual_catalog = json!({
+            "schema_version": 1,
+            "job_id": "fa3d39b0db0844a4840ef1f7fb0b345f",
+            "sample_rate": 16000,
+            "clock": "recording_samples",
+            "policy": "aligned_aec_microphone_and_original_system_v1",
+            "sources": [
+                {"source_id": "microphone_clean", "revision": 1, "basename": "microphone_clean.wav"},
+                {"source_id": "system", "revision": 1, "basename": "system.wav"}
+            ]
+        });
+        let dual_sha = digest(&dual_catalog);
+
+        // 1. Linux/Echo dual capture: no capture.processing receipt, verified source_catalog.
+        let mut cfg = EngineConfig::new("fa3d39b0db0844a4840ef1f7fb0b345f", "auto");
+        let capture = CaptureSnapshot {
+            source_catalog: Some(dual_catalog.clone()),
+            ..Default::default()
+        };
+        apply_capture_contracts(&mut cfg, true, &capture);
+        assert_eq!(cfg.source_id, None);
+        assert_eq!(
+            cfg.capture_catalog_sha256.as_deref(),
+            Some(dual_sha.as_str())
+        );
+        assert_eq!(
+            cfg.processed_microphone_contract.as_deref(),
+            Some(dual_sha.as_str())
+        );
+
+        // 2. Linux/Echo mic-only capture: source_id bound to microphone_clean, Unity enabled.
+        let mic_catalog = json!({
+            "schema_version": 1,
+            "job_id": "fa3d39b0db0844a4840ef1f7fb0b345f",
+            "sample_rate": 16000,
+            "clock": "recording_samples",
+            "policy": "aligned_aec_microphone_and_original_system_v1",
+            "sources": [
+                {"source_id": "microphone_clean", "revision": 1, "basename": "microphone_clean.wav"}
+            ]
+        });
+        let mic_sha = digest(&mic_catalog);
+        let mut cfg = EngineConfig::new("fa3d39b0db0844a4840ef1f7fb0b345f", "auto");
+        let capture = CaptureSnapshot {
+            source_catalog: Some(mic_catalog),
+            ..Default::default()
+        };
+        apply_capture_contracts(&mut cfg, false, &capture);
+        assert_eq!(cfg.source_id.as_deref(), Some("microphone_clean"));
+        assert_eq!(
+            cfg.capture_catalog_sha256.as_deref(),
+            Some(mic_sha.as_str())
+        );
+        assert_eq!(
+            cfg.processed_microphone_contract.as_deref(),
+            Some(mic_sha.as_str())
+        );
+
+        // 3. macOS capture with processing receipt: receipt sha256 is preserved.
+        let receipt_sha = "a".repeat(64);
+        let mut cfg = EngineConfig::new("fa3d39b0db0844a4840ef1f7fb0b345f", "auto");
+        let capture = CaptureSnapshot {
+            processing: Some(crate::capture::ProcessingReceipt {
+                metadata: json!({"classification": "processed"}),
+                catalog: dual_catalog.clone(),
+                sha256: receipt_sha.clone(),
+            }),
+            source_catalog: Some(dual_catalog),
+            ..Default::default()
+        };
+        apply_capture_contracts(&mut cfg, true, &capture);
+        assert_eq!(
+            cfg.capture_catalog_sha256.as_deref(),
+            Some(dual_sha.as_str())
+        );
+        assert_eq!(
+            cfg.processed_microphone_contract.as_deref(),
+            Some(receipt_sha.as_str())
+        );
+
+        // 4. Raw capture (neither receipt nor catalog): stays on QuietSpeech (None).
+        let mut cfg = EngineConfig::new("fa3d39b0db0844a4840ef1f7fb0b345f", "auto");
+        apply_capture_contracts(&mut cfg, false, &CaptureSnapshot::default());
+        assert_eq!(cfg.processed_microphone_contract, None);
+        assert_eq!(cfg.capture_catalog_sha256, None);
+
+        // 5. Unknown policy or system-only catalog: never enables Unity.
+        let wrong_policy = json!({
+            "policy": "unrecognized_policy_v1",
+            "sources": [{"source_id": "microphone_clean"}]
+        });
+        let wrong_sha = digest(&wrong_policy);
+        let mut cfg = EngineConfig::new("fa3d39b0db0844a4840ef1f7fb0b345f", "auto");
+        apply_capture_contracts(
+            &mut cfg,
+            true,
+            &CaptureSnapshot {
+                source_catalog: Some(wrong_policy),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            cfg.capture_catalog_sha256.as_deref(),
+            Some(wrong_sha.as_str())
+        );
+        assert_eq!(cfg.processed_microphone_contract, None);
+
+        let system_only = json!({
+            "policy": "aligned_aec_microphone_and_original_system_v1",
+            "sources": [{"source_id": "system"}]
+        });
+        let mut cfg = EngineConfig::new("fa3d39b0db0844a4840ef1f7fb0b345f", "auto");
+        apply_capture_contracts(
+            &mut cfg,
+            true,
+            &CaptureSnapshot {
+                source_catalog: Some(system_only),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cfg.processed_microphone_contract, None);
     }
 }

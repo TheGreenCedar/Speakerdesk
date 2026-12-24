@@ -86,7 +86,7 @@ and gzip. From a Git checkout with the packaging files tracked, run
 
 ```bash
 bash scripts/fedora_srpm.sh
-rpmbuild --rebuild release/fedora/speakerdesk-0.8.3-6.fc45.src.rpm
+rpmbuild --rebuild release/fedora/speakerdesk-0.8.3-7.fc45.src.rpm
 ```
 
 Source preparation needs network access on a cold cache. Increment
