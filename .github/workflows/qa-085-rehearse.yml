@@ -1,0 +1,19 @@
+name: Rehearse Speakerdesk 0.8.5 on Windows without signing
+on:
+  push:
+    branches: [codex/windows-cloud-build-083]
+    paths: [.github/workflows/qa-085-rehearse.yml]
+permissions:
+  contents: read
+jobs:
+  rehearse:
+    if: >-
+      github.repository == 'TheGreenCedar/Speakerdesk' && github.repository_id == '1406057260' &&
+      github.actor == 'TheGreenCedar' && github.actor_id == '14635636' &&
+      github.event_name == 'push' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
+      github.event.before == '6d11febb683be33a332dd49dd2107e40508accc7' && !github.event.forced && !github.event.deleted
+    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-rehearse.yml@6d11febb683be33a332dd49dd2107e40508accc7
+    with:
+      source_sha: '7009de9447b8422e10fa469704d62dd03dc64c12'
+      source_tree: '7743d064c30ed3c586ea796317631a86105d6dc8'
