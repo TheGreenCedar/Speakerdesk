@@ -1,4 +1,4 @@
-name: Speakerdesk 0.8.4 Windows signing
+name: Speakerdesk 0.8.5 Windows signing
 on:
   push:
     branches: [codex/windows-cloud-build-083]
@@ -8,14 +8,14 @@ permissions:
   id-token: write
 jobs:
   release:
-    if: github.event.before == 'f91a5ee2a1281c2070039b49253cb062527b495f' && github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
+    if: github.event.before == '1399df7aae58e812fb9ec3bfa21ff2e6e47c0388' && github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
     uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@f91a5ee2a1281c2070039b49253cb062527b495f
     with:
-      previous_head: 'f91a5ee2a1281c2070039b49253cb062527b495f'
-      source_sha: '80a9a850b441f722c1985db1df2590466611b4ba'
-      source_tree: '2823ffea886c71d77df3d9a97949cab0c31a8216'
-      version: '0.8.4'
-      receiver_der: 'MIIDHDCCAgSgAwIBAgIUE9zyj9kf95UD+EMqmRrxKQjOAR0wDQYJKoZIhvcNAQELBQAwLjEsMCoGA1UEAwwjU3BlYWtlcmRlc2sgMC44LjQgYXJ0aWZhY3QgdHJhbnNmZXIwHhcNMjYxMjI0MjIzMzAxWhcNMjcwMTAzMjIzMzAxWjAuMSwwKgYDVQQDDCNTcGVha2VyZGVzayAwLjguNCBhcnRpZmFjdCB0cmFuc2ZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKTI/wDS6luco33duXlykfb4O3TjvZx7Er6mBIG5NL40hL2pcOLtwzFlSrcYbqAG0C2r0zxhEnBqancSoUpsyieBhgZN3uT81YUgb2f/pdcT9ZkKUUARKto1i8KwS0f0Cg8Uv+a7Ax+eW1ir/vp0oLtjD5sCpleyzxBAKjeca4QA6vnaV52pvkM1UmI/k2K6kdz03J0bWi/yxGJ2j1nLdlN7WQKqFmGpwNtYOJlmyGlojOScvj6P5IZmL4w8jD5uIsHdRyedUaDbKH+vUlkYRwf9aeADYzEDDGh2MBuBLQT6g2wlYBQuQyc7u7Yhk/053xOxkD+eFl5eVaoMygaOlNUCAwEAAaMyMDAwHQYDVR0OBBYEFK0a5/zcfodIE2fTlbbOEX1nuqC5MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAHgFPoxGK1riXeUsD71w3zNRigHODJ1QPMHVDDTsC8f+9wuU3NbuolW/pQRyoDWrWIXNZe63xpuvIFP5BScooBLIEVupG1pGTgIZeAaWAgFLs84U5O6xpLSlZpUt9u01nTw11F0t0KzVyMkr/dcFIgrMV7jPjbK6mPkMYALyOd/NM5JH0HFQqYl9tY99zPH0C8Hq/7rSuBdQ5fwGWCLAKFJ66KPD6uJfq2ODYeCabbJmfJTNt3ZxgZ3vBTs6DzaWy9QlryRrkYz0GwJ8/nzHkbDP1sxcSs69fc6i3skR6YqsRKJoxM5ej8TA8kRq3tBM4ijGs2jAI9xtbubVrk60RQg='
+      previous_head: '1399df7aae58e812fb9ec3bfa21ff2e6e47c0388'
+      source_sha: '7009de9447b8422e10fa469704d62dd03dc64c12'
+      source_tree: '7743d064c30ed3c586ea796317631a86105d6dc8'
+      version: '0.8.5'
+      receiver_der: 'MIIEVDCCArygAwIBAgIUf2SCJvrd7Iky2verAMPgPQDph/UwDQYJKoZIhvcNAQELBQAwMzExMC8GA1UEAwwoU3BlYWtlcmRlc2sgMC44LjUgYXJjaGl2ZSB0cmFuc3BvcnQgb25seTAeFw0yNjEyMjYyMzM4MTBaFw0yNzAxMDkyMzM4MTBaMDMxMTAvBgNVBAMMKFNwZWFrZXJkZXNrIDAuOC41IGFyY2hpdmUgdHJhbnNwb3J0IG9ubHkwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCqD2tKK79/6zj+WJXRQFxuCD1uUWAPJG3aao6JwSJo5UPrGi/FCOc2fbkIyOllk4M9YUQ/chqVxcQvQCl/WGqJTrnvHogQJweObORx2g04/3tAfu/+zU0uTBBQOBcHOFwZDrKkKvp0ZkGZBoMJLJpdd4sna/431v8ZZ9KAXNAQJ5E0dKWfeuOKM1d8FgIVWHO7ESwWPZnyP4ztZbU9P4DzQaX7aexOv/oRX4PcJn4gRaWf0rxi8R8JbKp5IcdM9UX3NLvFI3uea9TjlUz5CpzbuUUVyPgHiivoN8i/J+b990Q3iVuORpxtYDlE4KD2pIjNQulHrfYiF1wfjIco/7cNGDi0SGrg+qAYuGIHN2wM7TOxhWeWL9n+tXCNbFXEP/TDZyuWrkvCA68jOthd3z+y/xMklpIEOdDGW1N6onarf3XGQT1V5kdUhbEp29hrWo5yIoSPanLwkH0fzP8NuzmSGgFqH/v93VJbt9/cJiC3OzhIjDinbbFJTLKmUJ6RLsUCAwEAAaNgMF4wHQYDVR0OBBYEFGwYW7SQafxRe5ujg5qhvojU2B2CMB8GA1UdIwQYMBaAFGwYW7SQafxRe5ujg5qhvojU2B2CMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgUgMA0GCSqGSIb3DQEBCwUAA4IBgQADP5sdhHdNIzZ8sIng9h7xbFjOSADisAbtC2v6ob7YU00QkRznosMfPGa6oer8nX/KmhU0VGGbyhUcWg0k2Gkh+RDZYRjGfbqyT7xHng+imSe4X4L0vQ+dnUSe8ddfMxgMqsv2HL208fJGKG0b9JdyyEGsqa5UIe7SpbbwjngZ3EE9kZyl7OtDuFFwg6E8a1dH1PkMwIuhht656E1SxikLuwP8yol+0DKbOsNw5ReHFw5B51uPGYu+Ngh4DatjVvkM7ayV9q/0bD57nM8Rp5M6a68X3AMZlfzJpIKNKpQMA9qK7UhVaAF805A0HX459BY5t0/0hTLgcXqy8nQlF5eYnAeVGYXr3urdmvR1aH3gNyIza9/8yeHu31PAuQ6NwhP7P1RT8RzvENGv7Gcl4yFyzDUD0OVRrkibwIp2Jg/X9QtdhK9Fw32G3fnjPu1yGdfpY/KeHXtoW/BxdQHnOfQ16UAcey4UieH4xbK9yXnV0s9tGyntz7Vwl2eijLJIlwM='
     secrets:
       SD_CLIENT: ${{ secrets.SD_CLIENT }}
       SD_TENANT: ${{ secrets.SD_TENANT }}
