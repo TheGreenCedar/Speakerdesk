@@ -1,6 +1,22 @@
 name: Sign reviewed Windows package
 on:
   workflow_call:
+    inputs:
+      previous_head:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      source_tree:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      receiver_der:
+        required: true
+        type: string
     secrets:
       SD_CLIENT:
         required: true
@@ -13,16 +29,50 @@ permissions:
   id-token: write
 jobs:
   sign:
-    if: github.repository_id == '1406057260' && github.actor == 'TheGreenCedar' && github.ref == 'refs/heads/codex/windows-cloud-build-083' && github.event_name == 'push' && github.run_attempt == 1
+    if: >-
+      github.repository_id == '1406057260' && github.actor_id == '14635636' &&
+      github.actor == 'TheGreenCedar' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
+      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/windows-083.yml@refs/heads/codex/windows-cloud-build-083' &&
+      github.event.before == inputs.previous_head && github.run_attempt == 1
     runs-on: windows-2025
     timeout-minutes: 65
     env:
-      SOURCE_SHA: 80a9a850b441f722c1985db1df2590466611b4ba
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      SOURCE_TREE: ${{ inputs.source_tree }}
+      RELEASE_VERSION: ${{ inputs.version }}
       CARGO_BUILD_JOBS: "3"
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
     steps:
+      - name: Check release inputs and current main before checkout
+        shell: python
+        env:
+          PREVIOUS_HEAD: ${{ inputs.previous_head }}
+          RECEIVER_DER: ${{ inputs.receiver_der }}
+        run: |
+          import base64, os, pathlib, re, ssl, subprocess
+          env = os.environ
+          for key in ("SOURCE_SHA", "SOURCE_TREE", "PREVIOUS_HEAD"):
+              if not re.fullmatch("[0-9a-f]{40}", env[key]):
+                  raise SystemExit("Expected full Git object ID for " + key)
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}", env["RELEASE_VERSION"]):
+              raise SystemExit("Expected a stable release version")
+          if env["PREVIOUS_HEAD"] == "0"*40:
+              raise SystemExit("Signing requires an existing release branch")
+          main = subprocess.check_output([
+              "git", "ls-remote", "--exit-code", "https://github.com/TheGreenCedar/Speakerdesk.git",
+              "refs/heads/main"], text=True).split()
+          if main != [env["SOURCE_SHA"], "refs/heads/main"]:
+              raise SystemExit("Reviewed source is no longer main")
+          der = base64.b64decode(env["RECEIVER_DER"], validate=True)
+          cert = pathlib.Path(env["RUNNER_TEMP"]) / "receiver.crt"
+          cert.write_text(ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
+          subprocess.run(["openssl", "x509", "-in", str(cert), "-noout", "-checkend", "3900"], check=True)
+          # Prove the receiver can encrypt before spending a signing operation.
+          subprocess.run(["openssl", "cms", "-encrypt", "-binary", "-aes-256-gcm",
+                          "-outform", "DER", str(cert)], input=b"test", stdout=subprocess.DEVNULL, check=True)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE_SHA }}
@@ -39,8 +89,8 @@ jobs:
           toolchain: 1.99.0
       - name: Check the reviewed main source, tree and model inventory
         run: |
-          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne '2823ffea886c71d77df3d9a97949cab0c31a8216' -or (git status --porcelain)) { throw 'Wrong checkout' }
-          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.4') { throw 'Version changed' }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or (git status --porcelain)) { throw 'Wrong checkout' }
+          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne $env:RELEASE_VERSION) { throw 'Version changed' }
           $models = @(Get-Content crates/models/src/windows-model-artifacts.json -Raw | ConvertFrom-Json | ForEach-Object { $_ })
           $models += Get-Content crates/host/src/three-voice-artifact.json -Raw | ConvertFrom-Json
           if (($models.id -join ',') -cne 'silero-speech,nemotron,cohere-nano-onnx,whisper-language,redimnet2-b6,mossformer2-16k,mossformer2-3spk') { throw 'Expected seven setup models' }
@@ -66,7 +116,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           ./scripts/build_windows.ps1 -OutputDirectory "$env:RUNNER_TEMP\unsigned"
           $m = Get-Content "$env:RUNNER_TEMP\unsigned\artifact-manifest.json" -Raw | ConvertFrom-Json
-          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.4' -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected warm-up inputs' }
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne $env:RELEASE_VERSION -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected warm-up inputs' }
           if ((Get-FileHash "$env:RUNNER_TEMP\unsigned\$($m.installer.name)").Hash -ne $m.installer.sha256) { throw 'Unexpected installer hash' }
           if (git status --porcelain) { throw 'Source changed' }
       - name: Recheck reviewed main before login
@@ -90,7 +140,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           ./scripts/build_windows.ps1 -Sign -DeferUpdaterSignature -SigningTools "$env:RUNNER_TEMP\tools-sd" -SigningMetadata "$env:RUNNER_TEMP\metadata.json" -OutputDirectory "$env:RUNNER_TEMP\signed"
           $m = Get-Content "$env:RUNNER_TEMP\signed\artifact-manifest.json" -Raw | ConvertFrom-Json
-          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.4' -or $m.public_ready -or $m.authenticode_status -ne 'Valid' -or $m.updater_signature.pending -ne $true) { throw 'Unexpected package metadata' }
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne $env:RELEASE_VERSION -or $m.public_ready -or $m.authenticode_status -ne 'Valid' -or $m.updater_signature.pending -ne $true) { throw 'Unexpected package metadata' }
           Write-Output "Verified installer SHA256 $($m.installer.sha256)"
       - name: Preserve the signed outputs in an encrypted archive
         if: always() && !cancelled()
@@ -105,28 +155,6 @@ jobs:
             Get-ChildItem -LiteralPath $receipts[0].FullName -Filter '*.json' | Copy-Item -Destination $folder
             Get-ChildItem "$folder\payloads" -File | ForEach-Object { Write-Output "Saved signed file $($_.Name)" }
           }
-          $receiver = @'
-          -----BEGIN CERTIFICATE-----
-          MIIDHDCCAgSgAwIBAgIUE9zyj9kf95UD+EMqmRrxKQjOAR0wDQYJKoZIhvcNAQEL
-          BQAwLjEsMCoGA1UEAwwjU3BlYWtlcmRlc2sgMC44LjQgYXJ0aWZhY3QgdHJhbnNm
-          ZXIwHhcNMjYxMjI0MjIzMzAxWhcNMjcwMTAzMjIzMzAxWjAuMSwwKgYDVQQDDCNT
-          cGVha2VyZGVzayAwLjguNCBhcnRpZmFjdCB0cmFuc2ZlcjCCASIwDQYJKoZIhvcN
-          AQEBBQADggEPADCCAQoCggEBAKTI/wDS6luco33duXlykfb4O3TjvZx7Er6mBIG5
-          NL40hL2pcOLtwzFlSrcYbqAG0C2r0zxhEnBqancSoUpsyieBhgZN3uT81YUgb2f/
-          pdcT9ZkKUUARKto1i8KwS0f0Cg8Uv+a7Ax+eW1ir/vp0oLtjD5sCpleyzxBAKjec
-          a4QA6vnaV52pvkM1UmI/k2K6kdz03J0bWi/yxGJ2j1nLdlN7WQKqFmGpwNtYOJlm
-          yGlojOScvj6P5IZmL4w8jD5uIsHdRyedUaDbKH+vUlkYRwf9aeADYzEDDGh2MBuB
-          LQT6g2wlYBQuQyc7u7Yhk/053xOxkD+eFl5eVaoMygaOlNUCAwEAAaMyMDAwHQYD
-          VR0OBBYEFK0a5/zcfodIE2fTlbbOEX1nuqC5MA8GA1UdEwEB/wQFMAMBAf8wDQYJ
-          KoZIhvcNAQELBQADggEBAHgFPoxGK1riXeUsD71w3zNRigHODJ1QPMHVDDTsC8f+
-          9wuU3NbuolW/pQRyoDWrWIXNZe63xpuvIFP5BScooBLIEVupG1pGTgIZeAaWAgFL
-          s84U5O6xpLSlZpUt9u01nTw11F0t0KzVyMkr/dcFIgrMV7jPjbK6mPkMYALyOd/N
-          M5JH0HFQqYl9tY99zPH0C8Hq/7rSuBdQ5fwGWCLAKFJ66KPD6uJfq2ODYeCabbJm
-          fJTNt3ZxgZ3vBTs6DzaWy9QlryRrkYz0GwJ8/nzHkbDP1sxcSs69fc6i3skR6Yqs
-          RKJoxM5ej8TA8kRq3tBM4ijGs2jAI9xtbubVrk60RQg=
-          -----END CERTIFICATE-----
-          '@
-          Set-Content -Encoding ascii -Path "$env:RUNNER_TEMP\receiver.crt" -Value $receiver
           Set-Location $folder
           tar.exe -cf "$env:RUNNER_TEMP\candidate.tar" .
           if ($LASTEXITCODE -ne 0) { throw 'Could not package signed files' }
