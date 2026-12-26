@@ -48,6 +48,12 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.5" date="2026-12-26">
+      <description>
+        <p>Speaker labels and menus stay clear of transcript text. If a passage changes while you press a correction button, Speakerdesk keeps your draft so you can review the new words.</p>
+      </description>
+      <url type="details">https://github.com/TheGreenCedar/Speakerdesk/releases/tag/v0.8.5</url>
+    </release>
     <release version="0.8.4" date="2026-12-24">
       <description>
         <p>Aligned live EchoMixer microphone VAD gain with rolling refinement and fixed transcript review UI issues including status labels, Retry transcription updates, passage menu icons, truncation, duplicate retention copy, and short leading unassigned word display.</p>

@@ -40,6 +40,37 @@ function tone(){
     const editor=page.locator('#segments textarea').first();
     const speaker=page.locator('#segments .segment-top select').first();
     assert.equal(await speaker.inputValue(),'unassigned');
+    await page.click('#new-note');
+    await page.waitForSelector('#note-text');
+    const clipped=[];
+    for(const width of [1280,1600,1024]){
+      await page.setViewportSize({width,height:850});
+      await page.evaluate(()=>document.fonts.ready);
+      const layout=await speaker.evaluate(select=>{
+        // Native selects can report scrollWidth === clientWidth even when truncated.
+        const label=document.createElement('span');
+        label.textContent=select.selectedOptions[0].textContent;
+        label.style.cssText='position:absolute;white-space:pre';
+        label.style.font=getComputedStyle(select).font;
+        document.body.append(label);
+        const required=label.getBoundingClientRect().width;
+        label.remove();
+        const box=select.getBoundingClientRect();
+        const pane=select.closest('.transcript-pane');
+        const words=select.closest('.segment-body').querySelector('textarea').getBoundingClientRect();
+        return {text:label.textContent,required,available:box.width,
+          overflow:pane.scrollWidth>pane.clientWidth,
+          clear:box.right<=words.left || box.bottom<=words.top};
+      });
+      console.log(engine,'saved dropdown',{width,required:layout.required,available:layout.available,margin:layout.available-layout.required});
+      assert.equal(layout.text,'Speaker unassigned');
+      assert(!layout.overflow,`Transcript scrolls horizontally at ${width}px`);
+      assert(layout.clear,`Speaker overlaps transcript at ${width}px`);
+      if(layout.required>layout.available)clipped.push({width,...layout});
+    }
+    assert.deepEqual(clipped,[],'Speaker label must fit with a note open');
+    await page.click('#note-close');
+    await page.setViewportSize({width:1280,height:800});
     const original=await editor.inputValue();
     assert(original.trim().length);
     const correction='Keep my corrected name';
@@ -58,6 +89,9 @@ function tone(){
       const response=await page.request.get(url+'api/jobs/'+job.id+'/export/'+format);
       assert(response.ok());assert((await response.text()).includes(correction));
     }
+    await page.evaluate(()=>document.fonts.ready);
+    console.log(engine,'speaker layout',await page.evaluate(require('./support/speaker_layout.cjs')));
+    await require('./support/continuation_focus.cjs')(browser,url);
     assert.deepEqual(errors,[]);
     console.log(engine,'speaker-only retry preserved the edit, reopened and exported without retranscribing.');
   }catch(error){

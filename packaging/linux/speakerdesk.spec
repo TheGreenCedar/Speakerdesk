@@ -1,5 +1,5 @@
 Name:           speakerdesk
-Version:        0.8.4
+Version:        0.8.5
 Release:        1%{?dist}
 Summary:        Record meetings, transcribe audio and dictate notes locally
 License:        MIT AND Apache-2.0 AND BSD-3-Clause AND OFL-1.1 AND MPL-2.0
