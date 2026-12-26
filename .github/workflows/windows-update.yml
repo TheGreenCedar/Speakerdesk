@@ -1,15 +1,41 @@
-name: Windows production app update
+name: Observe the installed Speakerdesk 0.8.3 to 0.8.4 update
+# Inert until a separate reviewed caller supplies the replacement build pins.
 on:
-  push:
-    branches: [codex/windows-cloud-build-083]
-    paths: [.github/workflows/windows-update.yml]
+  workflow_call:
+    inputs:
+      source_sha: {required: true, type: string}
+      manifest_b64: {required: true, type: string}
+      manifest_sha256: {required: true, type: string}
+      installer_sha256: {required: true, type: string}
+      production_approval: {required: true, type: string}
 permissions: {}
 jobs:
   verify-update:
-    if: github.actor == 'TheGreenCedar' && github.repository_id == '1406057260' && github.run_attempt == 1
+    if: >-
+      github.repository == 'TheGreenCedar/Speakerdesk' && github.repository_id == '1406057260' &&
+      github.actor == 'TheGreenCedar' && github.actor_id == '14635636' &&
+      github.event_name == 'push' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
+      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-084-update.yml@refs/heads/codex/windows-cloud-build-083'
     runs-on: windows-2025
     timeout-minutes: 18
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+      INSTALLER_SHA256: ${{ inputs.installer_sha256 }}
+      PRODUCTION_APPROVAL: ${{ inputs.production_approval }}
     steps:
+      - name: Require reviewed 0.8.4 pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid source_sha' }
+          if ($env:SOURCE_SHA -ceq '80a9a850b441f722c1985db1df2590466611b4ba') { throw 'Pre-fix source rejected' }
+          if ($env:MANIFEST_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid manifest_sha256' }
+          if ($env:INSTALLER_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid installer_sha256' }
+          if ($env:MANIFEST_SHA256 -ceq '3c1d653cb34aadbf122a893b94a5b31ad01f2aaaf309000176fc63a66cd5966f' -or
+              $env:INSTALLER_SHA256 -ceq '51f7ed9122e6ef98fb8409c8ef3cf6999104be3ea2e82a1fccd7effe91d67e84') { throw 'Prior payload cannot be the target' }
+          if ($env:PRODUCTION_APPROVAL -cne 'observe-approved-0.8.3-to-0.8.4') { throw 'Production observation not authorized' }
       - name: Prepare Invoke-HostedUpdate.ps1
         shell: powershell
         run: |
@@ -27,7 +53,7 @@ jobs:
               [Parameter(Mandatory)][string]$Proof
           )
           Set-StrictMode -Version Latest
-          $Version = '0.8.3'
+          $Version = '0.8.4'
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -ne 'true' -or $env:SDQA_HOST_TYPE -ne 'github-hosted' -or
               $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:GITHUB_RUN_ID -or
@@ -75,14 +101,14 @@ jobs:
           }
           try {
               $prior = Join-Path $Candidate 'artifact-manifest.json'
-              $installer = Join-Path $Candidate 'Speakerdesk_0.8.2_x64-setup.exe'
-              if ((Get-FileHash -LiteralPath $prior).Hash -ne 'd980e2bcf75ebca87017963bac232ab8207c0114a41a73c0a26c4fab8e5edcc0' -or
-                  (Get-FileHash -LiteralPath $installer).Hash -ne '4f8a01342099ffdb3c79e92c6541f4c5c1f0ac0b5b49e75d2aef58369764c3d2') {
-                  throw 'Official signed 0.8.2 candidate mismatch.'
+              $installer = Join-Path $Candidate 'Speakerdesk_0.8.3_x64-setup.exe'
+              if ((Get-FileHash -LiteralPath $prior).Hash -ne '3c1d653cb34aadbf122a893b94a5b31ad01f2aaaf309000176fc63a66cd5966f' -or
+                  (Get-FileHash -LiteralPath $installer).Hash -ne '51f7ed9122e6ef98fb8409c8ef3cf6999104be3ea2e82a1fccd7effe91d67e84') {
+                  throw 'Official signed 0.8.3 candidate mismatch.'
               }
               if ((Get-FileHash -LiteralPath $TargetManifest).Hash -ne $ManifestSHA256) { throw 'Target manifest digest mismatch.' }
               $m = Get-Content -LiteralPath $TargetManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-              $exeName = 'Speakerdesk_0.8.3_x64-setup.exe'
+              $exeName = 'Speakerdesk_0.8.4_x64-setup.exe'
               if ($m.version -cne $Version -or $m.source_commit -cne $SourceCommit -or $m.platform -cne 'windows-x86_64' -or
                   $m.source_dirty -isnot [bool] -or $m.source_dirty -or $m.authenticode_status -cne 'Valid' -or
                   $m.signing.kind -cne 'azure-artifact-signing' -or $m.signing.payloads_observed_at_hook -ne $true -or
@@ -103,7 +129,7 @@ jobs:
               $feed = [Text.Encoding]::UTF8.GetString($feedBytes) | ConvertFrom-Json
               $entry = $feed.platforms.'windows-x86_64'
               if ($feed.version -cne $Version -or $entry.signature -cne $m.updater_signature.signature -or
-                  $entry.url -cne "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.3/$exeName") {
+                  $entry.url -cne "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.4/$exeName") {
                   throw 'Live offer differs from approved target.'
               }
               $status.feed_url = $url
@@ -161,7 +187,7 @@ jobs:
                   $report.kind -cne 'production-app-driven-update' -or $report.app_driven_update_observed -ne $true) { throw 'Standard user observation did not pass.' }
               if (!$report.data_preserved -or !$report.save_reopen -or !$report.clean_shutdown -or
                   !$report.authenticode_verified -or !$report.prior_pid -or !$report.target_pid -or
-                  $report.prior_pid -eq $report.target_pid -or $report.prior_installer_sha256 -cne '4f8a01342099ffdb3c79e92c6541f4c5c1f0ac0b5b49e75d2aef58369764c3d2' -or
+                  $report.prior_pid -eq $report.target_pid -or $report.prior_installer_sha256 -cne '51f7ed9122e6ef98fb8409c8ef3cf6999104be3ea2e82a1fccd7effe91d67e84' -or
                   @($report.installed_payloads.PSObject.Properties).Count -ne @($m.installed_payloads.PSObject.Properties).Count) {
                   throw 'Incomplete handoff or persistence report.'
               }
@@ -211,7 +237,7 @@ jobs:
               Save-Status
           }
           if (!$status.passed) { throw "Windows QA incomplete at $($status.stage). See runner.json and any child report." }
-          Write-Output "Official 0.8.2 updated to $Version via the production feed."
+          Write-Output "Official 0.8.3 updated to $Version via the production feed."
           '@
           [IO.File]::WriteAllText("$folder\Invoke-HostedUpdate.ps1", $body, [Text.UTF8Encoding]::new($false))
       - name: Prepare Installed-Checks.ps1
@@ -220,7 +246,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
           $body = @'
-          # Real installer and UI checks shared with the reviewed 0.8.2 rehearsal.
+          # Real installer and UI checks shared with the reviewed 0.8.3 rehearsal.
           function Save-Observation([string]$Stage) {
               $obs.stage = $Stage
               [IO.File]::WriteAllText($output, ($obs | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
@@ -268,7 +294,7 @@ jobs:
               return $dir
           }
           function Install-Candidate([string]$Phase) {
-              if ($m.version -cne '0.8.2' -or $obs.installer_sha256 -cne '4f8a01342099ffdb3c79e92c6541f4c5c1f0ac0b5b49e75d2aef58369764c3d2') {
+              if ($m.version -cne '0.8.3' -or $obs.installer_sha256 -cne '51f7ed9122e6ef98fb8409c8ef3cf6999104be3ea2e82a1fccd7effe91d67e84') {
                   throw 'Only the prior installer may be started by this test.'
               }
               Save-Observation "$Phase installer"
@@ -339,7 +365,7 @@ jobs:
               return $Control.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
           }
           function Open-Prior([string]$Phase) {
-              if ($m.version -cne '0.8.2') { throw 'Manual target launch forbidden.' }
+              if ($m.version -cne '0.8.3') { throw 'Manual target launch forbidden.' }
               Save-Observation "$Phase launch"
               if ((Confirm-Registration) -ne $directory -or (Get-Digest $exe) -cne $obs.installed_payloads['speakerdesk.exe']) {
                   throw 'Running copy differs.'
@@ -505,11 +531,11 @@ jobs:
               if ((Test-Path $storage) -or (Test-Path "$env:LOCALAPPDATA\com.speakerdesk.desktop")) { throw 'Expected fresh app profile.' }
               Save-Observation 'verify manifest'
               $manifest = "$PSScriptRoot\artifact-manifest.json"
-              if ((Get-Digest $manifest) -ne 'd980e2bcf75ebca87017963bac232ab8207c0114a41a73c0a26c4fab8e5edcc0' -or
+              if ((Get-Digest $manifest) -ne '3c1d653cb34aadbf122a893b94a5b31ad01f2aaaf309000176fc63a66cd5966f' -or
                   (Get-Digest "$PSScriptRoot\approved-target.json") -ne $ManifestSHA256) { throw 'Manifest pin mismatch.' }
               $m = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
               $target = Get-Content -LiteralPath "$PSScriptRoot\approved-target.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-              if ($target.version -cne '0.8.3') { throw 'Wrong approved target.' }
+              if ($target.version -cne '0.8.4') { throw 'Wrong approved target.' }
               $obs.prior_source_commit = $m.source_commit
               $obs.prior_version = $m.version
               $obs.prior_installer_sha256 = $m.installer.sha256
@@ -535,19 +561,19 @@ jobs:
               # The production updater stages this name only when its verified buffer is
               # released to the installer. No target executable is supplied to the job.
               $tempDir = [IO.Path]::GetTempPath()
-              $pattern = 'Speakerdesk-0.8.3-updater-*'
+              $pattern = 'Speakerdesk-0.8.4-updater-*'
               if (Get-ChildItem -LiteralPath $tempDir -Filter $pattern -Directory -Force) {
                   throw 'Unexpected existing updater staging directory.'
               }
               $download = Find-Control 'update-notice-action'
-              [void](Find-Control 'Speakerdesk 0.8.3 is available.' -ByName)
+              [void](Find-Control 'Speakerdesk 0.8.4 is available.' -ByName)
               [void](Wait-Until { $download.Current.IsEnabled })
               Invoke-Button $download
-              Record-Event 'download invoked' @{pid=$app.Id; version='0.8.3'; control='update-notice-action'}
+              Record-Event 'download invoked' @{pid=$app.Id; version='0.8.4'; control='update-notice-action'}
               $install = Find-Control 'update-install' -Timeout 310
-              [void](Find-Control 'Speakerdesk 0.8.3 is ready to install.' -ByName)
+              [void](Find-Control 'Speakerdesk 0.8.4 is ready to install.' -ByName)
               [void](Wait-Until { $install.Current.IsEnabled })
-              Record-Event 'download ready to install' @{pid=$app.Id; version='0.8.3'}
+              Record-Event 'download ready to install' @{pid=$app.Id; version='0.8.4'}
               if ((Confirm-Registration) -ne $directory -or (Get-Digest $exe) -cne $m.installed_payloads.'speakerdesk.exe') {
                   throw 'Source installation changed before update.'
               }
@@ -562,7 +588,7 @@ jobs:
               if ($folders.Count -ne 1 -or ($folders[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                   throw 'Missing or ambiguous production updater staging directory.'
               }
-              $downloaded = Join-Path $folders[0].FullName 'Speakerdesk-0.8.3-installer.exe'
+              $downloaded = Join-Path $folders[0].FullName 'Speakerdesk-0.8.4-installer.exe'
               $pin = Get-Digest $downloaded
               if ($pin -cne $target.installer.sha256 -or (Get-Item -LiteralPath $downloaded).Length -ne $target.installer.bytes) {
                   throw 'App-staged installer differs from approved signed target.'
@@ -578,7 +604,7 @@ jobs:
               Save-Observation 'waiting for target registration'
               [void](Wait-Until {
                   $state = Get-ItemProperty -LiteralPath $userKey -Name DisplayVersion -ErrorAction SilentlyContinue
-                  return $state -and $state.DisplayVersion -ceq '0.8.3'
+                  return $state -and $state.DisplayVersion -ceq '0.8.4'
               } 150)
               Save-Observation 'waiting for automatic new app window'
               $app = Wait-Until {
@@ -620,98 +646,6 @@ jobs:
           '@
           [IO.File]::WriteAllText("$folder\Observe-Update.ps1", $body, [Text.UTF8Encoding]::new($false))
       - name: Pin artifact-manifest.json
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
-          $encoded = @'
-          ewogICJwbGF0Zm9ybSI6ICJ3aW5kb3dzLXg4Nl82NCIsCiAgInZlcnNpb24iOiAiMC44LjIiLAog
-          ICJzb3VyY2VfY29tbWl0IjogImQ5OGIxNDJmNTIyOGUyNGNlM2ZiZTZhZjBiMTYxYjM4OWMyMDQx
-          N2EiLAogICJzb3VyY2VfZGlydHkiOiBmYWxzZSwKICAicHVibGljX3JlYWR5IjogZmFsc2UsCiAg
-          ImF1dGhlbnRpY29kZV9zdGF0dXMiOiAiVmFsaWQiLAogICJpbnN0YWxsZXIiOiB7CiAgICAibmFt
-          ZSI6ICJTcGVha2VyZGVza18wLjguMl94NjQtc2V0dXAuZXhlIiwKICAgICJzaGEyNTYiOiAiNGY4
-          YTAxMzQyMDk5ZmZkYjNjNzllOTJjNjU0MWY0YzVjMWYwYWMwYjViNDllNzVkMmFlZjU4MzY5NzY0
-          YzNkMiIsCiAgICAiYnl0ZXMiOiAzMjc0NzkxMgogIH0sCiAgImlucHV0cyI6IHsKICAgICJzcGVh
-          a2VyZGVzay1jYXB0dXJlLmV4ZSI6ICJjMGIxZWQ5N2ViNGNmNGQ1ZjI2MWEzNDYzYmFkMTIxM2U1
-          OTM0ZGZlNWJkNmM1NjdmNTFkMjhhOGZlOTEwMzBkIiwKICAgICJzcGVha2VyZGVzay1jYXB0dXJl
-          LmV4ZS5jYXBhYmlsaXR5Lmpzb24iOiAiY2FkMDg2MDExZjJkOWE3NjQ3ZWY5N2RmZjdlMDAzNDM2
-          NTgyMjlhMTZhMjU0YjA5MjkzMmE3YmJiYWRmYjY3MyIsCiAgICAic3BlYWtlcmRlc2tfZWNoby5k
-          bGwiOiAiODQ0MTE3NDJhNzgwNmQ5ZGFiZjcxZGNhYzNkYmJlOWUxNzlkZDQ3Zjg3NDFiMTZmNjQ0
-          ZjBjN2YzNmI1Y2Y3MSIsCiAgICAibG9jYWx2cWUtdjEuMi0xLjNNLWYzMi5nZ3VmIjogIjQ4NTZl
-          Y2Y1ZjUyMmIyM2ZiMmJjNWNhZWFjODFmMzIzYzBlZjFjNGMxNTZhOWM3ZDQwYTZhZGJlMDkyYmE5
-          Y2UiLAogICAgIlRISVJEX1BBUlRZX05PVElDRVMudHh0IjogIjZkNDNiMzBlMTVlNzQ5YmMyM2Q4
-          N2I2MzMxYWRhZWJlN2MzYWU2NTIxZGRlZTgzYzE2MjYwODU1ZWU5NThjNDciLAogICAgInJ1bnRp
-          bWUvb25ueHJ1bnRpbWUuZGxsIjogIjZjOTE2NjIxYzE4MDdlYmE2MzAzODg4NjhiZmY4ZWI0Y2M5
-          NzE4YjlmYTE3NDY0ZmM5MzY4ZWIxNGFkMGYzM2UiLAogICAgInJ1bnRpbWUvRGlyZWN0TUwuZGxs
-          IjogIjRhMjYzZTg1MWY1MTNmN2M2MGEyYjViYjA4YzNlZDkyMTAyZTMwMDdmMjQxYzZjYTVkNjNh
-          YmYyOWJmMDQzNTgiLAogICAgInJ1bnRpbWUvTWljcm9zb2Z0LldpbmRvd3MuQUkuTWFjaGluZUxl
-          YXJuaW5nLmRsbCI6ICJiNDAxYTQ3NTUyYTc0NTc1NWQ2NTEwMDgyOGZhZWZjZjNkZjM4OTVjNzU5
-          Zjk2YWM2MjVkZGY5OTA3MTFjOGRkIiwKICAgICJydW50aW1lL0xJQ0VOU0UudHh0IjogIjY2Mzk1
-          ZjhjYjIxOTA4N2ZhZTJiZDAyNTAxMGJkOTA3NmI3MzZjMTRmMDNiNDhmMjAyOTU0NzFjMGMzNzY4
-          MTQiLAogICAgInJ1bnRpbWUvVGhpcmRQYXJ0eU5vdGljZXMudHh0IjogImZiMGFmNzc0YjRkN2Nm
-          ZmM1YjlkMDQ2ZjJhYWVhZGUyZjM3ZGYyZjgwYWJmODAzM2M5NWRmZmZjYzc3YTg4NjYiLAogICAg
-          InNwZWFrZXJkZXNrLmV4ZSI6ICI3MTBkMzNkNGY4NWNmZDk3NmIzYjVlZWRiMmEwZmE0ZDZhMTg2
-          Yzg5ODI4YTczOGUxNjBjMjYwNWY0MjIzNTE2IgogIH0sCiAgImluc3RhbGxlZF9wYXlsb2FkcyI6
-          IHsKICAgICJzcGVha2VyZGVzay1jYXB0dXJlLmV4ZSI6ICJjMGIxZWQ5N2ViNGNmNGQ1ZjI2MWEz
-          NDYzYmFkMTIxM2U1OTM0ZGZlNWJkNmM1NjdmNTFkMjhhOGZlOTEwMzBkIiwKICAgICJzcGVha2Vy
-          ZGVzay1jYXB0dXJlLmV4ZS5jYXBhYmlsaXR5Lmpzb24iOiAiY2FkMDg2MDExZjJkOWE3NjQ3ZWY5
-          N2RmZjdlMDAzNDM2NTgyMjlhMTZhMjU0YjA5MjkzMmE3YmJiYWRmYjY3MyIsCiAgICAic3BlYWtl
-          cmRlc2tfZWNoby5kbGwiOiAiODQ0MTE3NDJhNzgwNmQ5ZGFiZjcxZGNhYzNkYmJlOWUxNzlkZDQ3
-          Zjg3NDFiMTZmNjQ0ZjBjN2YzNmI1Y2Y3MSIsCiAgICAibG9jYWx2cWUtdjEuMi0xLjNNLWYzMi5n
-          Z3VmIjogIjQ4NTZlY2Y1ZjUyMmIyM2ZiMmJjNWNhZWFjODFmMzIzYzBlZjFjNGMxNTZhOWM3ZDQw
-          YTZhZGJlMDkyYmE5Y2UiLAogICAgIlRISVJEX1BBUlRZX05PVElDRVMudHh0IjogIjZkNDNiMzBl
-          MTVlNzQ5YmMyM2Q4N2I2MzMxYWRhZWJlN2MzYWU2NTIxZGRlZTgzYzE2MjYwODU1ZWU5NThjNDci
-          LAogICAgInJ1bnRpbWUvb25ueHJ1bnRpbWUuZGxsIjogIjZjOTE2NjIxYzE4MDdlYmE2MzAzODg4
-          NjhiZmY4ZWI0Y2M5NzE4YjlmYTE3NDY0ZmM5MzY4ZWIxNGFkMGYzM2UiLAogICAgInJ1bnRpbWUv
-          RGlyZWN0TUwuZGxsIjogIjRhMjYzZTg1MWY1MTNmN2M2MGEyYjViYjA4YzNlZDkyMTAyZTMwMDdm
-          MjQxYzZjYTVkNjNhYmYyOWJmMDQzNTgiLAogICAgInJ1bnRpbWUvTWljcm9zb2Z0LldpbmRvd3Mu
-          QUkuTWFjaGluZUxlYXJuaW5nLmRsbCI6ICJiNDAxYTQ3NTUyYTc0NTc1NWQ2NTEwMDgyOGZhZWZj
-          ZjNkZjM4OTVjNzU5Zjk2YWM2MjVkZGY5OTA3MTFjOGRkIiwKICAgICJydW50aW1lL0xJQ0VOU0Uu
-          dHh0IjogIjY2Mzk1ZjhjYjIxOTA4N2ZhZTJiZDAyNTAxMGJkOTA3NmI3MzZjMTRmMDNiNDhmMjAy
-          OTU0NzFjMGMzNzY4MTQiLAogICAgInJ1bnRpbWUvVGhpcmRQYXJ0eU5vdGljZXMudHh0IjogImZi
-          MGFmNzc0YjRkN2NmZmM1YjlkMDQ2ZjJhYWVhZGUyZjM3ZGYyZjgwYWJmODAzM2M5NWRmZmZjYzc3
-          YTg4NjYiLAogICAgInNwZWFrZXJkZXNrLmV4ZSI6ICJmYzJlZGY0YjA2N2QyYTNlMTFiNWJlOWEy
-          NzdhNTAzMmU1MzM1NDI5NjVmNDcwNDg3MDY5MDIxN2ExMmJlZWNjIiwKICAgICJ1bmluc3RhbGwu
-          ZXhlIjogIjliMGI5NzAyNjVkOTYyNWEyODhmMTgzNjAzNDYyMGUxOWE2MjIxNzZiOTZlZjA5ODUy
-          NTM1MTJiZWFiM2UxMzEiLAogICAgImNvbmNydDE0MC5kbGwiOiAiOGVmZGEwMzc0YTRiNGRmOTc1
-          ZmVlZWZiZWEzZDg2Y2FmZGQzNjgwMmEwMTQ0YzNkMjYxMjk1YmQyNjgwNzFjNyIsCiAgICAibXN2
-          Y3AxNDAuZGxsIjogIjU5ZDMyNTIyNzMyMWQ1MmI5YTUyM2VhNDAxY2U2Nzg3YTVkNTlmNzgyMjlh
-          MGZmM2E2ZjEyNGU1ZDM0NDU2ODUiLAogICAgIm1zdmNwMTQwXzEuZGxsIjogIjFjNjUyMmY0ZDAw
-          NTUzOTEwOWFhMDQwZjA2MzY1OTcwNGJmZGE5NGEyMjQxNDJmNTA5NDI1NzNjZmJjZjdlYzkiLAog
-          ICAgIm1zdmNwMTQwXzIuZGxsIjogIjU2MzE4Yzk4M2FjYzM5MTRmODUyM2JlNjFmNmIxZjFjOTFl
-          NmMxYWU0YjZjNTMxMTY5ODgyYWE1OWJhYWVjNmIiLAogICAgIm1zdmNwMTQwX2F0b21pY193YWl0
-          LmRsbCI6ICI4YjEwYzZiZDRjM2M0MjdjZTdjOGJlOTZlZjBmZWYwZjgxODdiYzIzNjk2MmJlNjJh
-          MDNjYWVmODM0YjM3ZGNkIiwKICAgICJtc3ZjcDE0MF9jb2RlY3Z0X2lkcy5kbGwiOiAiNjk1ZGJi
-          NDkyMWNjMTUzNjQyOWQyMzg0ODhjYmVlNzM1ODEzNTdhMmZhMDViYjVjODdiMGY2YWU0OGVmY2Fj
-          YSIsCiAgICAidmNjb3JsaWIxNDAuZGxsIjogImQyNDdiNjNjZjliOTNhNTc2OWI1YWMyMDVlMTBm
-          ZTI5MDI5YzhkZGNlMWI4MDAxNTlkYzYwNjFhMzZhMWMxNDkiLAogICAgInZjcnVudGltZTE0MC5k
-          bGwiOiAiZWIxZWU5NzliZjAyMzI0NzEyMzQ2ZTViZGJmYzU5Yzc4NTM4OGJjNTBkMThjYzI2ODhh
-          YWU0YjA3MzQ5MTVhMCIsCiAgICAidmNydW50aW1lMTQwXzEuZGxsIjogImExNGI0YTQyYTJjNmRm
-          MDRkNmQ1M2E4MzQwODE2MDIzZDk1MzQwNmY3ZjNkOTQ5OTZjN2NhYjMwYzQxNGZmNjMiLAogICAg
-          InZjcnVudGltZTE0MF90aHJlYWRzLmRsbCI6ICI0NGEwYTBiOTI1MjQyNjk5ZjJiMzFiZjQwYTQz
-          YjU0YWIzNTEzNTg0ZGZlNzg2OTUyMWQxOTgzZTQwZWExZjA2IgogIH0sCiAgImluc3RhbGxlZF9w
-          YXlsb2Fkc19vYnNlcnZlZCI6IGZhbHNlLAogICJleGVjdXRhYmxlX3BheWxvYWRfZGVyaXZhdGlv
-          biI6IG51bGwsCiAgInNpZ25pbmciOiB7CiAgICAia2luZCI6ICJhenVyZS1hcnRpZmFjdC1zaWdu
-          aW5nIiwKICAgICJwYXlsb2Fkc19vYnNlcnZlZF9hdF9ob29rIjogdHJ1ZSwKICAgICJyZWNlaXB0
-          cyI6ICJzaWduaW5nIgogIH0sCiAgInVwZGF0ZXJfc2lnbmF0dXJlIjogewogICAgImZpbGVuYW1l
-          IjogIlNwZWFrZXJkZXNrXzAuOC4yX3g2NC1zZXR1cC5leGUiLAogICAgInNpZ25hdHVyZV9maWxl
-          bmFtZSI6ICJTcGVha2VyZGVza18wLjguMl94NjQtc2V0dXAuZXhlLnNpZyIsCiAgICAic2lnbmF0
-          dXJlIjogImRXNTBjblZ6ZEdWa0lHTnZiVzFsYm5RNklITnBaMjVoZEhWeVpTQm1jbTl0SUhSaGRY
-          SnBJSE5sWTNKbGRDQnJaWGtLVWxWVFYxVTFLMWRIVEZRMlptSldUek51ZHk5RFIzTjBTRWRNWmxW
-          WVZFRlVkMFpVUW5kNWNGRnpNMHN6TmtWYVFtbERRMjVVTlhoS2FteGhhRFIwZDB4Q2FqTmFLMDVH
-          TnpGMWRDOHJjMDlMTHpNNVpHWktNbEpGVWxaYVdXOHdiVUZuUFFwMGNuVnpkR1ZrSUdOdmJXMWxi
-          blE2SUhScGJXVnpkR0Z0Y0RveE56azNNVE01T0RZNUNXWnBiR1U2VTNCbFlXdGxjbVJsYzJ0Zk1D
-          NDRMakpmZURZMExYTmxkSFZ3TG1WNFpRbDJaWEp6YVc5dU9qQXVPQzR5Q2sxeGJXeGxkMVYzYTBs
-          WU9WQlpaVFZ5VDBGWFZsUjVZMnhzY0M5S2NsaFFZalEzZFhsTlMxVjNTSFZSVDBkQ1kzZHhkVUpC
-          VWpkU01XczBTbmh1T0hOaU5FcHZSRVpTYmtsRU0xcEJjV1J0UmxRM1drUjNQVDBLIiwKICAgICJ2
-          ZXJpZmllZCI6IHRydWUsCiAgICAicmVxdWlyZV9zaWduZWRfdmVyc2lvbiI6IHRydWUsCiAgICAi
-          Y29uZmlndXJhdGlvbl9zaGEyNTYiOiAiZmExMDJiMDAwMjAyNjBjMTNlNzQ0ZDU4Y2M2ZjQ0OGVk
-          M2UzZDgzMzQzYmM0NTE3NWVjMTQwOWU2ZGFmMGJhNiIsCiAgICAid2luZG93c19jb25maWd1cmF0
-          aW9uX3NoYTI1NiI6ICI0MmYzOWRmYTViMmJlMjk3ZGFlNGM1YjU1M2E5NjEzYmJiMWM3ZWRjY2Uz
-          NGFmODJhYjUwYjAyMDc0ZTM2YzAzIgogIH0KfQo=
-          '@
-          [IO.File]::WriteAllBytes("$folder\artifact-manifest.json", [Convert]::FromBase64String($encoded))
-      - name: Pin approved-target.json
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -802,22 +736,37 @@ jobs:
           aW9uX3NoYTI1NiI6ICI0MmYzOWRmYTViMmJlMjk3ZGFlNGM1YjU1M2E5NjEzYmJiMWM3ZWRjY2Uz
           NGFmODJhYjUwYjAyMDc0ZTM2YzAzIgogIH0KfQo=
           '@
-          [IO.File]::WriteAllBytes("$folder\approved-target.json", [Convert]::FromBase64String($encoded))
-      - name: Use the installed 0.8.2 production updater
+          [IO.File]::WriteAllBytes("$folder\artifact-manifest.json", [Convert]::FromBase64String($encoded))
+      - name: Validate the approved finalized manifest before accessing the feed
+        shell: powershell
+        env:
+          MANIFEST_B64: ${{ inputs.manifest_b64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP 'sd-update-test\approved-target.json'
+          [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:MANIFEST_B64))
+          if ((Get-FileHash $file).Hash -ne $env:MANIFEST_SHA256) { throw 'Unexpected target manifest' }
+          $target = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($target.platform -cne 'windows-x86_64' -or $target.installer.name -cne 'Speakerdesk_0.8.4_x64-setup.exe' -or
+              $target.version -cne '0.8.4' -or $target.source_commit -cne $env:SOURCE_SHA -or
+              $target.installer.sha256 -cne $env:INSTALLER_SHA256 -or $target.updater_signature.verified -ne $true) {
+              throw 'Unexpected target'
+          }
+      - name: Use the installed 0.8.3 production updater
         shell: powershell
         env:
           SDQA_HOST_TYPE: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = 'Stop'
           $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
-          $file = 'Speakerdesk_0.8.2_x64-setup.exe'
-          $uri = "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.2/$file"
-          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile "$folder\$file" -TimeoutSec 100
+          $file = 'Speakerdesk_0.8.3_x64-setup.exe'
+          $uri = "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.3/$file"
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -MaximumRedirection 0 -OutFile "$folder\$file" -TimeoutSec 100
           $qa = @{
               Candidate = $folder
               TargetManifest = "$folder\approved-target.json"
-              ManifestSHA256 = '3c1d653cb34aadbf122a893b94a5b31ad01f2aaaf309000176fc63a66cd5966f'
-              SourceCommit = 'fa6dd0ae71a7221ccd682d80da4e793ea4615b0f'
+              ManifestSHA256 = $env:MANIFEST_SHA256
+              SourceCommit = $env:SOURCE_SHA
               Proof = "$env:RUNNER_TEMP\sd-update-proof"
           }
           & "$folder\Invoke-HostedUpdate.ps1" @qa
@@ -825,7 +774,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: windows-082-to-083-production-update
+          name: windows-083-to-084-production-update
           path: |
             ${{ runner.temp }}/sd-update-proof/runner.json
             ${{ runner.temp }}/sd-update-proof/app-update.json

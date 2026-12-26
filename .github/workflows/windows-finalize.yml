@@ -1,22 +1,59 @@
-name: Verify and install Speakerdesk 0.8.3
+name: Verify and install Speakerdesk 0.8.4
+# Inert until a separate reviewed caller supplies the replacement build pins.
 on:
-  push:
-    branches: [codex/windows-cloud-build-083]
-    paths: [.github/workflows/windows-finalize.yml, '.github/installed-qa/**']
+  workflow_call:
+    inputs:
+      source_sha: {required: true, type: string}
+      source_tree: {required: true, type: string}
+      signer_run: {required: true, type: string}
+      transfer_metadata: {required: true, type: string}
+      payload_sha256: {required: true, type: string}
+      pending_sha256: {required: true, type: string}
+      installer_sha256: {required: true, type: string}
+      signature_b64: {required: true, type: string}
+      signature_sha256: {required: true, type: string}
+    secrets:
+      transfer: {required: true}
 permissions:
   contents: read
   actions: read
 jobs:
   install:
-    if: github.actor == 'TheGreenCedar' && github.repository_id == '1406057260' && github.run_attempt == 1
+    if: >-
+      github.repository == 'TheGreenCedar/Speakerdesk' && github.repository_id == '1406057260' &&
+      github.actor == 'TheGreenCedar' && github.actor_id == '14635636' &&
+      github.event_name == 'push' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
+      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-084-finalize.yml@refs/heads/codex/windows-cloud-build-083'
     runs-on: windows-2025
     timeout-minutes: 20
     env:
-      SOURCE_SHA: fa6dd0ae71a7221ccd682d80da4e793ea4615b0f
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      SOURCE_TREE: ${{ inputs.source_tree }}
+      SIGNER_RUN: ${{ inputs.signer_run }}
+      PAYLOAD_SHA256: ${{ inputs.payload_sha256 }}
+      PENDING_SHA256: ${{ inputs.pending_sha256 }}
+      INSTALLER_SHA256: ${{ inputs.installer_sha256 }}
+      SIGNATURE_SHA256: ${{ inputs.signature_sha256 }}
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
     steps:
+      - name: Require reviewed 0.8.4 pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid source_sha' }
+          if ($env:SOURCE_SHA -ceq '80a9a850b441f722c1985db1df2590466611b4ba') { throw 'Pre-fix source rejected' }
+          if ($env:SOURCE_TREE -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid source_tree' }
+          if ($env:SOURCE_TREE -ceq '2823ffea886c71d77df3d9a97949cab0c31a8216') { throw 'Pre-fix tree rejected' }
+          if ($env:SIGNER_RUN -cnotmatch '\A[1-9][0-9]+\z') { throw 'Invalid signer_run' }
+          if ($env:PAYLOAD_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid payload_sha256' }
+          if ($env:PENDING_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid pending_sha256' }
+          if ($env:INSTALLER_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid installer_sha256' }
+          if ($env:SIGNATURE_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid signature_sha256' }
+          $ref = git ls-remote --exit-code https://github.com/TheGreenCedar/Speakerdesk.git refs/heads/main
+          if ($LASTEXITCODE -ne 0 -or ($ref -split '\s+')[0] -cne $env:SOURCE_SHA) { throw 'Reviewed main changed' }
       - name: Read endpoint registration and capacity metadata only
         shell: powershell
         env:
@@ -102,6 +139,19 @@ jobs:
           persist-credentials: false
           path: qa
           sparse-checkout: .github/installed-qa
+      - name: Verify both QA scripts before opening the candidate
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pins = @{
+              'Invoke-HostedQA.ps1' = '0772132707bc18431e87aab652d3d94c1d2fcf3fa25fd03265828492c945ec13'
+              'Observe-Install.ps1' = '8602bba6a01386a2f3d7a06648e83c4234ba94a486f3efd69ca198ba4707736e'
+          }
+          foreach ($name in $pins.Keys) {
+              if ((Get-FileHash -LiteralPath "qa/.github/installed-qa/$name").Hash -ne $pins[$name]) {
+                  throw "Unreviewed QA helper $name"
+              }
+          }
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.13'
@@ -111,39 +161,58 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: Speakerdesk-Windows-${{ env.SOURCE_SHA }}-encrypted
-          run-id: '49106304675'
+          run-id: ${{ inputs.signer_run }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/transfer
       - name: Open only the approved archive
         env:
-          FILE_ACCESS: ${{ secrets.SD_083_TRANSFER }}
+          FILE_ACCESS: ${{ secrets.transfer }}
+          TRANSFER_METADATA: ${{ inputs.transfer_metadata }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $payload = "$env:RUNNER_TEMP\payload.tar"
           @'
           const fs = require('node:fs'), crypto = require('node:crypto');
-          const metadata = {"sha": "144409574feb3cb8d4d238515095dddcaff8b75622fc4909e95277fbcac96cb0", "offset": 575, "length": 111819264, "iv": "b345fa3262c3b9443daa435f", "tag": "6cb19b2f7c7c4b783bbaa2d64cf3873c"};
+          const metadata = JSON.parse(process.env.TRANSFER_METADATA);
+          if (!/^[0-9a-f]{64}$/.test(metadata.sha) || !Number.isSafeInteger(metadata.offset) ||
+              !Number.isSafeInteger(metadata.length) || metadata.offset < 0 || metadata.length <= 0 ||
+              !/^[0-9a-f]{24}$/.test(metadata.iv) || !/^[0-9a-f]{32}$/.test(metadata.tag)) throw new Error('Invalid transfer metadata');
           const input = fs.readFileSync(process.argv[2]);
+          if (metadata.offset + metadata.length > input.length) throw new Error('Invalid archive length');
           if (crypto.createHash('sha256').update(input).digest('hex') !== metadata.sha) throw new Error('Wrong archive');
           const decrypt = crypto.createDecipheriv('aes-256-gcm', Buffer.from(process.env.FILE_ACCESS, 'hex'), Buffer.from(metadata.iv, 'hex'));
           decrypt.setAuthTag(Buffer.from(metadata.tag, 'hex'));
           const payload = Buffer.concat([decrypt.update(input.subarray(metadata.offset, metadata.offset + metadata.length)), decrypt.final()]);
           fs.writeFileSync(process.argv[3], payload, {flag:'wx'});
           '@ | node - "$env:RUNNER_TEMP\transfer\candidate.cms" $payload
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $payload).Hash -ne 'decbf1ecdc0a810dbdd16185979fff7b611a7e7d947b5b8a63ca01c9e39e9e2e') { throw 'Archive mismatch' }
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $payload).Hash -ne $env:PAYLOAD_SHA256) { throw 'Archive mismatch' }
       - name: Check installer's publisher, timestamp and update signature
+        env:
+          SIGNATURE_B64: ${{ inputs.signature_b64 }}
         shell: powershell
         run: |
-          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Source mismatch' }
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
+              (Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.4') { throw 'Source mismatch' }
           $folder = "$env:RUNNER_TEMP\candidate"
           New-Item -Path $folder -ItemType Directory | Out-Null
           tar.exe -xf "$env:RUNNER_TEMP\payload.tar" -C $folder
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$folder\artifact-manifest.json").Hash -ne 'd81c77dbfd1c1df6a871c86e2826f2e98b49d9c3cdd713fc7425c931016f1e56') { throw 'Manifest mismatch' }
-          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\returned.sig", [Convert]::FromBase64String('ZFc1MGNuVnpkR1ZrSUdOdmJXMWxiblE2SUhOcFoyNWhkSFZ5WlNCbWNtOXRJSFJoZFhKcElITmxZM0psZENCclpYa0tVbFZUVjFVMUsxZEhURlEyWm1FM1ZIVk5TblJ5ZWpsMFJtVmxVbkJJVm05eGEyTmpUQ3RYUmtKaVJTdFBkRzFLU0VVd0sySllNSGRyVDJwSldsWk9kblphTkhvNFVXNHdVM2d2Y1hWbU1qWmpXVUZDUWxodGNqUXhkVW80ZDFoa1VtZFpQUXAwY25WemRHVmtJR052YlcxbGJuUTZJSFJwYldWemRHRnRjRG94TnprM01UWTBNRE16Q1dacGJHVTZVM0JsWVd0bGNtUmxjMnRmTUM0NExqTmZlRFkwTFhObGRIVndMbVY0WlFsMlpYSnphVzl1T2pBdU9DNHpDbWRsVkRWRVNtMXNlVWxGWlVwUVQyVmxjbFpzT0dkelVuRnVUU3RMZGxRMGMxaGxhM1ZYVlVJNU1WTTFPR3h1U0ZRd05qbGpOemh3ZHpSSVdXOU9RVTk0VFZWR05tVlhaRzFuVUVKeGJqSTVkRllyUkVOM1BUMEs='))
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$folder\artifact-manifest.json").Hash -ne $env:PENDING_SHA256) { throw 'Manifest mismatch' }
+          $m = Get-Content "$folder\artifact-manifest.json" -Raw | ConvertFrom-Json
+          $installer = 'Speakerdesk_0.8.4_x64-setup.exe'
+          if ($m.source_commit -cne $env:SOURCE_SHA -or $m.version -cne '0.8.4' -or
+              $m.installer.name -cne $installer -or $m.installer.sha256 -cne $env:INSTALLER_SHA256 -or
+              (Get-FileHash "$folder\$installer").Hash -ne $env:INSTALLER_SHA256 -or
+              $m.updater_signature.pending -ne $true) { throw 'Unexpected signed candidate' }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\returned.sig", [Convert]::FromBase64String($env:SIGNATURE_B64))
+          if ((Get-FileHash "$env:RUNNER_TEMP\returned.sig").Hash -ne $env:SIGNATURE_SHA256) { throw 'Updater signature mismatch' }
           [IO.File]::WriteAllBytes("$PWD\scripts\windows-updater-verifier\Cargo.lock", [Convert]::FromBase64String('IyBUaGlzIGZpbGUgaXMgYXV0b21hdGljYWxseSBAZ2VuZXJhdGVkIGJ5IENhcmdvLgojIEl0IGlzIG5vdCBpbnRlbmRlZCBmb3IgbWFudWFsIGVkaXRpbmcuCnZlcnNpb24gPSA0CgpbW3BhY2thZ2VdXQpuYW1lID0gImJhc2U2NCIKdmVyc2lvbiA9ICIwLjIyLjEiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiNzJiMzI1NGYxNjI1MWE4MzgxYWExMmU0MGUzYzRkMmYwMTk5ZjhjNjUwOGZiZWNiOWQ5MWY1NzVlMGZiYjhjNiIKCltbcGFja2FnZV1dCm5hbWUgPSAiaXRvYSIKdmVyc2lvbiA9ICIxLjAuMTgiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiOGY0MmE2MGNiZGY5YTk3ZjVkMjMwNWYwOGE4N2RjNGUwOTMwOGQxMjc2ZDI4Yzg2OWM2ODRkNzc3NzY4NTY4MiIKCltbcGFja2FnZV1dCm5hbWUgPSAibWVtY2hyIgp2ZXJzaW9uID0gIjIuOC4zIgpzb3VyY2UgPSAicmVnaXN0cnkraHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9jcmF0ZXMuaW8taW5kZXgiCmNoZWNrc3VtID0gImNmOGJhZjFjNTVlNjJmZmNhY2U3YTlmMDZmNGJkOWNkM2YwYzRiZWIwMjJkM2IzNjcyNTZiOTFiODc1MTNkOTgiCgpbW3BhY2thZ2VdXQpuYW1lID0gIm1pbmlzaWduLXZlcmlmeSIKdmVyc2lvbiA9ICIwLjIuNSIKc291cmNlID0gInJlZ2lzdHJ5K2h0dHBzOi8vZ2l0aHViLmNvbS9ydXN0LWxhbmcvY3JhdGVzLmlvLWluZGV4IgpjaGVja3N1bSA9ICIyMmY5NjQ1Y2I3NjVlYTcyYjgxMTFmMzZjNTIyNDc1ZDJkYWEwZDIyYzk1N2E5ODI2NDM3ZTk3NTM0YmM0ZTllIgoKW1twYWNrYWdlXV0KbmFtZSA9ICJwcm9jLW1hY3JvMiIKdmVyc2lvbiA9ICIxLjAuMTA3Igpzb3VyY2UgPSAicmVnaXN0cnkraHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9jcmF0ZXMuaW8taW5kZXgiCmNoZWNrc3VtID0gIjk4NWU3ZWM5YmI3NDVlNmNlNjUzNWI1NDRkODRkNmNkNmY3YWQ4YmQ3MTFjMzk4OTM4YWU5ODNiOTFhNzY2ZDkiCmRlcGVuZGVuY2llcyA9IFsKICJ1bmljb2RlLWlkZW50IiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJxdW90ZSIKdmVyc2lvbiA9ICIxLjAuNDciCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiMWZiZjRkYjE0MmE0NzNhOGQ4MGMyNmJiZjE4NDU0ZWQ0NThiZjhkMjZjODIxOWMzMzFkYWVjZmRiZDA3OTAwMSIKZGVwZW5kZW5jaWVzID0gWwogInByb2MtbWFjcm8yIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzZXJkZSIKdmVyc2lvbiA9ICIxLjAuMjI5Igpzb3VyY2UgPSAicmVnaXN0cnkraHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9jcmF0ZXMuaW8taW5kZXgiCmNoZWNrc3VtID0gIjQxNDg1OTBhZmViYWRhMzg2Njg4ZjE4NzczZGE2MTc3OTJiZjJlZjAzZmZjMWU0Y2JkMmIxZDQ1YjAyM2UwYmEiCmRlcGVuZGVuY2llcyA9IFsKICJzZXJkZV9jb3JlIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzZXJkZV9jb3JlIgp2ZXJzaW9uID0gIjEuMC4yMjkiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiNjdkY2EyYzljNTFlNThhNDc5MWE0YjFlZDU4MzA4YjM5YzY0MjI0ZDM0OWE5MzVhYjUwMzlhYTM2MDk0MmE0OCIKZGVwZW5kZW5jaWVzID0gWwogInNlcmRlX2Rlcml2ZSIsCl0KCltbcGFja2FnZV1dCm5hbWUgPSAic2VyZGVfZGVyaXZlIgp2ZXJzaW9uID0gIjEuMC4yMjkiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiZTdhNWQ3MTI2M2E1YTdkNDdiNDFmNmIzZjA2YmEyNzZmMTBjYzE4YjA5MzFmMTc5OWY3MTA1NzhlMjMwOTM0OCIKZGVwZW5kZW5jaWVzID0gWwogInByb2MtbWFjcm8yIiwKICJxdW90ZSIsCiAic3luIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzZXJkZV9qc29uIgp2ZXJzaW9uID0gIjEuMC4xNTMiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiYWE2MjA3OWQyMzI0MTZlY2Y3YjJmOTM4ZDM4OWUyOGJiY2QzNjc3YmNkYjY3YjQyZTJmMjljMjQzMzU1MjE3NiIKZGVwZW5kZW5jaWVzID0gWwogIml0b2EiLAogIm1lbWNociIsCiAic2VyZGUiLAogInNlcmRlX2NvcmUiLAogInptaWoiLApdCgpbW3BhY2thZ2VdXQpuYW1lID0gInNwZWFrZXJkZXNrLXdpbmRvd3MtdXBkYXRlci12ZXJpZmllciIKdmVyc2lvbiA9ICIwLjAuMCIKZGVwZW5kZW5jaWVzID0gWwogImJhc2U2NCIsCiAibWluaXNpZ24tdmVyaWZ5IiwKICJzZXJkZV9qc29uIiwKXQoKW1twYWNrYWdlXV0KbmFtZSA9ICJzeW4iCnZlcnNpb24gPSAiMy4wLjkiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiZDc4YzhkZWU0YzdiZjBlMTQ2NzMwOTcyNTZmZWQ2MTQyY2U5ZDNiODVhNDA4MTg5ZDA3NDgyNDQyMTQ1ODIzYiIKZGVwZW5kZW5jaWVzID0gWwogInByb2MtbWFjcm8yIiwKICJxdW90ZSIsCiAidW5pY29kZS1pZGVudCIsCl0KCltbcGFja2FnZV1dCm5hbWUgPSAidW5pY29kZS1pZGVudCIKdmVyc2lvbiA9ICIxLjAuMjciCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiYTJjNzU0ZDZjMzM3OTVhMWMzMjQ3Mjc0MjhlNWE3ZGVkYjViMDYxOTVmOTg5MGJkYmNiYTc2MGQzZTI0NjU2MyIKCltbcGFja2FnZV1dCm5hbWUgPSAiem1paiIKdmVyc2lvbiA9ICIxLjAuMjMiCnNvdXJjZSA9ICJyZWdpc3RyeStodHRwczovL2dpdGh1Yi5jb20vcnVzdC1sYW5nL2NyYXRlcy5pby1pbmRleCIKY2hlY2tzdW0gPSAiMjk2NjZkMGFiYmZhZDFlM2RjNGRjZjYxNDQ3MzBkZDNhM2FiMjI1YmJiZGFjODMzMTkzNDViMWI0NGNjZmMxYiIK'))
           cargo build --release --locked --manifest-path scripts/windows-updater-verifier/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'Verifier build failed' }
           ./scripts/windows_signing.ps1 -Action PrepareTools -Tools "$env:RUNNER_TEMP\tools-sd"
+          if ($LASTEXITCODE -ne 0) { throw 'Verifier tool preparation failed' }
           ./scripts/windows_signing.ps1 -Action FinalizeUpdater -Path $folder -Signature "$env:RUNNER_TEMP\returned.sig" -Tools "$env:RUNNER_TEMP\tools-sd"
+          if ($LASTEXITCODE -ne 0) { throw 'Updater finalization failed' }
           Write-Output "Finalized manifest $((Get-FileHash "$folder\artifact-manifest.json").Hash)"
       - name: Install, save, restart, uninstall and reinstall as a standard user
         shell: powershell
@@ -156,7 +225,7 @@ jobs:
               Candidate = $folder
               ManifestSHA256 = (Get-FileHash "$folder\artifact-manifest.json").Hash.ToLowerInvariant()
               SourceCommit = $env:SOURCE_SHA
-              Version = '0.8.3'
+              Version = '0.8.4'
               Proof = "$env:RUNNER_TEMP\sd-proof"
           }
           & ".\qa\.github\installed-qa\Invoke-HostedQA.ps1" @qa
@@ -164,7 +233,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: windows-083-installation
+          name: windows-084-installation
           path: |
             ${{ runner.temp }}/candidate/artifact-manifest.json
             ${{ runner.temp }}/candidate/*.exe.sig

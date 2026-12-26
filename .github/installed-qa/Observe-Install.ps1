@@ -260,22 +260,20 @@ public static class SpeakerdeskMenu {
     }
     Invoke-Button (Find-Control 'dictation-guide-close')
     Record-Event "$Phase shortcut readback" @{enabled=$false; binding='Control+Shift+Space'}
-    if ($m.version -eq '0.8.3') {
-        if ($Create) {
-            Invoke-Button (Find-Control 'new-note')
-            (Get-ValuePattern (Find-Control 'note-text')).SetValue($note)
-            [void](Find-Control $note -Prefix)
-            Invoke-Button (Find-Control 'note-close')
-        }
-        Invoke-Button (Find-Control $note -Prefix)
-        $text = Get-ValuePattern (Find-Control 'note-text')
-        [void](Wait-Until { $text.Current.Value -ceq $note })
-        $dictate = Find-Control 'note-dictate'
-        if ($dictate.Current.Name -cne 'Dictate' -or !$dictate.Current.IsEnabled) {
-            throw "Expected the Dictate button in the saved note. Found $($dictate.Current.Name)."
-        }
-        Record-Event "$Phase note readback" @{text=$note; dictate_label=$dictate.Current.Name}
+    if ($Create) {
+        Invoke-Button (Find-Control 'new-note')
+        (Get-ValuePattern (Find-Control 'note-text')).SetValue($note)
+        [void](Find-Control $note -Prefix)
+        Invoke-Button (Find-Control 'note-close')
     }
+    Invoke-Button (Find-Control $note -Prefix)
+    $text = Get-ValuePattern (Find-Control 'note-text')
+    [void](Wait-Until { $text.Current.Value -ceq $note })
+    $dictate = Find-Control 'note-dictate'
+    if ($dictate.Current.Name -cne 'Dictate' -or !$dictate.Current.IsEnabled) {
+        throw "Expected the Dictate button in the saved note. Found $($dictate.Current.Name)."
+    }
+    Record-Event "$Phase note readback" @{text=$note; dictate_label=$dictate.Current.Name}
     Save-Observation "$Phase clean shutdown"
     $owned = @($app.Id)
     # Parent PIDs can outlive the original parent and be assigned to new processes.

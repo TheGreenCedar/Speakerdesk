@@ -1,22 +1,40 @@
-name: Rehearse Windows packaging without credentials
+name: Rehearse Speakerdesk 0.8.4 Windows packaging without signing
+# Inert until a separate reviewed caller supplies the replacement build pins.
 on:
-  push:
-    branches: [codex/windows-cloud-build-083]
-    paths: [.github/workflows/windows-rehearse.yml]
+  workflow_call:
+    inputs:
+      source_sha: {required: true, type: string}
+      source_tree: {required: true, type: string}
 permissions:
   contents: read
 jobs:
   package:
-    if: github.repository_id == '1406057260' && github.run_attempt == 1 && github.repository == 'TheGreenCedar/Speakerdesk' && github.actor == 'TheGreenCedar'
+    if: >-
+      github.repository == 'TheGreenCedar/Speakerdesk' && github.repository_id == '1406057260' &&
+      github.actor == 'TheGreenCedar' && github.actor_id == '14635636' &&
+      github.event_name == 'push' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
+      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-084-rehearse.yml@refs/heads/codex/windows-cloud-build-083'
     runs-on: windows-2025
     timeout-minutes: 65
     env:
-      SOURCE_SHA: fa6dd0ae71a7221ccd682d80da4e793ea4615b0f
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      SOURCE_TREE: ${{ inputs.source_tree }}
       CARGO_BUILD_JOBS: "3"
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
     steps:
+      - name: Require reviewed 0.8.4 pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid source_sha' }
+          if ($env:SOURCE_SHA -ceq '80a9a850b441f722c1985db1df2590466611b4ba') { throw 'Pre-fix source rejected' }
+          if ($env:SOURCE_TREE -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid source_tree' }
+          if ($env:SOURCE_TREE -ceq '2823ffea886c71d77df3d9a97949cab0c31a8216') { throw 'Pre-fix tree rejected' }
+          $ref = git ls-remote --exit-code https://github.com/TheGreenCedar/Speakerdesk.git refs/heads/main
+          if ($LASTEXITCODE -ne 0 -or ($ref -split '\s+')[0] -cne $env:SOURCE_SHA) { throw 'Reviewed main changed' }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE_SHA }}
@@ -33,8 +51,8 @@ jobs:
           toolchain: 1.99.0
       - name: Check the reviewed main source, tree and model inventory
         run: |
-          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne '5a605f0ac7943241b721b1740cd97f1e8961576f' -or (git status --porcelain)) { throw 'Wrong checkout' }
-          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.3') { throw 'Version changed' }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or (git status --porcelain)) { throw 'Wrong checkout' }
+          if ((Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.4') { throw 'Version changed' }
           $models = @(Get-Content crates/models/src/windows-model-artifacts.json -Raw | ConvertFrom-Json | ForEach-Object { $_ })
           $models += Get-Content crates/host/src/three-voice-artifact.json -Raw | ConvertFrom-Json
           if (($models.id -join ',') -cne 'silero-speech,nemotron,cohere-nano-onnx,whisper-language,redimnet2-b6,mossformer2-16k,mossformer2-3spk') { throw 'Expected seven setup models' }
@@ -63,7 +81,7 @@ jobs:
         run: |
           $out = Join-Path $env:RUNNER_TEMP unsigned
           $m = Get-Content "$out\artifact-manifest.json" -Raw | ConvertFrom-Json
-          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.3' -or $m.public_ready -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected package identity' }
+          if ($m.source_commit -ne $env:SOURCE_SHA -or $m.source_dirty -or $m.version -ne '0.8.4' -or $m.public_ready -or $m.authenticode_status -ne 'NotSigned') { throw 'Unexpected package identity' }
           $file = Join-Path $out $m.installer.name
           if ((Get-FileHash $file).Hash -ne $m.installer.sha256) { throw 'Unexpected installer digest' }
           $proc = Start-Process -FilePath $file -ArgumentList '/S', '/CurrentUser', '/NS' -Wait -PassThru
@@ -97,11 +115,13 @@ jobs:
           $env:SPEAKERDESK_SIGNING_TARGET = $bin
           $env:SPEAKERDESK_SIGNING_TEMP = "$scratch\temp"
           $env:SPEAKERDESK_SIGNING_RECEIPTS = $scratch
-          $env:SPEAKERDESK_SIGNING_VERSION = '0.8.3'
+          $env:SPEAKERDESK_SIGNING_VERSION = '0.8.4'
           $env:CARGO_TARGET_DIR = "$PWD\target\windows"
           New-Item "$scratch\temp" -ItemType Directory -Force | Out-Null
           $script = Get-Content scripts/windows_signing.ps1 -Raw
-          $probe = $script.Substring(0,$script.IndexOf('if($classification.disposition'))
+          $boundary = $script.IndexOf('if($classification.disposition')
+          if ($boundary -le 0) { throw 'Signing hook changed. Review the rehearsal boundary.' }
+          $probe = $script.Substring(0,$boundary)
           $probe += @'
           if ($classification.disposition -eq 'owned_signed' -and $authenticode.Status -ne 'NotSigned') { throw 'Expected unsigned input' }
           $receipt = Join-Path $env:SPEAKERDESK_SIGNING_RECEIPTS ($classification.role+'.json')

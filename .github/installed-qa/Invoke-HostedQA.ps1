@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Candidate,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$ManifestSHA256,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit,
-    [Parameter(Mandatory)][ValidateSet('0.8.3')][string]$Version,
+    [Parameter(Mandatory)][ValidateSet('0.8.4')][string]$Version,
     [Parameter(Mandatory)][string]$Proof
 )
 Set-StrictMode -Version Latest
@@ -62,6 +62,8 @@ try {
     if ($m.version -cne $Version -or $m.source_commit -cne $SourceCommit -or $m.platform -cne 'windows-x86_64' -or
         $m.source_dirty -isnot [bool] -or $m.source_dirty -or $m.authenticode_status -cne 'Valid' -or
         $m.signing.kind -cne 'azure-artifact-signing' -or $m.signing.payloads_observed_at_hook -ne $true -or
+        $m.updater_signature.verified -ne $true -or $m.updater_signature.require_signed_version -ne $true -or
+        $m.updater_signature.filename -cne $exeName -or !$m.updater_signature.signature -or
         $m.installer.name -cne $exeName -or $m.installer.bytes -ne (Get-Item -LiteralPath $installer).Length -or
         $m.installer.sha256 -ne (Get-FileHash -LiteralPath $installer).Hash -or
         ('fixture' -in $m.PSObject.Properties.Name) -or ('qualification_fixture' -in $m.PSObject.Properties.Name)) {
@@ -115,6 +117,12 @@ try {
         $report.artifact_manifest_sha256 -ne $ManifestSHA256 -or $report.installer_sha256 -ne $m.installer.sha256 -or
         $report.source_commit -cne $SourceCommit -or $report.version -cne $Version -or
         $report.app_driven_update_observed -ne $false) { throw 'Standard user observation did not pass.' }
+    foreach ($phase in 'save','reopen','after reinstall') {
+        $events = @($report.events | Where-Object { $_.action -ceq "$phase note readback" })
+        if ($events.Count -ne 1 -or $events[0].observation.dictate_label -cne 'Dictate') {
+            throw "Missing saved note evidence at $phase"
+        }
+    }
     $status.stage = 'verified'
 } catch {
     $status.error_type = $_.Exception.GetType().Name
