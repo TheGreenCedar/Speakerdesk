@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Candidate,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$ManifestSHA256,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit,
-    [Parameter(Mandatory)][ValidateSet('0.8.4')][string]$Version,
+    [Parameter(Mandatory)][ValidateSet('0.8.5')][string]$Version,
     [Parameter(Mandatory)][string]$Proof
 )
 Set-StrictMode -Version Latest

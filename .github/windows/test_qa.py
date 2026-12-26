@@ -32,9 +32,13 @@ class WindowsQA(unittest.TestCase):
                 self.assertNotIn("write", doc["permissions"].values())
                 for guard in ("github.run_attempt == 1", "github.actor_id == '14635636'",
                               "github.repository_id == '1406057260'", "github.event_name == 'push'",
-                              "refs/heads/codex/windows-cloud-build-083", f"qa-084-{stage}.yml@"):
+                              "refs/heads/codex/windows-cloud-build-083", f"qa-085-{stage}.yml@"):
                     self.assertIn(guard, job(stage)["if"])
                 self.assertNotIn("0.8.2", text)
+                self.assertNotIn("0.8.4", text)
+                self.assertNotIn("qa-084-", text)
+                self.assertEqual(job(stage)["runs-on"], "windows-2025")
+                self.assertFalse((ROOT / "workflows" / f"qa-084-{stage}.yml").exists())
                 self.assertIn("$env:SOURCE_SHA -ceq '80a9a850b441f722c1985db1df2590466611b4ba'", text)
                 if stage != "update":
                     self.assertIn("$env:SOURCE_TREE -ceq '2823ffea886c71d77df3d9a97949cab0c31a8216'", text)
@@ -43,11 +47,11 @@ class WindowsQA(unittest.TestCase):
                 for step in job(stage)["steps"]:
                     if "uses" in step:
                         self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
-                self.assertFalse((ROOT / "workflows" / f"qa-084-{stage}.yml").exists())
+                self.assertFalse((ROOT / "workflows" / f"qa-085-{stage}.yml").exists())
 
     def test_rehearsal(self):
         text = workflow("rehearse")
-        for marker in ("SOURCE_TREE", "0.8.4", "No signing permitted", "NotSigned", "Rehearsal incomplete"):
+        for marker in ("SOURCE_TREE", "0.8.5", "No signing permitted", "NotSigned", "Rehearsal incomplete"):
             self.assertIn(marker, text)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("0.8.3", text)
@@ -57,7 +61,7 @@ class WindowsQA(unittest.TestCase):
         for old in ("SD_083_TRANSFER", "49106304675", "0.8.3", "windows-083-installation"):
             self.assertNotIn(old, text)
         for marker in ("SOURCE_TREE", "PENDING_SHA256", "INSTALLER_SHA256", "SIGNATURE_SHA256",
-                       "FinalizeUpdater", "windows-084-installation", "0.8.4"):
+                       "FinalizeUpdater", "windows-085-installation", "0.8.5"):
             self.assertIn(marker, text)
         self.assertLess(text.index("FinalizeUpdater"), text.index('Invoke-HostedQA.ps1" @qa'))
         parent = (ROOT / "installed-qa/Invoke-HostedQA.ps1").read_text()
@@ -66,8 +70,9 @@ class WindowsQA(unittest.TestCase):
             digest = hashlib.sha256((ROOT / "installed-qa" / script).read_bytes()).hexdigest()
             self.assertIn(f"'{script}' = '{digest}'", text)
         self.assertLess(text.index("Unreviewed QA helper"), text.index("Open only the approved archive"))
-        self.assertIn("ValidateSet('0.8.4')", parent)
+        self.assertIn("ValidateSet('0.8.5')", parent)
         self.assertNotIn("0.8.3", parent + child)
+        self.assertNotIn("0.8.4", parent + child)
         self.assertIn("note readback", parent)
         self.assertIn("note readback", child)
         for phase in ("save", "reopen", "after reinstall"):
@@ -87,18 +92,19 @@ class WindowsQA(unittest.TestCase):
         self.assertEqual(m["installer"]["name"], "Speakerdesk_0.8.3_x64-setup.exe")
         self.assertEqual(text.count(digest), 3)
         self.assertEqual(text.count(m["installer"]["sha256"]), 4)
-        for marker in ("Speakerdesk_0.8.4_x64-setup.exe", "Speakerdesk-0.8.4-updater-*",
-                       "Speakerdesk-0.8.4-installer.exe", "Speakerdesk 0.8.4 is available.",
-                       "Speakerdesk 0.8.4 is ready to install.", "DisplayVersion -ceq '0.8.4'",
-                       "releases/0.8.4/$exeName", "releases/0.8.3/$file",
-                       "windows-083-to-084-production-update", "Manual target launch forbidden",
+        for marker in ("Speakerdesk_0.8.5_x64-setup.exe", "Speakerdesk-0.8.5-updater-*",
+                       "Speakerdesk-0.8.5-installer.exe", "Speakerdesk 0.8.5 is available.",
+                       "Speakerdesk 0.8.5 is ready to install.", "DisplayVersion -ceq '0.8.5'",
+                       "releases/0.8.5/$exeName", "releases/0.8.3/$file",
+                       "windows-083-to-085-production-update", "Manual target launch forbidden",
                        "$report.prior_pid -eq $report.target_pid", "$report.app_driven_update_observed -ne $true"):
             self.assertIn(marker, text)
         self.assertIn("Prior payload cannot be the target", text)
         self.assertIn("Production observation not authorized", text)
+        self.assertIn("$env:PRODUCTION_APPROVAL -cne 'observe-approved-0.8.3-to-0.8.5'", text)
         self.assertNotIn("secrets.", text)
         self.assertIn("$m.version -cne '0.8.3'", text)
-        self.assertIn("$target.version -cne '0.8.4'", text)
+        self.assertIn("$target.version -cne '0.8.5'", text)
 
 
 if __name__ == "__main__":

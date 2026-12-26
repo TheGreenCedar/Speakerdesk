@@ -1,4 +1,4 @@
-name: Observe the installed Speakerdesk 0.8.3 to 0.8.4 update
+name: Observe the installed Speakerdesk 0.8.3 to 0.8.5 update
 # Inert until a separate reviewed caller supplies the replacement build pins.
 on:
   workflow_call:
@@ -16,7 +16,7 @@ jobs:
       github.actor == 'TheGreenCedar' && github.actor_id == '14635636' &&
       github.event_name == 'push' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
-      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-084-update.yml@refs/heads/codex/windows-cloud-build-083'
+      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-085-update.yml@refs/heads/codex/windows-cloud-build-083'
     runs-on: windows-2025
     timeout-minutes: 18
     env:
@@ -25,7 +25,7 @@ jobs:
       INSTALLER_SHA256: ${{ inputs.installer_sha256 }}
       PRODUCTION_APPROVAL: ${{ inputs.production_approval }}
     steps:
-      - name: Require reviewed 0.8.4 pins
+      - name: Require reviewed 0.8.5 pins
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -35,7 +35,7 @@ jobs:
           if ($env:INSTALLER_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid installer_sha256' }
           if ($env:MANIFEST_SHA256 -ceq '3c1d653cb34aadbf122a893b94a5b31ad01f2aaaf309000176fc63a66cd5966f' -or
               $env:INSTALLER_SHA256 -ceq '51f7ed9122e6ef98fb8409c8ef3cf6999104be3ea2e82a1fccd7effe91d67e84') { throw 'Prior payload cannot be the target' }
-          if ($env:PRODUCTION_APPROVAL -cne 'observe-approved-0.8.3-to-0.8.4') { throw 'Production observation not authorized' }
+          if ($env:PRODUCTION_APPROVAL -cne 'observe-approved-0.8.3-to-0.8.5') { throw 'Production observation not authorized' }
       - name: Prepare Invoke-HostedUpdate.ps1
         shell: powershell
         run: |
@@ -53,7 +53,7 @@ jobs:
               [Parameter(Mandatory)][string]$Proof
           )
           Set-StrictMode -Version Latest
-          $Version = '0.8.4'
+          $Version = '0.8.5'
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -ne 'true' -or $env:SDQA_HOST_TYPE -ne 'github-hosted' -or
               $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:GITHUB_RUN_ID -or
@@ -108,7 +108,7 @@ jobs:
               }
               if ((Get-FileHash -LiteralPath $TargetManifest).Hash -ne $ManifestSHA256) { throw 'Target manifest digest mismatch.' }
               $m = Get-Content -LiteralPath $TargetManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-              $exeName = 'Speakerdesk_0.8.4_x64-setup.exe'
+              $exeName = 'Speakerdesk_0.8.5_x64-setup.exe'
               if ($m.version -cne $Version -or $m.source_commit -cne $SourceCommit -or $m.platform -cne 'windows-x86_64' -or
                   $m.source_dirty -isnot [bool] -or $m.source_dirty -or $m.authenticode_status -cne 'Valid' -or
                   $m.signing.kind -cne 'azure-artifact-signing' -or $m.signing.payloads_observed_at_hook -ne $true -or
@@ -129,7 +129,7 @@ jobs:
               $feed = [Text.Encoding]::UTF8.GetString($feedBytes) | ConvertFrom-Json
               $entry = $feed.platforms.'windows-x86_64'
               if ($feed.version -cne $Version -or $entry.signature -cne $m.updater_signature.signature -or
-                  $entry.url -cne "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.4/$exeName") {
+                  $entry.url -cne "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.5/$exeName") {
                   throw 'Live offer differs from approved target.'
               }
               $status.feed_url = $url
@@ -535,7 +535,7 @@ jobs:
                   (Get-Digest "$PSScriptRoot\approved-target.json") -ne $ManifestSHA256) { throw 'Manifest pin mismatch.' }
               $m = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
               $target = Get-Content -LiteralPath "$PSScriptRoot\approved-target.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-              if ($target.version -cne '0.8.4') { throw 'Wrong approved target.' }
+              if ($target.version -cne '0.8.5') { throw 'Wrong approved target.' }
               $obs.prior_source_commit = $m.source_commit
               $obs.prior_version = $m.version
               $obs.prior_installer_sha256 = $m.installer.sha256
@@ -561,19 +561,19 @@ jobs:
               # The production updater stages this name only when its verified buffer is
               # released to the installer. No target executable is supplied to the job.
               $tempDir = [IO.Path]::GetTempPath()
-              $pattern = 'Speakerdesk-0.8.4-updater-*'
+              $pattern = 'Speakerdesk-0.8.5-updater-*'
               if (Get-ChildItem -LiteralPath $tempDir -Filter $pattern -Directory -Force) {
                   throw 'Unexpected existing updater staging directory.'
               }
               $download = Find-Control 'update-notice-action'
-              [void](Find-Control 'Speakerdesk 0.8.4 is available.' -ByName)
+              [void](Find-Control 'Speakerdesk 0.8.5 is available.' -ByName)
               [void](Wait-Until { $download.Current.IsEnabled })
               Invoke-Button $download
-              Record-Event 'download invoked' @{pid=$app.Id; version='0.8.4'; control='update-notice-action'}
+              Record-Event 'download invoked' @{pid=$app.Id; version='0.8.5'; control='update-notice-action'}
               $install = Find-Control 'update-install' -Timeout 310
-              [void](Find-Control 'Speakerdesk 0.8.4 is ready to install.' -ByName)
+              [void](Find-Control 'Speakerdesk 0.8.5 is ready to install.' -ByName)
               [void](Wait-Until { $install.Current.IsEnabled })
-              Record-Event 'download ready to install' @{pid=$app.Id; version='0.8.4'}
+              Record-Event 'download ready to install' @{pid=$app.Id; version='0.8.5'}
               if ((Confirm-Registration) -ne $directory -or (Get-Digest $exe) -cne $m.installed_payloads.'speakerdesk.exe') {
                   throw 'Source installation changed before update.'
               }
@@ -588,7 +588,7 @@ jobs:
               if ($folders.Count -ne 1 -or ($folders[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                   throw 'Missing or ambiguous production updater staging directory.'
               }
-              $downloaded = Join-Path $folders[0].FullName 'Speakerdesk-0.8.4-installer.exe'
+              $downloaded = Join-Path $folders[0].FullName 'Speakerdesk-0.8.5-installer.exe'
               $pin = Get-Digest $downloaded
               if ($pin -cne $target.installer.sha256 -or (Get-Item -LiteralPath $downloaded).Length -ne $target.installer.bytes) {
                   throw 'App-staged installer differs from approved signed target.'
@@ -604,7 +604,7 @@ jobs:
               Save-Observation 'waiting for target registration'
               [void](Wait-Until {
                   $state = Get-ItemProperty -LiteralPath $userKey -Name DisplayVersion -ErrorAction SilentlyContinue
-                  return $state -and $state.DisplayVersion -ceq '0.8.4'
+                  return $state -and $state.DisplayVersion -ceq '0.8.5'
               } 150)
               Save-Observation 'waiting for automatic new app window'
               $app = Wait-Until {
@@ -747,8 +747,8 @@ jobs:
           [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:MANIFEST_B64))
           if ((Get-FileHash $file).Hash -ne $env:MANIFEST_SHA256) { throw 'Unexpected target manifest' }
           $target = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
-          if ($target.platform -cne 'windows-x86_64' -or $target.installer.name -cne 'Speakerdesk_0.8.4_x64-setup.exe' -or
-              $target.version -cne '0.8.4' -or $target.source_commit -cne $env:SOURCE_SHA -or
+          if ($target.platform -cne 'windows-x86_64' -or $target.installer.name -cne 'Speakerdesk_0.8.5_x64-setup.exe' -or
+              $target.version -cne '0.8.5' -or $target.source_commit -cne $env:SOURCE_SHA -or
               $target.installer.sha256 -cne $env:INSTALLER_SHA256 -or $target.updater_signature.verified -ne $true) {
               throw 'Unexpected target'
           }
@@ -774,7 +774,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: windows-083-to-084-production-update
+          name: windows-083-to-085-production-update
           path: |
             ${{ runner.temp }}/sd-update-proof/runner.json
             ${{ runner.temp }}/sd-update-proof/app-update.json

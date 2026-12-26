@@ -1,4 +1,4 @@
-name: Verify and install Speakerdesk 0.8.4
+name: Verify and install Speakerdesk 0.8.5
 # Inert until a separate reviewed caller supplies the replacement build pins.
 on:
   workflow_call:
@@ -24,7 +24,7 @@ jobs:
       github.actor == 'TheGreenCedar' && github.actor_id == '14635636' &&
       github.event_name == 'push' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
-      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-084-finalize.yml@refs/heads/codex/windows-cloud-build-083'
+      github.workflow_ref == 'TheGreenCedar/Speakerdesk/.github/workflows/qa-085-finalize.yml@refs/heads/codex/windows-cloud-build-083'
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -39,7 +39,7 @@ jobs:
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
     steps:
-      - name: Require reviewed 0.8.4 pins
+      - name: Require reviewed 0.8.5 pins
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -144,7 +144,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $pins = @{
-              'Invoke-HostedQA.ps1' = '0772132707bc18431e87aab652d3d94c1d2fcf3fa25fd03265828492c945ec13'
+              'Invoke-HostedQA.ps1' = 'a6e7f21e8808574da6e5c1127d488d22a48e53554b45a4d91e3136b3a948716b'
               'Observe-Install.ps1' = '8602bba6a01386a2f3d7a06648e83c4234ba94a486f3efd69ca198ba4707736e'
           }
           foreach ($name in $pins.Keys) {
@@ -193,14 +193,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or (git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
-              (Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.4') { throw 'Source mismatch' }
+              (Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version -cne '0.8.5') { throw 'Source mismatch' }
           $folder = "$env:RUNNER_TEMP\candidate"
           New-Item -Path $folder -ItemType Directory | Out-Null
           tar.exe -xf "$env:RUNNER_TEMP\payload.tar" -C $folder
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$folder\artifact-manifest.json").Hash -ne $env:PENDING_SHA256) { throw 'Manifest mismatch' }
           $m = Get-Content "$folder\artifact-manifest.json" -Raw | ConvertFrom-Json
-          $installer = 'Speakerdesk_0.8.4_x64-setup.exe'
-          if ($m.source_commit -cne $env:SOURCE_SHA -or $m.version -cne '0.8.4' -or
+          $installer = 'Speakerdesk_0.8.5_x64-setup.exe'
+          if ($m.source_commit -cne $env:SOURCE_SHA -or $m.version -cne '0.8.5' -or
               $m.installer.name -cne $installer -or $m.installer.sha256 -cne $env:INSTALLER_SHA256 -or
               (Get-FileHash "$folder\$installer").Hash -ne $env:INSTALLER_SHA256 -or
               $m.updater_signature.pending -ne $true) { throw 'Unexpected signed candidate' }
@@ -225,7 +225,7 @@ jobs:
               Candidate = $folder
               ManifestSHA256 = (Get-FileHash "$folder\artifact-manifest.json").Hash.ToLowerInvariant()
               SourceCommit = $env:SOURCE_SHA
-              Version = '0.8.4'
+              Version = '0.8.5'
               Proof = "$env:RUNNER_TEMP\sd-proof"
           }
           & ".\qa\.github\installed-qa\Invoke-HostedQA.ps1" @qa
@@ -233,7 +233,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: windows-084-installation
+          name: windows-085-installation
           path: |
             ${{ runner.temp }}/candidate/artifact-manifest.json
             ${{ runner.temp }}/candidate/*.exe.sig
