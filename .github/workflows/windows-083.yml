@@ -8,11 +8,15 @@ permissions:
   id-token: write
 jobs:
   release:
-    if: github.event.before == '167fb147a253cfac23c1e203cb6e6e87f8be3365' && github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
-    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@ab140cc703cbbe2d6da60fa7a906ac7513059fbf
+    if: github.event.before == 'f91a5ee2a1281c2070039b49253cb062527b495f' && github.actor == 'TheGreenCedar' && github.run_attempt == 1 && github.repository_id == '1406057260'
+    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-sign.yml@f91a5ee2a1281c2070039b49253cb062527b495f
+    with:
+      previous_head: 'f91a5ee2a1281c2070039b49253cb062527b495f'
+      source_sha: '80a9a850b441f722c1985db1df2590466611b4ba'
+      source_tree: '2823ffea886c71d77df3d9a97949cab0c31a8216'
+      version: '0.8.4'
+      receiver_der: 'MIIDHDCCAgSgAwIBAgIUE9zyj9kf95UD+EMqmRrxKQjOAR0wDQYJKoZIhvcNAQELBQAwLjEsMCoGA1UEAwwjU3BlYWtlcmRlc2sgMC44LjQgYXJ0aWZhY3QgdHJhbnNmZXIwHhcNMjYxMjI0MjIzMzAxWhcNMjcwMTAzMjIzMzAxWjAuMSwwKgYDVQQDDCNTcGVha2VyZGVzayAwLjguNCBhcnRpZmFjdCB0cmFuc2ZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKTI/wDS6luco33duXlykfb4O3TjvZx7Er6mBIG5NL40hL2pcOLtwzFlSrcYbqAG0C2r0zxhEnBqancSoUpsyieBhgZN3uT81YUgb2f/pdcT9ZkKUUARKto1i8KwS0f0Cg8Uv+a7Ax+eW1ir/vp0oLtjD5sCpleyzxBAKjeca4QA6vnaV52pvkM1UmI/k2K6kdz03J0bWi/yxGJ2j1nLdlN7WQKqFmGpwNtYOJlmyGlojOScvj6P5IZmL4w8jD5uIsHdRyedUaDbKH+vUlkYRwf9aeADYzEDDGh2MBuBLQT6g2wlYBQuQyc7u7Yhk/053xOxkD+eFl5eVaoMygaOlNUCAwEAAaMyMDAwHQYDVR0OBBYEFK0a5/zcfodIE2fTlbbOEX1nuqC5MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAHgFPoxGK1riXeUsD71w3zNRigHODJ1QPMHVDDTsC8f+9wuU3NbuolW/pQRyoDWrWIXNZe63xpuvIFP5BScooBLIEVupG1pGTgIZeAaWAgFLs84U5O6xpLSlZpUt9u01nTw11F0t0KzVyMkr/dcFIgrMV7jPjbK6mPkMYALyOd/NM5JH0HFQqYl9tY99zPH0C8Hq/7rSuBdQ5fwGWCLAKFJ66KPD6uJfq2ODYeCabbJmfJTNt3ZxgZ3vBTs6DzaWy9QlryRrkYz0GwJ8/nzHkbDP1sxcSs69fc6i3skR6YqsRKJoxM5ej8TA8kRq3tBM4ijGs2jAI9xtbubVrk60RQg='
     secrets:
       SD_CLIENT: ${{ secrets.SD_CLIENT }}
       SD_TENANT: ${{ secrets.SD_TENANT }}
       SD_SUBSCRIPTION: ${{ secrets.SD_SUBSCRIPTION }}
-# Match the immutable repository and owner IDs in the GitHub subject.
-# Retry after transient CDN HTTP 503 Backend.max_conn reached.
