@@ -90,6 +90,21 @@ function liveCard(segment) {
   card.dataset.start=segment.start;card.dataset.end=segment.end;
   card.dataset.speaker=segment.speaker;
   const jid=selected.id,key=`${jid}:${segment.id}`;card.dataset.meetingId=jid;
+  // Some browsers blur the field before a button click without focusing the
+  // button. Drafts already keep the card attached and need normal focus
+  // transfer so a successful save can release the old edit binding.
+  card.addEventListener('mousedown',event=>{
+    if(card.dataset.stale==='true' && !passageDrafts.has(segment.id) && event.target.closest('button'))event.preventDefault();
+  });
+  card.addEventListener('focusout',event=>{
+    if(card.dataset.stale!=='true' || card.contains(event.relatedTarget))return;
+    queueMicrotask(()=>{
+      if(!card.isConnected || selected?.id!==jid || !doc || card.dataset.stale!=='true' || card.contains(document.activeElement))return;
+      // Unchanged polls won't render again. Reconcile from the current document
+      // so drafts and in-flight saves retain their normal protections.
+      renderSegments();
+    });
+  });
   const avatar=node('span',undefined,'speaker-avatar');updateSpeakerAvatar(avatar,segment.speaker,segment.separation);avatar.setAttribute('aria-hidden','true');
   const body=node('div',undefined,'segment-body'),top=node('div',undefined,'segment-top');
   const identity=speakerNameControl(segment.speaker);
@@ -175,6 +190,50 @@ function liveCard(segment) {
   const comparison=node('div',undefined,'passage-comparison');
   const copy=node('textarea');copy.readOnly=true;copy.rows=1;copy.className='local-correction-copy';copy.setAttribute('aria-label','Your local correction for comparison or copying');
   comparison.append(node('strong','Your correction'),copy,node('strong','Latest machine words'),node('p','','latest-machine-words'));
+  // A poll can reuse a pressed button for new words or change Use latest
+  // into Discard. Require a fresh activation before acting on that change.
+  let intent=null,press=null;
+  const targetRevision=()=>doc?.segments.find(s=>s.id===segment.id)?.machine_revision;
+  function rememberAction(event) {
+    const button=event.target.closest('button:enabled');
+    if(!button)return;
+    intent={button,section:card.dataset.transcriptSection,revision:targetRevision()};
+  }
+  actions.addEventListener('pointerdown',event=>{
+    if(event.button===0)rememberAction(event);
+  });
+  actions.addEventListener('keydown',event=>{
+    if(!event.repeat && (event.key===' ' || event.key==='Enter'))rememberAction(event);
+  });
+  actions.addEventListener('click',event=>{
+    const held=intent;intent=null;
+    if(!held || !held.button.contains(event.target))return;
+    if(held.section===card.dataset.transcriptSection && held.revision===targetRevision())return;
+    press=null;
+    event.preventDefault();event.stopPropagation();
+    // Keep the copy-before-discard warning on displaced corrections.
+    if(card.dataset.transcriptSection!=='corrections')
+      message.textContent='New words arrived. Review your correction and choose again.';
+  },true);
+  // Blurring an earlier row can hide its action strip or expand revised text
+  // under the pointer. Preserve focus until the button's native click runs.
+  actions.addEventListener('mousedown',event=>{
+    press=null;
+    const button=event.target.closest('button:enabled');
+    if(event.button!==0 || !button)return;
+    const active=document.activeElement,prior=active?.closest('.rolling-segment');
+    if(!prior || prior.parentElement!==card.parentElement)return;
+    if(prior.compareDocumentPosition(card)&Node.DOCUMENT_POSITION_FOLLOWING){
+      press={active,button};
+      event.preventDefault();
+    }
+  });
+  actions.addEventListener('click',event=>{
+    const held=press;press=null;
+    // A drag to another button can click the shared action bar instead.
+    if(!held || !event.detail || !held.button.contains(event.target))return;
+    if(selected?.id===jid && held.active===document.activeElement)held.active.blur();
+  });
   actions.append(save,keep,latest,recover,message);body.append(text,actions,comparison);
   // Evidence is available on request; normal reading shows only the words.
   const details=node('details',undefined,'rolling-review');details.hidden=true;
@@ -290,6 +349,8 @@ function renderLiveSegments() {
       const next=liveCard(segment);next.dataset.signature=signature;
       if(card){if(cursor===card)cursor=next;card.replaceWith(next);}card=next;
     }
+    if(card.dataset.signature!==signature && card.contains(document.activeElement))card.dataset.stale='true';
+    else if(card.dataset.stale)delete card.dataset.stale;
     retained.add(card);visible++;
     card.dataset.transcriptSection=section;
     card.dataset.start=segment.start;card.dataset.end=segment.end;

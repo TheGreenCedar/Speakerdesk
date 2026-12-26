@@ -335,28 +335,32 @@ summary.setting-row::-webkit-details-marker{display:none}
   .speaker-pane{position:absolute;top:0;right:0;bottom:0;width:min(280px,85%);z-index:6;background:var(--paper);border-left:1px solid var(--line);box-shadow:-8px 0 24px var(--shadow);padding:14px 18px}
   .details-toggle{display:inline-flex}
 }
-/* A name shares the first line of a turn wherever the words have enough room. */
+/* Keep names aligned and leave room for “Speaker unassigned” even beside a note. */
+.segment{--name-col:10.5rem}
 @container transcript (max-width:800px){
-  .segment{--time-col:50px;--name-col:106px}
+  .segment{--time-col:50px}
 }
 @container transcript (min-width:600px){
-  .segment:not(.has-reading-turns,.passage-exception) .segment-body{grid-template-columns:var(--time-col,56px) 25px var(--name-col,116px) minmax(0,1fr) 84px}
+  .segment:not(.has-reading-turns,.passage-exception) .segment-body{grid-template-columns:var(--time-col,56px) 25px var(--name-col) minmax(0,1fr) 84px}
   .segment:not(.has-reading-turns,.passage-exception) .segment-body>:is(textarea,.segment-text){grid-column:4;grid-row:1}
   .segment:not(.has-reading-turns,.passage-exception) .segment-body>.segment-top{grid-column:3;grid-row:1}
   .segment:not(.has-reading-turns,.passage-exception) .segment-body>.segment-top .segment-actions{position:absolute;top:-2px;right:0}
 }
-@container transcript (max-width:599px){
+/* Match the exact complement of the inline layout, including fractional widths. */
+@container transcript (width < 600px){
   .segment{padding:7px 6px}
   .segment-body{grid-template-columns:49px 23px minmax(0,1fr);column-gap:7px}
   .segment-body>textarea,.segment-body>.reading-turn-view{margin-top:1px}
   .seek svg{left:-12px;width:10px}
 }
 .has-passage-menu .segment-body>textarea,.has-passage-menu .segment-body>.reading-turn-view{grid-row:1}
-@container transcript (max-width:599px){
+@container transcript (width < 600px){
   .has-passage-menu .segment-body>textarea{width:calc(100% - 32px)}
 }
 .has-passage-menu .segment-body>.passage-actions-menu{grid-column:-2;grid-row:1;justify-self:end;z-index:1}
 .passage-actions-menu>summary{display:flex;align-items:center;justify-content:center;list-style:none;min-height:28px;width:28px;padding:0;font-size:20px;border-radius:5px;color:var(--muted);opacity:0}
+/* The continuation menu has 4px beside the text and 2px below its open controls. */
+.passage-actions-menu :focus-visible{outline-offset:0}
 .passage-actions-menu>summary::-webkit-details-marker{display:none}
 .segment:hover .passage-actions-menu>summary,.passage-actions-menu:focus-within>summary,.passage-actions-menu[open]>summary{opacity:1}
 .has-passage-menu .segment-body>.passage-actions-menu[open]{grid-column:3/-1;justify-self:stretch;position:relative;min-height:28px;padding-right:32px;margin-bottom:2px}
@@ -375,13 +379,13 @@ summary.setting-row::-webkit-details-marker{display:none}
 .has-reading-turns:not(.editing-reading-turns) .segment-top>:is(select,.name-speaker,.recognized-speaker){display:none}
 .has-reading-turns:not(.editing-reading-turns) .segment-body>.segment-top{grid-column:3/-1;grid-row:1;justify-self:end;z-index:1;max-width:112px}
 .segment-body>.reading-turn-view{grid-column:2/-1;grid-row:1;margin-right:118px}
-.reading-turn{display:grid;grid-template-columns:25px var(--name-col,116px) minmax(0,1fr);column-gap:9px;align-items:start;margin:0 0 14px}
+.reading-turn{display:grid;grid-template-columns:25px var(--name-col) minmax(0,1fr);column-gap:9px;align-items:start;margin:0 0 14px}
 .reading-turn .speaker-avatar{grid-column:1}
 .reading-turn:last-child{margin-bottom:0}
 .reading-turn-meta{display:flex;flex-direction:column;align-items:flex-start;min-height:24px;font-size:12px;line-height:18px;overflow-wrap:anywhere;color:var(--muted)}
 .reading-turn-speaker{font-size:13px;line-height:24px;font-weight:600;color:var(--ink)}
 .reading-turn-words{margin:0;font-size:16px;line-height:24px;white-space:pre-wrap;overflow-wrap:anywhere}
-@container transcript (max-width:599px){
+@container transcript (width < 600px){
   .reading-turn{grid-template-columns:23px minmax(0,1fr);column-gap:7px}
   .reading-turn-meta{flex-direction:row;align-items:baseline;gap:6px}
   .reading-turn-words{grid-column:2}
