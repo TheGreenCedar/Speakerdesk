@@ -1,0 +1,26 @@
+name: Verify and install Speakerdesk 0.8.5
+on:
+  push:
+    branches: [codex/windows-cloud-build-083]
+    paths: [.github/workflows/qa-085-finalize.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  finalize:
+    if: >-
+      github.repository == 'TheGreenCedar/Speakerdesk' && github.repository_id == '1406057260' && github.actor == 'TheGreenCedar' && github.actor_id == '14635636' && github.event_name == 'push' && github.run_attempt == 1 && github.ref == 'refs/heads/codex/windows-cloud-build-083' &&
+      github.event.before == 'ba04fc9e852734547e6e9085bf4fdc83f2531b62' && !github.event.forced && !github.event.deleted
+    uses: TheGreenCedar/Speakerdesk/.github/workflows/windows-finalize.yml@6d11febb683be33a332dd49dd2107e40508accc7
+    with:
+      source_sha: "7009de9447b8422e10fa469704d62dd03dc64c12"
+      source_tree: "7743d064c30ed3c586ea796317631a86105d6dc8"
+      signer_run: "52026692129"
+      transfer_metadata: "{\"iv\":\"29cf8f450b32a83f2a9df9e7\",\"length\":111767040,\"offset\":580,\"sha\":\"558c6e55875f3c43ff91a1e265cd5f825f02d275679c33067dd0a33de0d70237\",\"tag\":\"781cdf242cc0a0fa9af5ea02eca65c83\"}"
+      payload_sha256: "6e16d3e635c7597e61ee135bef60225cf426b2879575339620febfe0b7a6f7e6"
+      pending_sha256: "2312690b665066530f4af0916e247ecc3f3edf8d7b564d775c5e8d1f5e6e5c22"
+      installer_sha256: "edbfe3365d60cf698b0e864faa707027ac9c1ff7aa45e0bc550e0c2860c4966d"
+      signature_b64: "ZFc1MGNuVnpkR1ZrSUdOdmJXMWxiblE2SUhOcFoyNWhkSFZ5WlNCbWNtOXRJSFJoZFhKcElITmxZM0psZENCclpYa0tVbFZUVjFVMUsxZEhURlEyWmxJNFNrbEtURGx1YW1wTmFUTnRkamhFUkhZeVYxQnRiVTA1TVRsbldtbE9WR1pEVG5aa1lYaG5jMFZ5Y3pKdVpIcEhUVkZ5ZWpsUVptcFpkVGRXVW1OaVVuQXdka2hZSzNsMmJGQTBibWxXVWtWUVZFRjNQUXAwY25WemRHVmtJR052YlcxbGJuUTZJSFJwYldWemRHRnRjRG94TnprNE16TXpNemc0Q1dacGJHVTZVM0JsWVd0bGNtUmxjMnRmTUM0NExqVmZlRFkwTFhObGRIVndMbVY0WlFsMlpYSnphVzl1T2pBdU9DNDFDa1k1ZGxwdldWaEhWMWQ2UkhCdVNYVkRSVlJXYkhOdmQwcFNXVkEwTTNwbmRDOU9ORUZLZHpBdlNYUk5UVWt6VFZaR1puRTNkVkpvV0c4NGRsQm9iVnBxVG1kVGF5czJLMUZNZVZnd1pTOHlVWFZSUkVGUlBUMEs="
+      signature_sha256: "f755924b7a3174e0fd0e2b1e8e295b0d7fc4dfe1b5c589a1c9f81c3163399f7b"
+    secrets:
+      transfer: ${{ secrets.SD_085_TRANSFER }}
