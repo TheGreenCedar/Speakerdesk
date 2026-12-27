@@ -79,6 +79,14 @@ class WindowsQA(unittest.TestCase):
             self.assertIn(f"Confirm-UI '{phase}'", child)
         self.assertIn("app_driven_update_observed -ne $false", parent)
 
+    def test_prior_download_follows_only_one_https_redirect(self):
+        step, = [s["run"] for s in job("update")["steps"]
+                 if s["name"] == "Use the installed 0.8.3 production updater"]
+        self.assertIn('https://rootandruntime.com/downloads/speakerdesk/releases/0.8.3/$file', step)
+        self.assertIn('curl.exe --disable --fail --silent --location --max-redirs 1 --proto "=https" --proto-redir "=https"', step)
+        self.assertLess(step.index("if ($LASTEXITCODE -ne 0) { throw"), step.index("Invoke-HostedUpdate.ps1"))
+        self.assertNotIn("MaximumRedirection 0", step)
+
     def test_prior_manifest_and_update(self):
         text = workflow("update")
         encoded = re.findall(r"\$encoded = @'\n(.*?)\n          '@", text, re.S)

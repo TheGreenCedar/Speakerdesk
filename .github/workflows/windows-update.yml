@@ -761,7 +761,9 @@ jobs:
           $folder = Join-Path $env:RUNNER_TEMP 'sd-update-test'
           $file = 'Speakerdesk_0.8.3_x64-setup.exe'
           $uri = "https://rootandruntime.com/downloads/speakerdesk/releases/0.8.3/$file"
-          Invoke-WebRequest -UseBasicParsing -Uri $uri -MaximumRedirection 0 -OutFile "$folder\$file" -TimeoutSec 100
+          # The release route redirects once to temporary object storage. Never log that URL.
+          curl.exe --disable --fail --silent --location --max-redirs 1 --proto "=https" --proto-redir "=https" --max-time 100 --output "$folder\$file" "$uri"
+          if ($LASTEXITCODE -ne 0) { throw 'Prior installer download failed.' }
           $qa = @{
               Candidate = $folder
               TargetManifest = "$folder\approved-target.json"
