@@ -68,6 +68,13 @@ pub fn review_reason(segment: &Segment) -> &'static str {
     {
         return "";
     }
+    if segment.rest.get("audio_state").and_then(Value::as_str) == Some("short_speech_fragment")
+        && segment.text.trim().is_empty()
+        && segment.transcription_review.is_none()
+        && segment.rest.get("canonical_unresolved").is_none()
+    {
+        return "";
+    }
     let speaker = segment.speaker.as_str();
     let mixed = speaker.starts_with("overlap");
     let text = segment.text.as_str();
@@ -97,6 +104,14 @@ pub fn review_reason(segment: &Segment) -> &'static str {
     if let Some(code) = object_code(segment.transcription_review.as_ref()) {
         return known_reason(code).unwrap_or("Passage needs review; audio retained");
     }
+    if let Some(reason) = segment
+        .rest
+        .get("canonical_unresolved")
+        .and_then(Value::as_str)
+        .and_then(known_reason)
+    {
+        return reason;
+    }
     if speaker == "multiple_speakers" {
         return MULTIPLE_SPEAKERS;
     }
@@ -110,14 +125,6 @@ pub fn review_reason(segment: &Segment) -> &'static str {
         if segment.language.as_deref().unwrap_or("").is_empty() {
             return detection_reason.and_then(known_reason).unwrap_or(UNCERTAIN);
         }
-    }
-    if let Some(reason) = segment
-        .rest
-        .get("canonical_unresolved")
-        .and_then(Value::as_str)
-        .and_then(known_reason)
-    {
-        return reason;
     }
     if text.trim().is_empty() {
         return EMPTY_RESULT;
@@ -472,5 +479,34 @@ mod tests {
             json!("unknown_canonical_code"),
         );
         assert_eq!(review_reason(&row), "");
+    }
+
+    #[test]
+    fn short_speech_fragment_with_empty_text_has_no_review_reason() {
+        let mut fragment = bare_segment("blip", 1.0, 1.464, "unassigned", "");
+        fragment.language = None;
+        fragment.language_detection =
+            Some(json!({"mode": "auto", "reason": "insufficient_speech"}));
+        fragment
+            .rest
+            .insert("audio_state".into(), json!("short_speech_fragment"));
+        assert_eq!(review_reason(&fragment), "");
+        assert_eq!(export_text(&fragment), "");
+
+        // Operational repairs or user-entered text still surface normally.
+        fragment.rest.insert(
+            "canonical_unresolved".into(),
+            json!("capture_audio_repaired"),
+        );
+        assert_eq!(
+            review_reason(&fragment),
+            "Recording audio was repaired across this passage; review words and speakers"
+        );
+        fragment.rest.remove("canonical_unresolved");
+        fragment.text = "Typed note".into();
+        assert_eq!(
+            review_reason(&fragment),
+            "Too little usable speech; audio retained"
+        );
     }
 }

@@ -1194,11 +1194,17 @@ fn passage_row(origin: i64, passage: Passage) -> Decoded {
 
 impl Decoded {
     // Blocked rows have a review marker even when admission established silence.
+    // Sub-80 ms admitted-speech fragments are retained non-review audio without ASR.
     fn verified_non_speech(&self) -> bool {
         self.text.trim().is_empty()
             && matches!(
                 self.audio_state.as_deref(),
-                Some("model_non_speech" | "digital_silence" | "constant_signal")
+                Some(
+                    "model_non_speech"
+                        | "digital_silence"
+                        | "constant_signal"
+                        | "short_speech_fragment"
+                )
             )
     }
 }
@@ -1281,8 +1287,14 @@ fn segment_from_row(
     row: &Decoded,
     observed: i64,
 ) -> Segment {
-    let review =
-        row.review || speaker == "unassigned" || chunk.speakers.len() != 1 || end - start < 0.5;
+    let short_fragment = row.audio_state.as_deref() == Some("short_speech_fragment")
+        && row.text.trim().is_empty()
+        && row.transcription_review.is_none();
+    let review = !short_fragment
+        && (row.review
+            || speaker == "unassigned"
+            || chunk.speakers.len() != 1
+            || end - start < 0.5);
     let mut rest = Map::new();
     rest.insert("speaker_candidates".into(), json!(chunk.speakers));
     rest.insert(
@@ -1522,7 +1534,12 @@ pub fn refinable_segment(segment: &Segment) -> bool {
         && segment.rest.get("timing").and_then(Value::as_str) != Some("audio_coverage")
         && !matches!(
             segment.rest.get("audio_state").and_then(Value::as_str),
-            Some("digital_silence" | "constant_signal" | "model_non_speech")
+            Some(
+                "digital_silence"
+                    | "constant_signal"
+                    | "model_non_speech"
+                    | "short_speech_fragment"
+            )
         )
 }
 
@@ -3986,7 +4003,7 @@ pub(crate) mod tests {
     #[test]
     fn retry_keeps_raw_text_from_each_admitted_island_and_skips_the_gap() {
         let samples = 16_384usize;
-        let models = Scripted::new(Vec::new(), vec![(0, 512), (8_704, 9_216)]);
+        let models = Scripted::new(Vec::new(), vec![(0, 1_536), (9_728, 11_264)]);
         let candidate =
             retry_passage(&models, &tone(samples), 0.0, seconds(samples as i64), "en").unwrap();
         let calls = models.calls();
