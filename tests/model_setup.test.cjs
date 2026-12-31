@@ -64,7 +64,7 @@ test('timing is included in the shared download and reports coverage and cost wi
   assert.equal(f.run('languageReady("en")'),false);
   assert.equal(f.run('languageReady("auto")'),false);
   assert.equal(el('alignment-coverage').textContent,'English, Arabic, Japanese. Timing accuracy measured for English.');
-  assert.match(el('alignment-cost').textContent,/0.1 GB download · 0.5 GB on disk/);
+  assert.match(el('alignment-cost').textContent,/100 MB download · 500 MB on disk/);
   assert.equal(card.textContent,'Retry setup');
   assert.equal(settings.textContent,card.textContent);
   const stale=f.run("window.realApi=api;api=()=>new Promise(resolve=>window.finishPoll=resolve.bind(null,structuredClone(setupFixture)));refreshSetup()");
@@ -240,7 +240,7 @@ test('a refused setup action survives a status read and a successful retry clear
       return structuredClone(state);
     };wire()`);
   await f.run('refreshSetup()');
-  assert.match(el('setup-disk-note').textContent,/Up to 2.85 GB download · 4.4 GB on disk/);
+  assert.match(el('setup-disk-note').textContent,/Up to 2.9 GB download · 4.4 GB on disk/);
   const button=el('install-models');
   button.click();await Promise.all(button.lastEventResults);
   await f.run('refreshSetup()');
