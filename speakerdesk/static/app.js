@@ -523,7 +523,11 @@ function passageSearchText(segment) {
 function refreshReadingTurnView(card,segment) {
   // A projection that repeats the passage label would only hide the editor.
   const slices=validReadingTurns(segment);
-  const turns=slices?.some(t=>t.attribution==='overlap' || t.speaker!==segment.speaker) ? slices : null;
+  const allUnknownOnKnownSingle=!!slices && slices.every(t=>t.attribution==='unknown') &&
+    segment.speaker_candidates?.length===1 && segment.speaker===segment.speaker_candidates[0] &&
+    typeof segment.speaker==='string' && isSpeakerTrack(segment.speaker);
+  const turns=slices && !allUnknownOnKnownSingle &&
+    slices.some(t=>t.attribution==='overlap' || t.speaker!==segment.speaker) ? slices : null;
   let binding=readingTurnBindings.get(card);
   if(!binding && !turns)return;
   if(!binding) {
@@ -584,15 +588,25 @@ function refreshReadingTurnView(card,segment) {
     }
     // A short uncertain edge stays inline under its own explicit attribution.
     // It does not acquire the neighbouring speaker or an invented timestamp.
-    const tail=paragraphs.at(-1),previous=paragraphs.at(-2);
-    if(paragraphs.length===2 && previous?.attribution==='single' && previous.start!==null &&
-       segment.speaker===previous.speaker && segment.speaker_candidates?.length===1 && shortUnknown(tail)) {
-      previous.text+=tail.text;previous.slices.push(...tail.slices);previous.includesUnassigned=true;
-      previous.start=previous.end=null;paragraphs.pop();
-    }else if(paragraphs.length===2 && tail?.attribution==='single' && tail.start!==null &&
-       segment.speaker===tail.speaker && segment.speaker_candidates?.length===1 && shortUnknown(previous)) {
-      tail.text=previous.text+tail.text;tail.slices.unshift(...previous.slices);tail.includesUnassigned=true;
-      tail.start=tail.end=null;paragraphs.shift();
+    const hasTimedSingle=turn=>turn?.attribution==='single' &&
+      turn.slices.some(slice=>slice.attribution==='single' && slice.start!==null && slice.end!==null);
+    const singleIndex=paragraphs.findIndex(turn=>hasTimedSingle(turn) &&
+      segment.speaker===turn.speaker && segment.speaker_candidates?.length===1);
+    if(singleIndex>=0 && paragraphs.length>=2 && paragraphs.length<=3 &&
+       paragraphs.every((turn,index)=>index===singleIndex || shortUnknown(turn)) &&
+       singleIndex<=1 && paragraphs.length-1-singleIndex<=1) {
+      const center=paragraphs[singleIndex];
+      if(singleIndex===1) {
+        const lead=paragraphs[0];
+        center.text=lead.text+center.text;center.slices.unshift(...lead.slices);
+        center.includesUnassigned=true;center.start=center.end=null;
+      }
+      if(singleIndex<paragraphs.length-1) {
+        const tail=paragraphs.at(-1);
+        center.text+=tail.text;center.slices.push(...tail.slices);
+        center.includesUnassigned=true;center.start=center.end=null;
+      }
+      paragraphs.splice(0,paragraphs.length,center);
     }
     for(const turn of paragraphs) {
       const row=node('section',undefined,'reading-turn');
@@ -713,9 +727,10 @@ function renderSegments() {
   renderSpeakerList();
   // Delete and Undo use both editors. They never switch a saved passage to live editing.
   // Separation can replace a passage ID. Keep edits by passage until it settles.
+  const settledReady=selected.status==='ready' && !finishingMeeting(selected) && !['waiting','refining'].includes(selected.refinement_status);
   if(isLive() || finishingMeeting(selected) || selected.passage_separation || isProgressiveImport() || hasPassageDrafts() || hasRecoverablePassageDrafts() ||
       hasPendingPassageSaves(op=>op.changes?.deleted===undefined) ||
-      doc.segments.some(segment=>segment.refinement_state==='provisional') ||
+      doc.segments.some(segment=>segment.refinement_state==='provisional' && !(settledReady && segment.refinement_issue)) ||
       ['waiting','refining'].includes(selected.refinement_status)){renderLiveSegments();return;}
   $('pending-phrases').hidden=true;
   const pane=$('transcript-pane'),host=$('segments'),previousScroll=pane.scrollTop;
@@ -916,7 +931,7 @@ function appendPassageHistory(host,segment) {
   });host.append(prior);
 }
 
-const reviewReasons={insufficient_acoustic_context:'Too little acoustic context to decode; audio retained',short_acoustic_context:'Unconfirmed words from a short audio fragment; review the recording',possible_non_speech:'Audio may contain no speech; model words need review',uncertain:'Language uncertain; audio retained',change_pending:'Language change uncertain; audio retained',unsupported:'Detected language unsupported; audio retained',insufficient_speech:'Too little usable speech; audio retained',overlapping_speech:'Overlapping speakers; voices are not separated',refinement_incomplete:'Larger-context result was incomplete; previous words and audio retained',empty_result:'No transcript text returned; audio retained',transcription_failed:'Transcription failed for this passage; audio retained',token_limit:'Transcript may be incomplete; audio retained',unassigned_audio:'Audio outside detected speech; may be silence or missed speech'};
+const reviewReasons={insufficient_acoustic_context:'Too little acoustic context to decode; audio retained',short_acoustic_context:'Unconfirmed words from a short audio fragment; review the recording',possible_non_speech:'Audio may contain no speech; model words need review',uncertain:'Language uncertain; audio retained',change_pending:'Language change uncertain; audio retained',unsupported:'Detected language unsupported; audio retained',insufficient_speech:'Too little usable speech; audio retained',overlapping_speech:'Overlapping speakers; voices are not separated',refinement_incomplete:'Larger-context result was incomplete; previous words and audio retained',empty_result:'No transcript text returned; audio retained',transcription_failed:'Transcription failed for this passage; audio retained',token_limit:'Transcript may be incomplete; audio retained',unassigned_audio:'Audio outside detected speech; may be silence or missed speech',mixed:'Multiple languages detected; review the passage',incomplete_cohere_revision:'Incomplete transcription revision; previous words and audio retained',truncated_tail:'Transcript may be cut off before speech ended; audio retained',repetition_loop:'Transcript stopped after repeated text; audio retained',refinement_conflict:'Refinement did not apply because the passage changed; audio retained',inference_restart_boundary:'Inference restarted during this passage; audio retained',capture_audio_repaired:'Recording audio was repaired across this passage; review words and speakers',language_context_changed:'Meeting language changed during this passage; review words',canonical_ownership_unresolved:'Word ownership unresolved; previous words and original audio retained',speech_admission_uncertain:'Speech detection uncertain; original audio retained for review'};
 function separationSample(seconds) {
   const value=seconds*16000,lower=Math.floor(value);
   return value-lower===.5?lower+lower%2:Math.round(value);
@@ -1123,8 +1138,9 @@ function passageReviewReason(segment) {
   if(segment.transcription_review?.reason==='refinement_conflict')return 'Previous words retained because the new passage also covers another passage needing review.';
   if(['transcription_failed','empty_result','token_limit'].includes(segment.transcription_review?.reason))return reviewReasons[segment.transcription_review.reason];
   if(hasOverlappingSpeakers(segment))return reviewReasons.overlapping_speech;
-  if(segment.language_detection?.reason==='mixed')return 'Multiple languages detected; review the passage';
+  if(segment.language_detection?.reason==='mixed')return reviewReasons.mixed;
   if(segment.transcription_review?.reason)return reviewReasons[segment.transcription_review.reason] || 'Passage needs review; audio retained';
+  if(typeof segment.canonical_unresolved==='string' && Object.hasOwn(reviewReasons,segment.canonical_unresolved))return reviewReasons[segment.canonical_unresolved];
   if(segment.language_detection?.reason==='recent_context')return 'Language inferred from recent meeting context';
   if(segment.language_detection?.reason==='best_effort')return 'Best-effort words; language needs review';
   if(segment.language_detection?.reason==='needs_language')return 'Choose the meeting language; audio retained';
@@ -1138,7 +1154,7 @@ function appendPassageEvidence(host,segment) {
   appendUncoveredAudio(host,segment);
   const evidence=node('details',undefined,'passage-evidence');evidence.append(node('summary','Technical diagnostics'));
   const metadata={};
-  for(const key of ['review','review_resolution','refinement_state','language','language_detection','confidence','speaker_candidates','speaker_track_mapping','voice_eligible','audio_state','transcription_review','audio_anchor','timing','provenance','refinement_window','machine_revision']) {
+  for(const key of ['review','review_resolution','refinement_state','language','language_detection','confidence','speaker_candidates','speaker_track_mapping','voice_eligible','audio_state','transcription_review','canonical_unresolved','audio_anchor','timing','provenance','refinement_window','machine_revision']) {
     if(segment[key]!==undefined)metadata[key]=segment[key];
   }
   if(doc.provenance)metadata.recording_provenance=doc.provenance;
@@ -1166,6 +1182,7 @@ function isEmptyNonSpeechPlaceholder(segment) {
   const transcription=segment.transcription_review;
   if(segment.text.trim() || transcription?.candidate_text?.trim() || transcription?.partial_text)return false;
   if(transcription?.reason && transcription.reason!=='insufficient_speech')return false;
+  if(segment.audio_state==='short_speech_fragment')return true;
   if(['speech','uncertain','pending'].includes(segment.acoustic_evidence?.decision) ||
      ['speech_evidence_pending','insufficient_acoustic_context'].includes(segment.audio_state))return false;
   return ['digital_silence','model_non_speech','insufficient_speech'].includes(segment.audio_state) ||

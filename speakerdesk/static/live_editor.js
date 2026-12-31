@@ -114,11 +114,14 @@ function liveCard(segment) {
   timing.title=`${passageTime(segment.start)}–${passageTime(segment.end)}`;
   timing.setAttribute('aria-label',`Passage from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
   const state=segment.refinement_state || 'provisional';
+  const settledReady=selected.status==='ready' && !finishingMeeting(selected) && !['waiting','refining'].includes(selected.refinement_status);
+  const liveProvisional=state==='provisional' && !settledReady;
   const reviewed=segment.review_resolution==='words_reviewed' && segment.text.trim();
-  const badge=node('span',reviewed?'Words reviewed':({provisional:'Provisional',refined:'Refined',unresolved:'Needs review',edited:'Edited'})[state] || state,'refinement-badge');
+  const badgeLabel=reviewed?'Words reviewed':liveProvisional?'Provisional':({refined:'Refined',unresolved:'Needs review',edited:'Edited'})[state] ?? (state==='provisional'?'':state);
+  const badge=node('span',badgeLabel,'refinement-badge');
   badge.classList.toggle('routine-state',!reviewed && ['provisional','refined'].includes(state));
-  badge.title=state==='provisional'?'Words may change with more context.':passageReviewReason(segment);
-  body.append(timing,avatar);top.append(identity);if(['edited'].includes(state) || reviewed)top.append(badge);body.append(top);
+  badge.title=!reviewed && liveProvisional?'Words may change with more context.':passageReviewReason(segment);
+  body.append(timing,avatar);top.append(identity);if((['edited'].includes(state) || reviewed) && badgeLabel)top.append(badge);body.append(top);
   if(segment.separation) {
     card.dataset.separationEpisode=segment.separation.episode_id;
     timing.setAttribute('aria-label',`Play separated passage for ${speakerLabel(segment.speaker,segment.separation)} from ${passageTime(segment.start)} to ${passageTime(segment.end)}`);
@@ -362,6 +365,13 @@ function renderLiveSegments() {
     refreshSpeakerRecognition(card,segment);
     card.querySelector('.passage-name-control').hidden=!isSpeakerTrack(segment.speaker);
     refreshStoppedPassageRepair(card,segment,uiSignature);
+    const badge=card.querySelector('.refinement-badge');
+    if(badge) {
+      const state=segment.refinement_state || 'provisional';
+      const settledReady=selected.status==='ready' && !finishingMeeting(selected) && !['waiting','refining'].includes(selected.refinement_status);
+      const reviewed=segment.review_resolution==='words_reviewed' && segment.text.trim();
+      badge.title=!reviewed && state==='provisional' && !settledReady?'Words may change with more context.':passageReviewReason(segment);
+    }
     card.querySelector('.seek').disabled=!!isLive();
     card.querySelector('.saved-passage-details').hidden=!!isLive();
     if(card.dataset.uiSignature===uiSignature)continue;
