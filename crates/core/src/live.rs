@@ -177,6 +177,105 @@ pub fn speaker_label(speaker: &str) -> String {
     }
 }
 
+const TRUNCATED_TAIL_MIN_SAMPLES: i64 = 24_000;
+
+fn is_truncated_tail_review(review: Option<&Value>) -> bool {
+    review.is_some_and(|review| {
+        review["reason"].as_str() == Some("truncated_tail")
+            && review["partial_text"] == true
+            && review["uncovered_speech_samples"]
+                .as_i64()
+                .is_some_and(|samples| samples >= TRUNCATED_TAIL_MIN_SAMPLES)
+    })
+}
+
+fn uncovered_trailing_speech_samples(segment: &Segment) -> Option<i64> {
+    if segment.rest.get("canonical_state").and_then(Value::as_str) != Some("sealed") {
+        return None;
+    }
+    if !single_speaker(&segment.speaker) {
+        return None;
+    }
+    if segment
+        .rest
+        .get("speaker_candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|candidates| candidates.len() > 1)
+    {
+        return None;
+    }
+    if let Some(regions) = segment
+        .speaker_activity
+        .as_ref()
+        .and_then(|activity| activity["regions"].as_array())
+    {
+        let mut distinct = std::collections::HashSet::new();
+        for region in regions {
+            let speakers = region["speakers"].as_array()?;
+            if speakers.len() > 1 {
+                return None;
+            }
+            for speaker in speakers {
+                distinct.insert(speaker.as_str()?);
+                if distinct.len() > 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    if segment.text.trim().is_empty()
+        || segment.transcription_review.is_some()
+        || segment
+            .rest
+            .get("canonical_unresolved")
+            .is_some_and(|v| !v.is_null())
+        || segment
+            .rest
+            .get("audio_state")
+            .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let alignment = segment.rest.get("reading_alignment")?;
+    if !matches!(alignment["status"].as_str(), Some("aligned" | "partial")) {
+        return None;
+    }
+    let last_word_end = alignment["words"]
+        .as_array()?
+        .iter()
+        .filter(|word| word["status"].as_str() == Some("aligned"))
+        .filter_map(|word| word["end_sample"].as_i64())
+        .max()?;
+    let acoustic = segment.acoustic_evidence.as_ref()?;
+    if acoustic["decision"].as_str() != Some("speech") {
+        return None;
+    }
+    let speech_regions = acoustic["speech_regions"].as_array()?;
+    if speech_regions.is_empty() {
+        return None;
+    }
+    let uncovered: i64 = speech_regions
+        .iter()
+        .filter_map(|region| {
+            let start = region["start_sample"].as_i64()?;
+            let end = region["end_sample"].as_i64()?;
+            (end > last_word_end).then(|| (end - start.max(last_word_end)).max(0))
+        })
+        .sum();
+    (uncovered >= TRUNCATED_TAIL_MIN_SAMPLES).then_some(uncovered)
+}
+
+fn apply_tail_truncation_check(segment: &mut Segment) {
+    if let Some(uncovered) = uncovered_trailing_speech_samples(segment) {
+        segment.transcription_review = Some(serde_json::json!({
+            "reason": "truncated_tail",
+            "partial_text": true,
+            "uncovered_speech_samples": uncovered,
+        }));
+        segment.review = Some(true);
+    }
+}
+
 fn single_speaker(name: &str) -> bool {
     let Some(digits) = name.strip_prefix("speaker_") else {
         return false;
@@ -1322,10 +1421,14 @@ pub fn refine_saved_passage_with_context<M: Models + ?Sized + 'static>(
                 })
         }) {
             crate::alignment::attach(&mut candidate, alignment.clone());
+            apply_tail_truncation_check(&mut candidate);
             return Ok(candidate);
         }
         match vocabulary.align(models, pcm, &candidate.text, start, &detected_language) {
-            Ok(alignment) => crate::alignment::attach(&mut candidate, alignment),
+            Ok(alignment) => {
+                crate::alignment::attach(&mut candidate, alignment);
+                apply_tail_truncation_check(&mut candidate);
+            }
             Err(error) if error.is_lifecycle_failure() => return Err(error.into()),
             Err(_) => {
                 candidate.rest.insert(
@@ -1345,7 +1448,9 @@ pub fn refine_saved_recording<M: Models + ?Sized + 'static>(
     reader: &RecordingReader,
     vocabulary: Option<&crate::alignment::Vocabulary>,
 ) -> Result<Segment, LiveError> {
-    context::refine(models, original, reader, vocabulary)
+    let mut candidate = context::refine(models, original, reader, vocabulary)?;
+    apply_tail_truncation_check(&mut candidate);
+    Ok(candidate)
 }
 
 pub fn refine_saved_recording_with_context<M: Models + ?Sized + 'static>(
@@ -1359,7 +1464,8 @@ pub fn refine_saved_recording_with_context<M: Models + ?Sized + 'static>(
     let mut refinement = SavedRefinement::with_language_context(original, language_context)?;
     refinement.set_interpretation_generation(interpretation_generation);
     loop {
-        if let Some(candidate) = refinement.step(models, reader, vocabulary)? {
+        if let Some(mut candidate) = refinement.step(models, reader, vocabulary)? {
+            apply_tail_truncation_check(&mut candidate);
             return Ok(candidate);
         }
     }
@@ -1570,7 +1676,8 @@ pub fn publish_saved_passage(
             .and_then(Value::as_i64)
             != next_canonical
         || candidate.text.trim().is_empty()
-        || !crate::import::complete_transcription(candidate.transcription_review.as_ref())
+        || (!crate::import::complete_transcription(candidate.transcription_review.as_ref())
+            && !is_truncated_tail_review(candidate.transcription_review.as_ref()))
     {
         return Err(LiveError::Message(
             "Invalid saved canonical refinement candidate.",
@@ -3228,7 +3335,11 @@ impl<M: Models + 'static> Engine<M> {
             || (!prefix
                 && (row.transcription_review
                     || row.canonical_unresolved.is_some()
-                    || row.audio_state.is_some()))
+                    || row.audio_state.is_some()
+                    || candidate
+                        .transcription_review
+                        .as_ref()
+                        .is_some_and(|v| v["partial_text"] == true)))
         {
             return;
         }
@@ -3519,7 +3630,10 @@ impl<M: Models + 'static> Engine<M> {
                         row.start_sample,
                         language,
                     ) {
-                        Ok(aligned) => crate::alignment::attach(&mut candidate, aligned),
+                        Ok(aligned) => {
+                            crate::alignment::attach(&mut candidate, aligned);
+                            apply_tail_truncation_check(&mut candidate);
+                        }
                         Err(error) if error.is_lifecycle_failure() => return Err(error.into()),
                         Err(_) => {
                             candidate.rest.insert(
@@ -8214,5 +8328,155 @@ mod tests {
         let txt = crate::export::export(&document, "txt").unwrap().body;
         assert!(txt.contains("hello"));
         assert!(!txt.contains("[Needs review"));
+    }
+
+    #[test]
+    fn tail_truncation_flags_only_sealed_single_owner_non_overlap_passages_with_at_least_1_5s_gap()
+    {
+        let make_segment = |trailing_speech_samples: i64, state: &str| {
+            let last_word_end = 2 * RATE; // 32,000
+            let end_sample = last_word_end + trailing_speech_samples;
+            let mut seg = sample_segment("Hello there", 3);
+            seg.start = 0.0;
+            seg.end = end_sample as f64 / RATE as f64;
+            seg.speaker = "speaker_0".into();
+            seg.language = Some("en".into());
+            seg.review = Some(false);
+            seg.canonical_utterance_id = Some(seg.id.clone());
+            seg.audio_revision = Some(1);
+            seg.speaker_activity = Some(serde_json::json!({
+                "audio_revision": 1,
+                "observed_end_sample": end_sample,
+                "regions": [{
+                    "start_sample": 0,
+                    "end_sample": end_sample,
+                    "speakers": ["speaker_0"]
+                }]
+            }));
+            seg.acoustic_evidence = Some(serde_json::json!({
+                "decision": "speech",
+                "complete": true,
+                "evidence_error": false,
+                "start_sample": 0,
+                "end_sample": end_sample,
+                "speech_regions": [{"start_sample": 0, "end_sample": end_sample}]
+            }));
+            seg.rest.extend(
+                serde_json::from_value::<Map<String, Value>>(serde_json::json!({
+                    "canonical_state": state,
+                    "canonical_machine_revision": 3,
+                    "language_mode": "en",
+                    "language_epoch": 0,
+                    "speaker_candidates": ["speaker_0"],
+                    "reading_alignment": {
+                        "status": "aligned",
+                        "complete": true,
+                        "words": [
+                            {"text": "Hello", "status": "aligned", "start_sample": 1_600, "end_sample": 12_000},
+                            {"text": "there", "status": "aligned", "start_sample": 14_000, "end_sample": last_word_end}
+                        ]
+                    }
+                }))
+                .unwrap(),
+            );
+            seg
+        };
+
+        // 1. Sealed single-owner non-overlap passage with 2.70 s (43,200 samples) trailing speech.
+        let mut truncated = make_segment(43_200, "sealed");
+        apply_tail_truncation_check(&mut truncated);
+        assert_eq!(
+            truncated.transcription_review,
+            Some(serde_json::json!({
+                "reason": "truncated_tail",
+                "partial_text": true,
+                "uncovered_speech_samples": 43_200,
+            }))
+        );
+        assert_eq!(truncated.review, Some(true));
+        assert_eq!(
+            crate::review::review_reason(&truncated),
+            "Transcript may be cut off before speech ended; audio retained"
+        );
+        assert_eq!(
+            crate::review::export_text(&truncated),
+            "Hello there [Needs review: Transcript may be cut off before speech ended; audio retained]"
+        );
+
+        // publish_saved_passage accepts a refined candidate with truncated_tail warning.
+        let original = make_segment(43_200, "sealed");
+        let mut refined = original.clone();
+        refined.machine_revision = Some(4);
+        refined
+            .rest
+            .insert("canonical_machine_revision".into(), Value::from(4));
+        apply_tail_truncation_check(&mut refined);
+        let mut doc = document_with(original.clone());
+        assert!(publish_saved_passage(&mut doc, &original, &refined).unwrap());
+        assert_eq!(
+            doc.segments[0].transcription_review,
+            refined.transcription_review
+        );
+        assert_eq!(doc.segments[0].review, Some(true));
+
+        // 2. Trailing speech under 1.5 s (1.2 s = 19,200 samples) does not flag truncated_tail.
+        let mut short_tail = make_segment(19_200, "sealed");
+        apply_tail_truncation_check(&mut short_tail);
+        assert!(short_tail.transcription_review.is_none());
+        assert_eq!(short_tail.review, Some(false));
+
+        // 3. Multi-speaker / overlapping passages with >= 1.5 s trailing speech do not flag.
+        let mut multi_label = make_segment(43_200, "sealed");
+        multi_label.speaker = "multiple_speakers".into();
+        apply_tail_truncation_check(&mut multi_label);
+        assert!(multi_label.transcription_review.is_none());
+
+        let mut two_candidates = make_segment(43_200, "sealed");
+        two_candidates.rest.insert(
+            "speaker_candidates".into(),
+            serde_json::json!(["speaker_0", "speaker_1"]),
+        );
+        apply_tail_truncation_check(&mut two_candidates);
+        assert!(two_candidates.transcription_review.is_none());
+
+        let mut overlap_region = make_segment(43_200, "sealed");
+        overlap_region.speaker_activity = Some(serde_json::json!({
+            "audio_revision": 1,
+            "observed_end_sample": 75_200,
+            "regions": [
+                {"start_sample": 0, "end_sample": 32_000, "speakers": ["speaker_0"]},
+                {"start_sample": 32_000, "end_sample": 75_200, "speakers": ["speaker_0", "speaker_1"]}
+            ]
+        }));
+        apply_tail_truncation_check(&mut overlap_region);
+        assert!(overlap_region.transcription_review.is_none());
+
+        let mut sequential_two = make_segment(43_200, "sealed");
+        sequential_two.speaker_activity = Some(serde_json::json!({
+            "audio_revision": 1,
+            "observed_end_sample": 75_200,
+            "regions": [
+                {"start_sample": 0, "end_sample": 32_000, "speakers": ["speaker_0"]},
+                {"start_sample": 32_000, "end_sample": 75_200, "speakers": ["speaker_1"]}
+            ]
+        }));
+        apply_tail_truncation_check(&mut sequential_two);
+        assert!(sequential_two.transcription_review.is_none());
+
+        // 4. Open (unsealed) live passage does not flag truncated_tail.
+        let mut open = make_segment(43_200, "open");
+        apply_tail_truncation_check(&mut open);
+        assert!(open.transcription_review.is_none());
+        assert_eq!(open.review, Some(false));
+
+        // 5. Existing transcription_review or canonical_unresolved is never overwritten.
+        let mut already_flagged = make_segment(43_200, "sealed");
+        already_flagged.transcription_review =
+            Some(serde_json::json!({"reason": "token_limit", "partial_text": true}));
+        apply_tail_truncation_check(&mut already_flagged);
+        assert_eq!(
+            already_flagged.transcription_review.as_ref().unwrap()["reason"],
+            "token_limit"
+        );
     }
 }

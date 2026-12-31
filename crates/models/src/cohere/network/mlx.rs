@@ -4,6 +4,7 @@
 use super::super::{
     EOS_TOKEN_ID,
     features::Features,
+    greedy::has_repetition_loop,
     layers::{BF16, Weights, heads, scalar},
 };
 use crate::weights::{error, verify};
@@ -20,6 +21,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tokenizers::Tokenizer;
+
+const MAX_TOKENS: usize = 448;
 
 type Tensor = Result<Array, Exception>;
 
@@ -413,8 +416,9 @@ impl Network {
         if session.done {
             return Err(error("completed Cohere session"));
         }
+        let mut repeated = false;
         if let Some(encoded) = &session.encoded
-            && session.tokens.len() < 448
+            && session.tokens.len() < MAX_TOKENS
         {
             let token = self
                 .next_token(&session.input, encoded, &mut session.caches)
@@ -422,9 +426,13 @@ impl Network {
             check_cancel(cancel)?;
             if token != EOS_TOKEN_ID {
                 session.tokens.push(token);
-                session.input.clear();
-                session.input.push(token);
-                return Ok(None);
+                if has_repetition_loop(&session.tokens) {
+                    repeated = true;
+                } else {
+                    session.input.clear();
+                    session.input.push(token);
+                    return Ok(None);
+                }
             }
         }
         session.done = true;
@@ -435,7 +443,11 @@ impl Network {
         Ok(Some(AsrText {
             text: raw_text.trim().to_owned(),
             raw_text,
-            token_count: session.tokens.len() as u32,
+            token_count: if repeated {
+                MAX_TOKENS as u32
+            } else {
+                session.tokens.len() as u32
+            },
         }))
     }
 

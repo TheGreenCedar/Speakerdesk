@@ -235,6 +235,7 @@ impl Network {
         if session.done {
             return Err(error("completed Cohere session"));
         }
+        let mut repeated = false;
         if session.tokens.len() < MAX_TOKENS
             && let Some(encoded) = &session.encoded
         {
@@ -284,12 +285,16 @@ impl Network {
             }
             operation.check()?;
             if token != super::EOS_TOKEN_ID {
-                session.caches = caches;
                 session.tokens.push(token);
-                session.offset = total;
-                session.input.clear();
-                session.input.push(token);
-                return Ok(None);
+                if super::greedy::has_repetition_loop(&session.tokens) {
+                    repeated = true;
+                } else {
+                    session.caches = caches;
+                    session.offset = total;
+                    session.input.clear();
+                    session.input.push(token);
+                    return Ok(None);
+                }
             }
         }
         operation.check()?;
@@ -301,7 +306,11 @@ impl Network {
         Ok(Some(AsrText {
             raw_text: text.clone(),
             text,
-            token_count: session.tokens.len() as u32,
+            token_count: if repeated {
+                MAX_TOKENS as u32
+            } else {
+                session.tokens.len() as u32
+            },
         }))
     }
 
