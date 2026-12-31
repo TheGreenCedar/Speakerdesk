@@ -176,3 +176,39 @@ test('late poll and save responses cannot cross meetings with the same passage I
     assert.equal(f.run('passageSaveOperations.size'),0);
   }
 });
+
+test('finished ready meetings suppress live provisional chrome on exception passages while active recordings retain live mode',()=>{
+  const root=process.env.FRONTEND_SOURCE_ROOT||path.resolve(__dirname,'..');
+  const f=frontend(root);f.seed(2,'ready');
+  f.run(`selected.rolling_refinement={version:1};selected.refinement_status='complete_with_exceptions';selected.inference_owned=false;
+    doc.segments[0].refinement_state='provisional';
+    doc.segments[0].refinement_issue={kind:'accuracy',message:'Incomplete decode.'};
+    window.before=JSON.stringify(doc);renderSegments();`);
+  const host=f.document.getElementById('segments');
+  const savedCard=host.children[0];
+  assert.equal(savedCard.classList.contains('rolling-segment'),false);
+  assert.equal(savedCard.querySelector('.refinement-badge'),null);
+  assert.doesNotMatch(savedCard.textContent,/Provisional|Words may change with more context/);
+  assert.match(savedCard.querySelector('.passage-issue').textContent,/Accuracy exception: Incomplete decode\./);
+  assert.equal(f.run("doc.segments[0].refinement_state"),'provisional');
+  assert.equal(f.run('JSON.stringify(doc)===before'),true);
+
+  // Even when a finished ready passage renders through liveCard (e.g., reviewed provisional row),
+  // it never attaches a live "Provisional" label or "Words may change with more context." tooltip.
+  f.run(`doc.segments[0].review_resolution='words_reviewed';renderLiveSegments();`);
+  const reviewedLive=host.children[0];
+  const badge=reviewedLive.querySelector('.refinement-badge');
+  assert.equal(badge.textContent,'Words reviewed');
+  assert.doesNotMatch(badge.title,/Words may change with more context/);
+
+  // Active recording keeps live rolling mode and provisional pending state.
+  const live=frontend(root);live.seed(2,'recording');
+  live.run(`selected.rolling_refinement={version:1};selected.refinement_status='waiting';
+    doc.segments[0].refinement_state='provisional';
+    doc.segments[1].text='';doc.segments[1].refinement_state='provisional';
+    renderSegments();`);
+  const liveHost=live.document.getElementById('segments');
+  assert.equal(liveHost.children[0].classList.contains('rolling-segment'),true);
+  assert.equal(live.document.getElementById('pending-phrases').hidden,false);
+  assert.equal(live.document.getElementById('pending-phrases').textContent,'Transcribing…');
+});

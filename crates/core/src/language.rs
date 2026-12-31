@@ -112,6 +112,7 @@ pub enum AudioState {
     SpeechEvidencePending,
     InsufficientAcousticContext,
     ShortAcousticContext,
+    ShortSpeechFragment,
 }
 
 impl AudioState {
@@ -123,6 +124,7 @@ impl AudioState {
             Self::SpeechEvidencePending => "speech_evidence_pending",
             Self::InsufficientAcousticContext => "insufficient_acoustic_context",
             Self::ShortAcousticContext => "short_acoustic_context",
+            Self::ShortSpeechFragment => "short_speech_fragment",
         }
     }
 
@@ -133,6 +135,7 @@ impl AudioState {
             "model_non_speech" => Self::ModelNonSpeech,
             "insufficient_acoustic_context" => Self::InsufficientAcousticContext,
             "short_acoustic_context" => Self::ShortAcousticContext,
+            "short_speech_fragment" => Self::ShortSpeechFragment,
             _ => Self::SpeechEvidencePending,
         }
     }
@@ -207,6 +210,7 @@ pub(crate) fn append_passage_decisions(
                     AudioState::DigitalSilence
                         | AudioState::ConstantSignal
                         | AudioState::ModelNonSpeech
+                        | AudioState::ShortSpeechFragment
                 )
             )
         {
@@ -713,6 +717,22 @@ impl<'a> SpeechTranscriber<'a> {
                 guarded_admit(self.evidence.as_mut(), abs_start, abs_end),
             ));
         }
+        let mut has_speech_regions = false;
+        let mut total_admitted_speech: i64 = 0;
+        for (begin, end, evidence) in &spans {
+            if evidence.decision == SpeechDecision::Speech && !evidence.speech_regions.is_empty() {
+                has_speech_regions = true;
+                let abs_start = opts.start_sample + *begin as i64;
+                let abs_end = opts.start_sample + *end as i64;
+                total_admitted_speech += evidence
+                    .speech_regions
+                    .iter()
+                    .map(|r| (r.end_sample.min(abs_end) - r.start_sample.max(abs_start)).max(0))
+                    .sum::<i64>();
+            }
+        }
+        let short_utterance_fragment =
+            has_speech_regions && total_admitted_speech < MIN_COHERE_SAMPLES as i64;
         spans
             .into_iter()
             .map(|(begin, end, evidence)| {
@@ -724,12 +744,17 @@ impl<'a> SpeechTranscriber<'a> {
                     speakers,
                     evidence,
                 };
-                self.classify(crop, memo.as_deref_mut())
+                self.classify(crop, short_utterance_fragment, memo.as_deref_mut())
             })
             .collect()
     }
 
-    fn classify(&mut self, crop: Crop<'_>, memo: Option<&mut ExactMemo>) -> Probe {
+    fn classify(
+        &mut self,
+        crop: Crop<'_>,
+        short_utterance_fragment: bool,
+        memo: Option<&mut ExactMemo>,
+    ) -> Probe {
         let abs_start = crop.start_sample + crop.begin as i64;
         let abs_end = crop.start_sample + crop.end as i64;
         let mode = self.detection_mode();
@@ -740,6 +765,12 @@ impl<'a> SpeechTranscriber<'a> {
         }
         if crop.pcm.len() < MIN_COHERE_SAMPLES {
             return insufficient_probe(crop.begin, crop.end, mode, self.manual_language());
+        }
+        if short_utterance_fragment
+            && crop.evidence.decision == SpeechDecision::Speech
+            && !crop.evidence.speech_regions.is_empty()
+        {
+            return short_speech_fragment_probe(crop.begin, crop.end, mode, self.manual_language());
         }
         if let Some(language) = self.manual_language() {
             return override_probe(crop.begin, crop.end, language);
@@ -1078,6 +1109,23 @@ fn insufficient_probe(
     }
 }
 
+fn short_speech_fragment_probe(
+    begin: usize,
+    end: usize,
+    mode: DetectionMode,
+    language: Option<String>,
+) -> Probe {
+    Probe {
+        begin,
+        end,
+        language,
+        detection: blank_detection(mode, DetectionReason::InsufficientSpeech),
+        review: false,
+        audio_state: Some(AudioState::ShortSpeechFragment),
+        pcm_evidence: None,
+    }
+}
+
 fn override_probe(begin: usize, end: usize, language: String) -> Probe {
     Probe {
         begin,
@@ -1276,6 +1324,7 @@ fn should_recognize(window: &Probe, decision: SpeechDecision) -> bool {
     window.language.is_some()
         && decision == SpeechDecision::Speech
         && window.detection.reason != DetectionReason::InsufficientSpeech
+        && window.audio_state != Some(AudioState::ShortSpeechFragment)
 }
 
 fn acoustic_review(window: &Probe) -> Option<TranscriptionReview> {
@@ -2488,5 +2537,184 @@ mod tests {
         assert!(kept.router.context().is_none());
         kept.router.set_language("auto").unwrap();
         assert!(kept.router.context().is_none());
+    }
+
+    #[test]
+    fn admitted_speech_floor_skips_padded_sub_80ms_blips_without_review_and_keeps_quiet_speech() {
+        assert_eq!(
+            AudioState::ShortSpeechFragment.as_str(),
+            "short_speech_fragment"
+        );
+        assert_eq!(
+            AudioState::from_name("short_speech_fragment"),
+            AudioState::ShortSpeechFragment
+        );
+
+        let build_ledger = |lead: usize, speech_len: usize, tail: usize, speech_amp: f32| {
+            let total = lead + speech_len + tail;
+            let mut pcm = vec![0.0f32; total];
+            for (index, sample) in pcm.iter_mut().enumerate() {
+                let amp = if index >= lead && index < lead + speech_len {
+                    speech_amp
+                } else {
+                    0.01
+                };
+                *sample = if index % 2 == 0 { amp } else { -amp };
+            }
+            let mut ledger = SpeechLedger::new(0).unwrap();
+            let mut offset = 0usize;
+            while offset < total {
+                let next_boundary = if offset < lead {
+                    lead
+                } else if offset < lead + speech_len {
+                    lead + speech_len
+                } else {
+                    total
+                };
+                let end = (offset + speech::FRAME_SAMPLES).min(next_boundary);
+                let in_speech = offset >= lead && end <= lead + speech_len;
+                let prob = if in_speech { 0.9 } else { 0.1 };
+                ledger
+                    .append_pcm(offset as i64, &pcm[offset..end], prob, prob)
+                    .unwrap();
+                offset = end;
+            }
+            (pcm, ledger)
+        };
+
+        // 1. 64 ms (1,024 samples) blip padded by +/-200 ms into 464 ms (7,424 samples).
+        for mode in ["auto", "en"] {
+            let (pcm, ledger) = build_ledger(3_200, 1_024, 3_200, 0.2);
+            assert_eq!(pcm.len(), 7_424);
+            let detects = Arc::new(AtomicUsize::new(0));
+            let asrs = Arc::new(AtomicUsize::new(0));
+            let mut router = SpeechTranscriber::new(
+                mode,
+                Box::new(ledger),
+                (mode == "auto").then(|| {
+                    Box::new(ScriptDetector {
+                        calls: Arc::clone(&detects),
+                        scores: VecDeque::from([Ok(pair("en", 0.99, "fr"))]),
+                    }) as Box<dyn LanguageDetector>
+                }),
+                Box::new(ScriptAsr {
+                    calls: Arc::clone(&asrs),
+                    pcm: Arc::new(Mutex::new(Vec::new())),
+                    results: VecDeque::new(),
+                }),
+                None,
+            )
+            .unwrap();
+            let rows = router
+                .transcribe(&pcm, 16_000, &speaker(), TranscribeOptions::default())
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{mode}");
+            assert_eq!(
+                rows[0].audio_state,
+                Some(AudioState::ShortSpeechFragment),
+                "{mode}"
+            );
+            assert_eq!(rows[0].text, "", "{mode}");
+            assert!(!rows[0].review, "{mode}");
+            assert!(!rows[0].language_review, "{mode}");
+            assert!(rows[0].transcription_review.is_none(), "{mode}");
+            assert_eq!(detects.load(Ordering::Relaxed), 0, "{mode}");
+            assert_eq!(asrs.load(Ordering::Relaxed), 0, "{mode}");
+            let mut events = Vec::new();
+            append_passage_decisions(&mut events, &rows, 0);
+            assert!(events.is_empty(), "{mode}");
+        }
+
+        // 2. 384 ms (6,144 samples) quiet speech padded by +/-200 ms still runs Whisper and Cohere.
+        let (quiet_pcm, quiet_ledger) = build_ledger(3_200, 6_144, 3_200, 0.02);
+        let detects = Arc::new(AtomicUsize::new(0));
+        let asrs = Arc::new(AtomicUsize::new(0));
+        let mut quiet_router = SpeechTranscriber::new(
+            "auto",
+            Box::new(quiet_ledger),
+            Some(Box::new(ScriptDetector {
+                calls: Arc::clone(&detects),
+                scores: VecDeque::from([Ok(pair("en", 0.99, "fr"))]),
+            })),
+            Box::new(ScriptAsr {
+                calls: Arc::clone(&asrs),
+                pcm: Arc::new(Mutex::new(Vec::new())),
+                results: VecDeque::from([Ok(AsrOutput {
+                    text: "quiet words".into(),
+                    token_count: 2,
+                })]),
+            }),
+            None,
+        )
+        .unwrap();
+        let rows = quiet_router
+            .transcribe(&quiet_pcm, 16_000, &speaker(), TranscribeOptions::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "quiet words");
+        assert_eq!(rows[0].audio_state, None);
+        assert!(!rows[0].review);
+        assert_eq!(detects.load(Ordering::Relaxed), 1);
+        assert_eq!(asrs.load(Ordering::Relaxed), 1);
+
+        // 3. Raw < 80 ms crop still hits InsufficientAcousticContext (existing contract intact).
+        let mut raw_short = speech_rig(vec![pair("en", 0.99, "fr")], None);
+        let rows = raw_short
+            .router
+            .transcribe(
+                &varying(MIN_COHERE_SAMPLES - 1),
+                16_000,
+                &speaker(),
+                TranscribeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].audio_state,
+            Some(AudioState::InsufficientAcousticContext)
+        );
+        assert!(rows[0].review);
+        assert_eq!(
+            rows[0].transcription_review.as_ref().unwrap().reason,
+            "insufficient_acoustic_context"
+        );
+        assert_eq!(raw_short.detects.load(Ordering::Relaxed), 0);
+        assert_eq!(raw_short.asrs.load(Ordering::Relaxed), 0);
+
+        // 4. Multi-probe utterance (6 s -> 2 probes) whose second probe catches only a 64 ms tail
+        // of speech does NOT turn that probe into ShortSpeechFragment or split the continuous decode.
+        let (multi_pcm, multi_ledger) = build_ledger(0, 49_024, 46_976, 0.2);
+        assert_eq!(multi_pcm.len(), 96_000);
+        assert_eq!(
+            probe_edges(multi_pcm.len(), 16_000, true),
+            vec![0, 48_000, 96_000]
+        );
+        let detects = Arc::new(AtomicUsize::new(0));
+        let asrs = Arc::new(AtomicUsize::new(0));
+        let mut multi_router = SpeechTranscriber::new(
+            "auto",
+            Box::new(multi_ledger),
+            Some(Box::new(ScriptDetector {
+                calls: Arc::clone(&detects),
+                scores: VecDeque::from([Ok(pair("en", 0.99, "fr")), Ok(pair("en", 0.99, "fr"))]),
+            })),
+            Box::new(ScriptAsr {
+                calls: Arc::clone(&asrs),
+                pcm: Arc::new(Mutex::new(Vec::new())),
+                results: VecDeque::from([Ok(AsrOutput {
+                    text: "continuous speech".into(),
+                    token_count: 2,
+                })]),
+            }),
+            None,
+        )
+        .unwrap();
+        let rows = multi_router
+            .transcribe(&multi_pcm, 16_000, &speaker(), TranscribeOptions::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "continuous speech");
+        assert_eq!(rows[0].audio_state, None);
+        assert_eq!(asrs.load(Ordering::Relaxed), 1);
     }
 }

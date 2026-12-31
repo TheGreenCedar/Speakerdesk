@@ -15,28 +15,66 @@ pub(crate) fn finish_turns(operation: &OperationGuard, models: &dyn ApplicationM
         return;
     };
     let vocabulary = models.live_alignment();
+    finish_turns_with_models(operation, &child, vocabulary.as_deref());
+}
+
+fn finish_turns_with_models<M: speakerdesk_core::models::Models + ?Sized + 'static>(
+    operation: &OperationGuard,
+    child: &M,
+    vocabulary: Option<&alignment::Vocabulary>,
+) {
+    let database = &operation.shared.store;
+    let Ok(Some(job)) = database.lock().expect("store").get(&operation.id, false) else {
+        return;
+    };
+    if !operation.current(&job) || !eligible(&job) {
+        return;
+    }
     let Some(doc) = &job.document else { return };
+    let candidates: std::collections::HashSet<&str> = doc
+        .segments
+        .iter()
+        .filter(|row| {
+            !job.extra
+                .get("refinement_history")
+                .is_some_and(|h| h.get(format!("{}-turns", row.id)).is_some())
+                && !row
+                    .rest
+                    .get("refinement_window")
+                    .is_some_and(|id| id != &row.id)
+                && ((row.end - row.start <= live::MAX_DECODE_SAMPLES as f64 / live::RATE as f64
+                    && turns::split(&job, row).is_some())
+                    || turns::windows(&job, row).is_some())
+        })
+        .map(|row| row.id.as_str())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    // Build language context from surviving rows only so no split turn can
+    // borrow an anchor from a passage that this batch replaces.
+    let retained: Vec<Segment> = doc
+        .segments
+        .iter()
+        .filter(|row| !candidates.contains(row.id.as_str()))
+        .cloned()
+        .collect();
+    let mut summary = live::MainLanguageSummary::from_segments(&retained);
+    let generation = context_generation(&job);
     let mut replacements = HashMap::new();
     for row in &doc.segments {
         if operation.cancellation.is_cancelled() {
             return;
         }
-        if job
-            .extra
-            .get("refinement_history")
-            .is_some_and(|h| h.get(format!("{}-turns", row.id)).is_some())
-            || row
-                .rest
-                .get("refinement_window")
-                .is_some_and(|id| id != &row.id)
-        {
+        if !candidates.contains(row.id.as_str()) {
             continue;
         }
         let Some(parts) = prepare(&job, row, &operation.shared.data_dir, |part, pcm| {
             if operation.cancellation.is_cancelled() {
                 return None;
             }
-            live::refine_saved_passage(&child, part, pcm, vocabulary.as_deref()).ok()
+            let context = selected_context_from(&mut summary, &retained, generation, part);
+            live::refine_saved_passage_with_context(child, part, pcm, vocabulary, context).ok()
         }) else {
             continue;
         };
@@ -57,6 +95,35 @@ pub(crate) fn finish_turns(operation: &OperationGuard, models: &dyn ApplicationM
     if let Err(error) = result {
         tracing::debug!(?error, "retained original meeting turns");
     }
+}
+
+fn selected_context_from(
+    summary: &mut live::MainLanguageSummary,
+    rows: &[Segment],
+    generation: u64,
+    target: &Segment,
+) -> Option<speakerdesk_core::language::LanguageContext> {
+    if summary.has_context(target) && summary.context(rows, target).is_none() {
+        *summary = live::MainLanguageSummary::from_segments(rows);
+    }
+    let mut context = summary.context(rows, target)?;
+    context.evidence.as_mut()?.interpretation_generation = generation;
+    Some(context)
+}
+
+fn context_rescued_only(segment: &Segment) -> bool {
+    let Some(detection) = segment.language_detection.as_ref() else {
+        return false;
+    };
+    if detection["reason"].as_str() != Some("recent_context") {
+        return false;
+    }
+    detection["probes"].as_array().is_none_or(|probes| {
+        probes.iter().all(|probe| {
+            probe["review"] != true
+                || probe["decision"]["reason"].as_str() == Some("recent_context")
+        })
+    })
 }
 
 fn eligible(job: &Job) -> bool {
@@ -132,7 +199,7 @@ fn prepare(
             readable_words(&fresh.text)
                 && fresh.language == row.language
                 && fresh.transcription_review.is_none()
-                && (speakers > 1 || fresh.review != Some(true))
+                && (speakers > 1 || fresh.review != Some(true) || context_rescued_only(fresh))
                 && (!has_words || words(&part.text).eq(words(&fresh.text)))
         });
         match candidate {
@@ -157,6 +224,7 @@ fn publish(
     if !eligible(current)
         || current.extra.get("language_history") != original.extra.get("language_history")
         || current.extra.get("refinement_generation") != original.extra.get("refinement_generation")
+        || context_generation(current) != context_generation(original)
     {
         return false;
     }
@@ -430,5 +498,324 @@ mod tests {
         let mut restored = reopened;
         restore(&mut restored, "p-turns").unwrap();
         assert_eq!(restored.document.unwrap().segments, vec![row.clone()]);
+    }
+
+    #[test]
+    fn finish_turns_passes_language_context_to_rescue_auto_mode_turns() {
+        use speakerdesk_core::{
+            error::ChildError,
+            ipc::{AsrText, Handle, LanguageProbeOut, VadFeedOut, VadFrame},
+            models::Models,
+            speech::{SILERO_REVISION, SILERO_SOURCE},
+        };
+        struct UncertainProbeModels {
+            vad_cursor: std::sync::atomic::AtomicU64,
+        }
+        impl UncertainProbeModels {
+            fn new() -> Self {
+                Self {
+                    vad_cursor: std::sync::atomic::AtomicU64::new(0),
+                }
+            }
+        }
+        impl Models for UncertainProbeModels {
+            fn vad_open(
+                &self,
+                _conditioning: Option<speakerdesk_core::ipc::GainPolicy>,
+            ) -> Result<Handle, ChildError> {
+                self.vad_cursor
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                Ok(Handle {
+                    generation: 1,
+                    session: 1,
+                })
+            }
+            fn vad_feed(
+                &self,
+                _handle: Handle,
+                pcm: &[f32],
+                _last: bool,
+            ) -> Result<VadFeedOut, ChildError> {
+                let start = self
+                    .vad_cursor
+                    .fetch_add(pcm.len() as u64, std::sync::atomic::Ordering::SeqCst);
+                let end = start + pcm.len() as u64;
+                Ok(VadFeedOut {
+                    frames: vec![VadFrame {
+                        start,
+                        end,
+                        raw_p: 0.9,
+                        norm_p: 0.9,
+                        gain: 1.0,
+                        constant: false,
+                    }],
+                    received: end,
+                    observed: end,
+                })
+            }
+            fn vad_close(&self, _handle: Handle) -> Result<(), ChildError> {
+                Ok(())
+            }
+            fn diar_open(
+                &self,
+                _preset: speakerdesk_core::ipc::DiarPreset,
+            ) -> Result<Handle, ChildError> {
+                unreachable!()
+            }
+            fn diar_feed(
+                &self,
+                _handle: Handle,
+                _pcm: &[f32],
+                _last: bool,
+            ) -> Result<speakerdesk_core::ipc::DiarFeedOut, ChildError> {
+                unreachable!()
+            }
+            fn diar_close(&self, _handle: Handle) -> Result<(), ChildError> {
+                unreachable!()
+            }
+            fn language_probe(&self, _pcm: &[f32]) -> Result<LanguageProbeOut, ChildError> {
+                // Valid distribution with an unconfident unsupported winner so
+                // standalone Auto decode returns NeedsLanguage unless rescued
+                // by LanguageContext.
+                Ok(LanguageProbeOut {
+                    codes: vec!["ru".into(), "en".into()],
+                    probabilities: vec![0.51, 0.49],
+                })
+            }
+            fn transcribe(
+                &self,
+                pcm: &[f32],
+                language: &str,
+                _padding: (u32, u32),
+            ) -> Result<AsrText, ChildError> {
+                assert_eq!(language, "en");
+                let text = match pcm[0] {
+                    x if (x - 0.125).abs() < 0.01 => "Yes.",
+                    x if (x - 0.25).abs() < 0.01 => "Mixed here.",
+                    x if (x - 0.375).abs() < 0.01 => "Later.",
+                    other => panic!("unexpected turn audio level {other}"),
+                };
+                Ok(AsrText {
+                    text: text.into(),
+                    raw_text: text.into(),
+                    token_count: 3,
+                })
+            }
+            fn ctc_scores(
+                &self,
+                _pcm: &[f32],
+                _token_ids: &[i32],
+            ) -> Result<speakerdesk_core::ipc::CtcScoresOut, ChildError> {
+                unreachable!()
+            }
+            fn embed_voice(
+                &self,
+                _pcm: &[f32],
+            ) -> Result<speakerdesk_core::ipc::VoiceEmbedding, ChildError> {
+                unreachable!()
+            }
+            fn setup_check(
+                &self,
+                _models: &[String],
+            ) -> Result<Vec<speakerdesk_core::ipc::SetupModelReport>, ChildError> {
+                unreachable!()
+            }
+            fn metrics(&self) -> Result<speakerdesk_core::ipc::MetricsOut, ChildError> {
+                unreachable!()
+            }
+        }
+
+        let probe_anchor = |start: i64, end: i64| {
+            json!({
+                "start_sample": start,
+                "end_sample": end,
+                "language": "en",
+                "decision": {
+                    "mode": "auto",
+                    "reason": "detected",
+                    "probability": 0.99,
+                    "margin": 0.98,
+                    "detector_error": false,
+                    "candidates": [["en", 0.99], ["fr", 0.01]]
+                },
+                "review": false
+            })
+        };
+        let acoustic = |start: i64, end: i64| {
+            json!({
+                "source": SILERO_SOURCE,
+                "model_revision": SILERO_REVISION,
+                "start_sample": start,
+                "end_sample": end,
+                "observed_until_sample": end,
+                "complete": true,
+                "decision": "speech",
+                "speech_regions": [{"start_sample": start, "end_sample": end}],
+                "maximum_probability": 0.95,
+                "uncertain_regions": [],
+                "model_negative_regions": [],
+                "evidence_error": false
+            })
+        };
+        let solo = |id: &str, start_s: i64, end_s: i64, text: &str| {
+            let start = start_s * live::RATE;
+            let end = end_s * live::RATE;
+            let probe = probe_anchor(start, end);
+            json!({
+                "id": id,
+                "speaker": "speaker_2",
+                "text": text,
+                "start": start_s as f64,
+                "end": end_s as f64,
+                "finalized": true,
+                "canonical_utterance_id": id,
+                "canonical_state": "sealed",
+                "canonical_text_end_sample": end,
+                "start_sample": start,
+                "end_sample": end,
+                "language": "en",
+                "language_mode": "auto",
+                "language_epoch": 0,
+                "machine_revision": 1,
+                "audio_revision": 2,
+                "source_speaker_candidates": ["speaker_2"],
+                "speaker_candidates": ["speaker_2"],
+                "acoustic_evidence": acoustic(start, end),
+                "language_detection": {
+                    "mode": "auto",
+                    "reason": "detected",
+                    "probability": 0.99,
+                    "margin": 0.98,
+                    "detector_error": false,
+                    "probes": [probe]
+                }
+            })
+        };
+
+        let multi = json!({
+            "id": "p",
+            "speaker": "multiple_speakers",
+            "text": "Yes. Mixed here. Later.",
+            "start": 7.0,
+            "end": 13.0,
+            "finalized": true,
+            "canonical_utterance_id": "p",
+            "canonical_state": "sealed",
+            "canonical_text_end_sample": 208000,
+            "start_sample": 112000,
+            "end_sample": 208000,
+            "language": "en",
+            "language_mode": "auto",
+            "language_epoch": 0,
+            "machine_revision": 3,
+            "audio_revision": 2,
+            "speaker_activity": {
+                "audio_revision": 2,
+                "observed_end_sample": 208000,
+                "regions": [
+                    {"start_sample": 112000, "end_sample": 144000, "speakers": ["speaker_2"]},
+                    {"start_sample": 144000, "end_sample": 176000, "speakers": ["speaker_0", "speaker_1"]},
+                    {"start_sample": 176000, "end_sample": 208000, "speakers": ["speaker_2"]}
+                ]
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let app = AppState::open(root.path()).unwrap();
+        let mut job: Job = serde_json::from_value(json!({
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "name": "AutoTurns",
+            "kind": "meeting",
+            "created": 0,
+            "updated": 0,
+            "duration": 14,
+            "status": "ready",
+            "language": "auto",
+            "language_history": [{"start_sample": 0, "epoch": 0, "language": "auto"}],
+            "sources": ["microphone"],
+            "document": {
+                "speakers": {
+                    "speaker_0": "Ada",
+                    "speaker_1": "Bea",
+                    "speaker_2": "Clay",
+                    "multiple_speakers": "Multiple speakers"
+                },
+                "segments": [
+                    solo("s1", 0, 3, "First anchor."),
+                    solo("s2", 3, 6, "Second anchor."),
+                    multi
+                ]
+            }
+        }))
+        .unwrap();
+        let dir = root.path().join(job.id.as_str());
+        fs::create_dir_all(&dir).unwrap();
+        let mut wav = audio::RecordingWriter::create(dir.join("audio.wav")).unwrap();
+        wav.write_samples(&vec![0.05; 7 * live::RATE as usize])
+            .unwrap();
+        for level in [0.125f32, 0.25, 0.375] {
+            let mut chunk = vec![level; 2 * live::RATE as usize];
+            // Non-constant waveform so speech admission does not flag constant_signal.
+            for (i, sample) in chunk.iter_mut().enumerate().skip(1) {
+                *sample = level + if i % 2 == 0 { 0.02 } else { -0.02 };
+            }
+            wav.write_samples(&chunk).unwrap();
+        }
+        wav.write_samples(&vec![0.0; live::RATE as usize]).unwrap();
+        drop(wav);
+
+        // Confirm standalone decode without LanguageContext fails on the first turn.
+        let parts = turns::windows(&job, &job.document.as_ref().unwrap().segments[2]).unwrap();
+        let mut solo_pcm = vec![0.125f32; 2 * live::RATE as usize];
+        for (i, sample) in solo_pcm.iter_mut().enumerate().skip(1) {
+            *sample = 0.125 + if i % 2 == 0 { 0.02 } else { -0.02 };
+        }
+        let models = UncertainProbeModels::new();
+        assert!(
+            live::refine_saved_passage(&models, &parts[0], &solo_pcm, None).is_err(),
+            "without LanguageContext, uncertain Auto probe must fail"
+        );
+
+        let operation = app
+            .begin_refinement_operation(&mut app.store(), &mut job)
+            .unwrap();
+        finish_turns_with_models(&operation, &models, None);
+        drop(operation);
+
+        let updated = app.store().get(&job.id, false).unwrap().unwrap();
+        let doc = updated.document.as_ref().unwrap();
+        assert_eq!(
+            doc.segments.len(),
+            5,
+            "two solo anchors + three split turns"
+        );
+        let split_turns: Vec<_> = doc
+            .segments
+            .iter()
+            .filter(|s| s.rest.get("refinement_window") == Some(&json!("p-turns")))
+            .collect();
+        assert_eq!(split_turns.len(), 3);
+        assert_eq!(
+            split_turns
+                .iter()
+                .map(|s| (s.speaker.as_str(), s.text.as_str(), s.language.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("speaker_2", "Yes.", Some("en")),
+                ("multiple_speakers", "Mixed here.", Some("en")),
+                ("speaker_2", "Later.", Some("en")),
+            ]
+        );
+        for turn in &split_turns {
+            assert_eq!(
+                turn.language_detection.as_ref().unwrap()["reason"],
+                "recent_context"
+            );
+            assert!(
+                turn.language_detection.as_ref().unwrap()["context_evidence"]["anchors"]
+                    .as_array()
+                    .is_some_and(|anchors| anchors.len() == 2)
+            );
+        }
     }
 }

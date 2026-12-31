@@ -471,4 +471,117 @@ mod tests {
         let srt = export(&document, "srt").unwrap();
         assert!(srt.body.contains("A \u{2039}B\u{203a}: go \u{2192} next\n"));
     }
+
+    #[test]
+    fn export_french_spaced_question_mark_stays_single_attributed_line() {
+        use crate::timing::{
+            ActivityRegion, AudioAnchor, CALIBRATION, MODEL, ReadingRow, ReadingWordEvidence,
+            SpeakerActivity, TimedWord, activity_json, project_turns, raw_units, turns_json,
+        };
+        use crate::timing_policy::LEGACY_UNIT_POLICY_ID;
+        use sha2::{Digest, Sha256};
+
+        let text = "Tu viens ?".to_string();
+        let text_sha256 = hex::encode(Sha256::digest(text.as_bytes()));
+        let units = raw_units(&text, LEGACY_UNIT_POLICY_ID).unwrap();
+        let spans = [Some((16_000, 20_800)), Some((21_600, 28_800)), None];
+        let words = units
+            .into_iter()
+            .zip(spans)
+            .map(|(unit, span)| TimedWord {
+                text: unit.text,
+                start_char: unit.start_char,
+                end_char: unit.end_char,
+                start_sample: span.map(|(start, _)| start),
+                end_sample: span.map(|(_, end)| end),
+            })
+            .collect();
+        let anchor = AudioAnchor {
+            start_sample: 0,
+            end_sample: 48_000,
+        };
+        let activity = SpeakerActivity {
+            audio_revision: 1,
+            observed_end_sample: Some(48_000),
+            regions: vec![ActivityRegion {
+                start_sample: 0,
+                end_sample: 48_000,
+                speakers: vec!["speaker_0".to_string()],
+            }],
+        };
+        let row = ReadingRow {
+            text: text.clone(),
+            start_sample: 0,
+            end_sample: 48_000,
+            machine_revision: 1,
+            audio_revision: 1,
+            protected_fields: Vec::new(),
+            text_audio_anchor: Some(anchor.clone()),
+            reading_word_evidence: Some(ReadingWordEvidence {
+                text_sha256: text_sha256.clone(),
+                machine_revision: 1,
+                audio_revision: 1,
+                retained_audio_revision: None,
+                audio_anchor: anchor,
+                model_sha256: MODEL.to_string(),
+                calibration_id: Some(CALIBRATION.to_string()),
+                frame_calibration_id: None,
+                timing_unit_policy_id: None,
+                provider_id: None,
+                provider_identity_sha256: None,
+                normalization_policy_id: None,
+                words,
+            }),
+            speaker_activity: Some(activity.clone()),
+            installed_provider_identity: None,
+        };
+        let turns = project_turns(&row);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "Tu viens ?");
+
+        let activity_str = activity_json(Some(&activity));
+        let turns_str = turns_json(&turns);
+        let mut segment = bare_segment("fr_q", 0.0, 3.0, "multiple_speakers", &text);
+        segment.canonical_utterance_id = Some("fr_q".to_string());
+        segment.machine_revision = Some(1);
+        segment.audio_revision = Some(1);
+        segment.speaker_activity = Some(serde_json::from_str(&activity_str).unwrap());
+        segment.reading_turns = Some(serde_json::from_str(&turns_str).unwrap());
+        segment
+            .rest
+            .insert("canonical_machine_revision".to_string(), json!(1));
+        segment.rest.insert("language_epoch".to_string(), json!(0));
+        segment.rest.insert(
+            "text_audio_anchor".to_string(),
+            json!({"start_sample": 0, "end_sample": 48_000}),
+        );
+        segment.reading_turn_provenance = Some(json!({
+            "utterance_id": "fr_q",
+            "machine_revision": 1,
+            "canonical_machine_revision": 1,
+            "audio_revision": 1,
+            "language_epoch": 0,
+            "text_sha256": text_sha256,
+            "audio_anchor": {"start_sample": 0, "end_sample": 48_000},
+            "activity_sha256": hex::encode(Sha256::digest(activity_str.as_bytes())),
+            "turns_sha256": hex::encode(Sha256::digest(turns_str.as_bytes())),
+            "model_sha256": MODEL,
+            "calibration_id": CALIBRATION,
+        }));
+
+        let document = bare_document(
+            &[
+                ("multiple_speakers", "Multiple speakers"),
+                ("speaker_0", "Ada"),
+            ],
+            vec![segment],
+        );
+        let txt = export(&document, "txt").unwrap();
+        assert_eq!(
+            txt.body,
+            "[Coarse timing 00:00:01.000 \u{2013} 00:00:01.800] Ada: Tu viens ?\n"
+        );
+        assert!(!txt.body.contains("Unknown speaker: ?"));
+        assert_eq!(txt.body.lines().count(), 1);
+    }
 }

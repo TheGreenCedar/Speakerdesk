@@ -237,24 +237,21 @@
 </dialog>
 <dialog id="quotes" class="people-dialog" aria-labelledby="quotes-title">
   <div class="settings-heading"><h2 id="quotes-title">Quote from meeting</h2><button id="quotes-close" class="icon-button" aria-label="Close quotes"><i data-lucide="x"></i></button></div>
-  <p class="settings-note">Play a line to check it. Click its words to insert the quote and timestamp.</p>
   <label class="quote-filter"><input type="checkbox" id="highlights"> Highlights only</label>
-  <div id="note-suggestions"></div>
+  <div id="note-suggestions" title="Play a line to check it, or select its words to insert the quote and timestamp."></div>
 </dialog>
 <dialog id="vocabulary" class="people-dialog" aria-labelledby="vocabulary-title">
   <div class="settings-heading"><h2 id="vocabulary-title">Preferred spellings</h2><button id="vocabulary-close" class="icon-button" aria-label="Close preferred spellings"><i data-lucide="x"></i></button></div>
-  <p class="settings-note">One spelling or replacement per line. You choose which suggestions to use after dictating a note.</p>
-  <textarea id="vocabulary-terms" aria-label="Preferred spellings" rows="8" placeholder="Speakerdesk&#10;speaker desk = Speakerdesk"></textarea>
+  <textarea id="vocabulary-terms" aria-label="Preferred spellings" rows="8" placeholder="Speakerdesk&#10;speaker desk = Speakerdesk" title="One spelling or replacement per line. Offered after dictating a note."></textarea>
   <p id="vocabulary-error" role="alert"></p>
   <button id="vocabulary-save" class="primary">Save spellings</button>
 </dialog>
-<dialog id="people-dialog" class="people-dialog" aria-labelledby="people-title"><div class="settings-heading"><h2 id="people-title">People</h2><button id="people-close" class="icon-button" aria-label="Close People"><i data-lucide="x"></i></button></div><p class="settings-note">Save names for future meetings.</p><form id="person-form" class="person-form"><label class="field">Name<input id="person-name" maxlength="100" required autocomplete="off"></label><button class="primary" type="submit">Add person</button></form><p id="people-message" role="status"></p><div id="people-list"></div></dialog>
+<dialog id="people-dialog" class="people-dialog" aria-labelledby="people-title"><div class="settings-heading"><h2 id="people-title">People</h2><button id="people-close" class="icon-button" aria-label="Close People"><i data-lucide="x"></i></button></div><form id="person-form" class="person-form"><label class="field">Name<input id="person-name" maxlength="100" required autocomplete="off"></label><button class="primary" type="submit">Add person</button></form><p id="people-message" role="status"></p><div id="people-list"></div></dialog>
 <dialog id="name-dialog" class="people-dialog" aria-labelledby="name-title">
   <div class="settings-heading"><h2 id="name-title">Name speaker</h2><button id="name-close" class="icon-button" aria-label="Close name picker"><i data-lucide="x"></i></button></div>
-  <form id="name-form">
+  <form id="name-form" title="Applying a name changes this meeting. Linking a saved person reuses their name.">
     <label class="field" for="name-value">Name in this meeting<input id="name-value" maxlength="100" required autocomplete="off"></label>
     <label class="field" for="name-person">Saved person<select id="name-person"></select></label>
-    <p class="settings-note">Applying a name changes this meeting. Linking a saved person reuses their name. Remember voice below saves a voice for future recognition.</p>
     <div class="name-actions"><button id="name-apply" class="primary" type="submit">Apply name</button><button id="name-add-person" type="button" class="quiet">Save as new person</button></div>
   </form>
   <button id="refresh-voice-clips" class="text-button" type="button">Refresh passages</button>

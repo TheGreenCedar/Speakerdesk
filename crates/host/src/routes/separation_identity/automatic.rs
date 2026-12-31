@@ -4,6 +4,43 @@ use super::*;
 use crate::routes::{OperationGuard, readable_words};
 use speakerdesk_core::{separation::Candidate, timing, timing_policy::TIMING_UNIT_POLICY_ID};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RejectionReason {
+    NotReplaceable,
+    ChannelCountMismatch,
+    ModelMismatch,
+    AudioLengthMismatch,
+    StaleOperation,
+    NotEligibleOrStale,
+    VoiceNeedsReview,
+    UnsupportedLanguage,
+    UnreadableWords,
+    EmptyChannelWords,
+    WordCountDropped,
+    InsufficientWordOverlap,
+    InvalidReadingAlignment,
+    SoloTurnNotPreserved,
+    MixtureCorrelationOutOfRange,
+    CrossChannelWordOverlap,
+    NoJointOverlapSignal,
+    CrossChannelAudioCorrelated,
+    SnapshotUnavailable,
+    VoiceRecognitionDisabled,
+    PolicyUnavailable,
+    TooShortForVerification,
+    InvalidSpeakerActivity,
+    InsufficientSoloReferences,
+    MissingChannelSpeechRange,
+    SamePersonTracks,
+    OverlappingSoloReferences,
+    DistinctSpeechFailed,
+    Cancelled,
+    RecognitionGenerationChanged,
+    VoiceEmbeddingFailed,
+    VoiceMatchFailed,
+    AcceptConflict,
+}
+
 pub(crate) fn replaceable(source: &Segment) -> bool {
     !(source.separation_candidate.is_some()
         || source.retry_candidate.is_some()
@@ -22,24 +59,31 @@ pub(crate) fn replaceable(source: &Segment) -> bool {
 
 /// A voice can have good words without a name. Require distinct speech with
 /// support in the original recording, and keep the group all-or-nothing.
-pub(crate) fn usable<const N: usize>(
+pub(crate) fn check_usable<const N: usize>(
     candidate: &Candidate,
     audio: &SeparatedAudio<N>,
     pcm: &[f32],
-) -> bool {
+) -> Result<(), RejectionReason> {
     let source = &candidate.original;
-    if !replaceable(source)
-        || candidate.voices.len() != N
-        || candidate.speech_ranges.len() != N
-        || candidate.model != audio.model
-        || candidate.voices.iter().any(|v| {
-            v.review
-                || v.transcription_review.is_some()
-                || !speakerdesk_core::languages::is_supported(&v.language)
-                || !readable_words(&v.text)
-        })
-    {
-        return false;
+    if !replaceable(source) {
+        return Err(RejectionReason::NotReplaceable);
+    }
+    if candidate.voices.len() != N || candidate.speech_ranges.len() != N {
+        return Err(RejectionReason::ChannelCountMismatch);
+    }
+    if candidate.model != audio.model {
+        return Err(RejectionReason::ModelMismatch);
+    }
+    for v in &candidate.voices {
+        if v.review || v.transcription_review.is_some() {
+            return Err(RejectionReason::VoiceNeedsReview);
+        }
+        if !speakerdesk_core::languages::is_supported(&v.language) {
+            return Err(RejectionReason::UnsupportedLanguage);
+        }
+        if !readable_words(&v.text) {
+            return Err(RejectionReason::UnreadableWords);
+        }
     }
     let channels: Vec<_> = candidate.voices.iter().map(|v| words(&v.text)).collect();
     let original = words(&source.text);
@@ -48,8 +92,11 @@ pub(crate) fn usable<const N: usize>(
     // a verified overlap can use a strict majority instead of two thirds.
     // Every attributed solo turn must still survive in order below.
     let shared = common_words(&combined, &original);
-    if combined.len() < original.len() || shared * 2 <= original.len() {
-        return false;
+    if combined.len() < original.len() {
+        return Err(RejectionReason::WordCountDropped);
+    }
+    if shared * 2 <= original.len() {
+        return Err(RejectionReason::InsufficientWordOverlap);
     }
     if shared * 3 < original.len() * 2
         && !source
@@ -58,7 +105,7 @@ pub(crate) fn usable<const N: usize>(
             .and_then(Value::as_array)
             .is_some_and(|turns| turns.iter().any(|turn| turn["attribution"] == "overlap"))
     {
-        return false;
+        return Err(RejectionReason::InsufficientWordOverlap);
     }
     if source.rest.contains_key("reading_alignment")
         || source.reading_turns.is_some()
@@ -67,7 +114,7 @@ pub(crate) fn usable<const N: usize>(
         if speakerdesk_core::live::turns::checked_words(source).is_none()
             || source.rest["audio_float32_sha256"] != speakerdesk_core::alignment::pcm_sha256(pcm)
         {
-            return false;
+            return Err(RejectionReason::InvalidReadingAlignment);
         }
         for turn in source
             .reading_turns
@@ -83,7 +130,7 @@ pub(crate) fn usable<const N: usize>(
                 let mut it = channel.iter();
                 solo.iter().all(|term| it.any(|word| word == term))
             }) {
-                return false;
+                return Err(RejectionReason::SoloTurnNotPreserved);
             }
         }
     }
@@ -108,18 +155,33 @@ pub(crate) fn usable<const N: usize>(
         };
         // Both a near-copy of the mixture and a channel unrelated to the
         // recording are poor substitutes for the original.
-        if a.is_empty() || !similarity(pcm, 1 << i).is_some_and(|r| (0.1..0.99).contains(&r)) {
-            return false;
+        if a.is_empty() {
+            return Err(RejectionReason::EmptyChannelWords);
+        }
+        if !similarity(pcm, 1 << i).is_some_and(|r| (0.1..0.99).contains(&r)) {
+            return Err(RejectionReason::MixtureCorrelationOutOfRange);
         }
         for (j, b) in channels[..i].iter().enumerate() {
-            if common_words(a, b) * 2 >= a.len().min(b.len())
-                || similarity(&audio.channels[j], all).is_none_or(|r| r >= 0.5)
-            {
-                return false;
+            if common_words(a, b) * 2 >= a.len().min(b.len()) {
+                return Err(RejectionReason::CrossChannelWordOverlap);
+            }
+            match similarity(&audio.channels[j], all) {
+                None => return Err(RejectionReason::NoJointOverlapSignal),
+                Some(r) if r >= 0.5 => return Err(RejectionReason::CrossChannelAudioCorrelated),
+                Some(_) => {}
             }
         }
     }
-    true
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn usable<const N: usize>(
+    candidate: &Candidate,
+    audio: &SeparatedAudio<N>,
+    pcm: &[f32],
+) -> bool {
+    check_usable(candidate, audio, pcm).is_ok()
 }
 
 pub(crate) struct VerifiedPair {
@@ -131,6 +193,125 @@ pub(crate) struct VerifiedPair {
 }
 
 impl VerifiedPair {
+    pub(crate) fn prepare_checked(
+        operation: &OperationGuard,
+        models: &dyn ApplicationModels,
+        original: &Job,
+        candidate: &Candidate,
+        audio: &SeparatedAudio,
+        pcm: &[f32],
+    ) -> Result<Self, RejectionReason> {
+        let source = &*candidate.original;
+        if operation.cancellation.is_cancelled() {
+            return Err(RejectionReason::Cancelled);
+        }
+        let Some(pending) = original.extra.get("passage_separation") else {
+            return Err(RejectionReason::StaleOperation);
+        };
+        if !operation.current(original)
+            || operation.id != original.id
+            || pending["id"] != candidate.id
+            || pending["segment_id"] != source.id
+        {
+            return Err(RejectionReason::StaleOperation);
+        }
+        if !replaceable(source) {
+            return Err(RejectionReason::NotReplaceable);
+        }
+        if candidate.model != audio.model {
+            return Err(RejectionReason::ModelMismatch);
+        }
+        if pcm.len() != audio.channels[0].len() {
+            return Err(RejectionReason::AudioLengthMismatch);
+        }
+        if !separation::fresh(original, candidate)
+            || separation::eligible(original, source).is_err()
+        {
+            return Err(RejectionReason::NotEligibleOrStale);
+        }
+        for v in &candidate.voices {
+            if v.review || v.transcription_review.is_some() {
+                return Err(RejectionReason::VoiceNeedsReview);
+            }
+            if !speakerdesk_core::languages::is_supported(&v.language) {
+                return Err(RejectionReason::UnsupportedLanguage);
+            }
+            if !readable_words(&v.text) {
+                return Err(RejectionReason::UnreadableWords);
+            }
+        }
+        let store = operation.shared.store.lock().expect("jobs");
+        let snapshot = Snapshot::automatic(&store, models)
+            .map_err(|_| RejectionReason::SnapshotUnavailable)?;
+        drop(store);
+        if !snapshot.enabled {
+            return Err(RejectionReason::VoiceRecognitionDisabled);
+        }
+        if snapshot.policy.is_none() {
+            return Err(RejectionReason::PolicyUnavailable);
+        }
+        let speech_ranges: &[Vec<(usize, usize)>; 2] = candidate
+            .speech_ranges
+            .as_slice()
+            .try_into()
+            .map_err(|_| RejectionReason::ChannelCountMismatch)?;
+        let mut identity = Identity::plan_checked(
+            &snapshot,
+            original,
+            source,
+            &candidate.id,
+            audio,
+            speech_ranges,
+        )?;
+        if audio.channels.iter().any(|channel| {
+            correlation(channel.iter().copied().zip(pcm.iter().copied())).is_none_or(|r| r >= 0.99)
+        }) {
+            return Err(RejectionReason::MixtureCorrelationOutOfRange);
+        }
+        loop {
+            if operation.cancellation.is_cancelled() {
+                return Err(RejectionReason::Cancelled);
+            }
+            if identity.failed_reference || identity.failed_channels.contains(&true) {
+                return Err(RejectionReason::VoiceEmbeddingFailed);
+            }
+            // Respect Off even between clips. Disabling and re-enabling is
+            // terminal for this particular comparison.
+            let store = operation.shared.store.lock().expect("jobs");
+            let generation = store
+                .preference("voice_recognition_generation")
+                .map_err(|_| RejectionReason::SnapshotUnavailable)?;
+            if generation != snapshot.generation {
+                return Err(RejectionReason::RecognitionGenerationChanged);
+            }
+            drop(store);
+            match identity.embed_next(
+                models,
+                &operation.shared.data_dir,
+                &operation.cancellation,
+                audio,
+            ) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(ChildError::Cancelled) => return Err(RejectionReason::Cancelled),
+                Err(_) => return Err(RejectionReason::VoiceEmbeddingFailed),
+            }
+        }
+        let [Some(a), Some(b)] = identity.propose(&snapshot) else {
+            return Err(RejectionReason::VoiceMatchFailed);
+        };
+        let matches = [a, b];
+        check_usable_words(candidate, &matches, pcm)?;
+        Ok(Self {
+            identity,
+            matches,
+            generation: snapshot.generation,
+            candidate: candidate.clone(),
+            cancellation: operation.cancellation.clone(),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepare(
         operation: &OperationGuard,
         models: &dyn ApplicationModels,
@@ -139,85 +320,7 @@ impl VerifiedPair {
         audio: &SeparatedAudio,
         pcm: &[f32],
     ) -> Option<Self> {
-        let source = &*candidate.original;
-        let pending = original.extra.get("passage_separation")?;
-        if !operation.current(original)
-            || operation.id != original.id
-            || pending["id"] != candidate.id
-            || pending["segment_id"] != source.id
-            || !replaceable(source)
-            || candidate.model != audio.model
-            || pcm.len() != audio.channels[0].len()
-            || !separation::fresh(original, candidate)
-            || separation::eligible(original, source).is_err()
-            || candidate.voices.iter().any(|v| {
-                v.review
-                    || v.transcription_review.is_some()
-                    || !speakerdesk_core::languages::is_supported(&v.language)
-                    || !readable_words(&v.text)
-            })
-        {
-            return None;
-        }
-        let store = operation.shared.store.lock().expect("jobs");
-        let snapshot = Snapshot::automatic(&store, models).ok()?;
-        drop(store);
-        if !snapshot.enabled || snapshot.policy.is_none() {
-            return None;
-        }
-        let mut identity = Identity::plan(
-            &snapshot,
-            original,
-            source,
-            &candidate.id,
-            audio,
-            candidate.speech_ranges.as_slice().try_into().ok()?,
-        )?;
-        if audio.channels.iter().any(|channel| {
-            correlation(channel.iter().copied().zip(pcm.iter().copied())).is_none_or(|r| r >= 0.99)
-        }) {
-            return None;
-        }
-        loop {
-            if operation.cancellation.is_cancelled()
-                || identity.failed_reference
-                || identity.failed_channels.contains(&true)
-            {
-                return None;
-            }
-            // Respect Off even between clips. Disabling and re-enabling is
-            // terminal for this particular comparison.
-            let store = operation.shared.store.lock().expect("jobs");
-            if store.preference("voice_recognition_generation").ok()? != snapshot.generation {
-                return None;
-            }
-            drop(store);
-            if !identity
-                .embed_next(
-                    models,
-                    &operation.shared.data_dir,
-                    &operation.cancellation,
-                    audio,
-                )
-                .ok()?
-            {
-                break;
-            }
-        }
-        let [Some(a), Some(b)] = identity.propose(&snapshot) else {
-            return None;
-        };
-        let matches = [a, b];
-        if !usable_words(candidate, &matches, pcm) {
-            return None;
-        }
-        Some(Self {
-            identity,
-            matches,
-            generation: snapshot.generation,
-            candidate: candidate.clone(),
-            cancellation: operation.cancellation.clone(),
-        })
+        Self::prepare_checked(operation, models, original, candidate, audio, pcm).ok()
     }
 
     /// Called with the candidate already attached to the current row. A failed
@@ -298,14 +401,18 @@ fn common_words(have: &[String], wanted: &[String]) -> usize {
     common
 }
 
-fn usable_words(candidate: &Candidate, matches: &[Match; 2], pcm: &[f32]) -> bool {
+fn check_usable_words(
+    candidate: &Candidate,
+    matches: &[Match; 2],
+    pcm: &[f32],
+) -> Result<(), RejectionReason> {
     let [first, second] = candidate.voices.as_slice() else {
-        return false;
+        return Err(RejectionReason::ChannelCountMismatch);
     };
     let channels = [words(&first.text), words(&second.text)];
     let [a, b] = &channels;
     if common_words(a, b) * 2 >= a.len().min(b.len()) {
-        return false;
+        return Err(RejectionReason::CrossChannelWordOverlap);
     }
     let source = &candidate.original;
     let original = words(&source.text);
@@ -317,37 +424,45 @@ fn usable_words(candidate: &Candidate, matches: &[Match; 2], pcm: &[f32]) -> boo
     if speakerdesk_core::live::turns::checked_words(source).is_none() {
         // No order-only fallback when timing was supplied but failed validation,
         // or when a solo word could end up on the wrong speaker's track.
-        if !complete
-            || original.is_empty()
-            || source.rest.contains_key("reading_alignment")
+        if source.rest.contains_key("reading_alignment")
             || source.reading_turns.is_some()
             || source.reading_turn_provenance.is_some()
-            || source
-                .speaker_activity
-                .as_ref()
-                .and_then(|s| s["regions"].as_array())
-                .is_none_or(|regions| {
-                    regions.iter().any(|r| {
-                        r["speakers"]
-                            .as_array()
-                            .is_none_or(|ids| !ids.is_empty() && ids.len() != 2)
-                    })
-                })
         {
-            return false;
+            return Err(RejectionReason::InvalidReadingAlignment);
         }
-        return [(a, b), (b, a)].into_iter().any(|(first, second)| {
+        if !complete || original.is_empty() {
+            return Err(RejectionReason::InsufficientWordOverlap);
+        }
+        if source
+            .speaker_activity
+            .as_ref()
+            .and_then(|s| s["regions"].as_array())
+            .is_none_or(|regions| {
+                regions.iter().any(|r| {
+                    r["speakers"]
+                        .as_array()
+                        .is_none_or(|ids| !ids.is_empty() && ids.len() != 2)
+                })
+            })
+        {
+            return Err(RejectionReason::InvalidSpeakerActivity);
+        }
+        return if [(a, b), (b, a)].into_iter().any(|(first, second)| {
             let mut remaining = first.iter().chain(second);
             original
                 .iter()
                 .all(|term| remaining.any(|word| word == term))
-        });
+        }) {
+            Ok(())
+        } else {
+            Err(RejectionReason::SoloTurnNotPreserved)
+        };
     }
     if source.rest["audio_float32_sha256"] != speakerdesk_core::alignment::pcm_sha256(pcm) {
-        return false;
+        return Err(RejectionReason::InvalidReadingAlignment);
     }
     let Some(turns) = source.reading_turns.as_ref().and_then(|v| v.as_array()) else {
-        return false;
+        return Err(RejectionReason::InvalidReadingAlignment);
     };
     let mut required = Vec::new();
     let mut supported = [false; 2];
@@ -357,7 +472,7 @@ fn usable_words(candidate: &Candidate, matches: &[Match; 2], pcm: &[f32]) -> boo
             continue;
         }
         let Some(text) = turn["text"].as_str() else {
-            return false;
+            return Err(RejectionReason::InvalidReadingAlignment);
         };
         let terms = words(text);
         if turn["attribution"] == "single" {
@@ -365,18 +480,24 @@ fn usable_words(candidate: &Candidate, matches: &[Match; 2], pcm: &[f32]) -> boo
                 .iter()
                 .position(|m| matches!(&m.target, Target::Track(t) if turn["speaker"] == *t))
             else {
-                return false;
+                return Err(RejectionReason::VoiceMatchFailed);
             };
             for term in &terms {
                 if !remaining[channel].any(|word| word == term) {
-                    return false;
+                    return Err(RejectionReason::SoloTurnNotPreserved);
                 }
                 supported[channel] |= !channels[1 - channel].contains(term);
             }
         }
         required.extend(terms);
     }
-    complete || (supported == [true, true] && common_words(&combined, &required) == required.len())
+    if complete
+        || (supported == [true, true] && common_words(&combined, &required) == required.len())
+    {
+        Ok(())
+    } else {
+        Err(RejectionReason::InsufficientWordOverlap)
+    }
 }
 
 // Speech admission and the calibrated matcher supply the positive evidence.

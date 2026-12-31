@@ -177,6 +177,110 @@ pub fn speaker_label(speaker: &str) -> String {
     }
 }
 
+const TRUNCATED_TAIL_MIN_SAMPLES: i64 = 24_000;
+
+fn is_truncated_tail_review(review: Option<&Value>) -> bool {
+    review.is_some_and(|review| {
+        review["reason"].as_str() == Some("truncated_tail")
+            && review["partial_text"] == true
+            && review["uncovered_speech_samples"]
+                .as_i64()
+                .is_some_and(|samples| samples >= TRUNCATED_TAIL_MIN_SAMPLES)
+    })
+}
+
+fn uncovered_trailing_speech_samples(segment: &Segment) -> Option<i64> {
+    if segment.rest.get("canonical_state").and_then(Value::as_str) != Some("sealed") {
+        return None;
+    }
+    if !single_speaker(&segment.speaker) {
+        return None;
+    }
+    if segment
+        .rest
+        .get("speaker_candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|candidates| candidates.len() > 1)
+    {
+        return None;
+    }
+    if let Some(regions) = segment
+        .speaker_activity
+        .as_ref()
+        .and_then(|activity| activity["regions"].as_array())
+    {
+        let mut distinct = std::collections::HashSet::new();
+        for region in regions {
+            let speakers = region["speakers"].as_array()?;
+            if speakers.len() > 1 {
+                return None;
+            }
+            for speaker in speakers {
+                distinct.insert(speaker.as_str()?);
+                if distinct.len() > 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    if segment.text.trim().is_empty()
+        || segment.transcription_review.is_some()
+        || segment
+            .rest
+            .get("canonical_unresolved")
+            .is_some_and(|v| !v.is_null())
+        || segment
+            .rest
+            .get("audio_state")
+            .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let alignment = segment.rest.get("reading_alignment")?;
+    if !matches!(alignment["status"].as_str(), Some("aligned" | "partial")) {
+        return None;
+    }
+    let words = alignment["words"].as_array()?;
+    let last_word = words.iter().rev().find(|word| {
+        word["text"].as_str().is_some_and(|text| {
+            text.chars()
+                .any(|ch| !ch.is_whitespace() && !crate::timing::is_decoration(ch))
+        })
+    })?;
+    if last_word["status"].as_str() != Some("aligned") {
+        return None;
+    }
+    let last_word_end = last_word["end_sample"].as_i64()?;
+    let acoustic = segment.acoustic_evidence.as_ref()?;
+    if acoustic["decision"].as_str() != Some("speech") {
+        return None;
+    }
+    let speech_regions = acoustic["speech_regions"].as_array()?;
+    if speech_regions.is_empty() {
+        return None;
+    }
+    let uncovered: i64 = speech_regions
+        .iter()
+        .filter_map(|region| {
+            let start = region["start_sample"].as_i64()?;
+            let end = region["end_sample"].as_i64()?;
+            (end > last_word_end).then(|| (end - start.max(last_word_end)).max(0))
+        })
+        .sum();
+    (uncovered >= TRUNCATED_TAIL_MIN_SAMPLES).then_some(uncovered)
+}
+
+fn apply_tail_truncation_check(segment: &mut Segment) {
+    if let Some(uncovered) = uncovered_trailing_speech_samples(segment) {
+        segment.transcription_review = Some(serde_json::json!({
+            "reason": "truncated_tail",
+            "partial_text": true,
+            "uncovered_speech_samples": uncovered,
+        }));
+        segment.review = Some(true);
+    }
+}
+
 fn single_speaker(name: &str) -> bool {
     let Some(digits) = name.strip_prefix("speaker_") else {
         return false;
@@ -340,6 +444,7 @@ struct Utterance {
     review: bool,
     audio_state: Option<AudioState>,
     transcription_review: bool,
+    transcription_review_reason: Option<String>,
     canonical_unresolved: Option<String>,
     speaker_candidates: Vec<String>,
     speaker_activity: Option<timing::SpeakerActivity>,
@@ -563,6 +668,7 @@ impl UtteranceBook {
                         review: false,
                         audio_state: None,
                         transcription_review: false,
+                        transcription_review_reason: None,
                         canonical_unresolved: None,
                         speaker_candidates: Vec::new(),
                         speaker_activity: None,
@@ -690,22 +796,29 @@ pub fn routed_short_revision(passages: &[Passage], start: i64, end: i64) -> Opti
             .cohere_raw_text
             .as_deref()
             .unwrap_or(passage.text.as_str());
-        let selected = passage.language.as_deref()?;
         let evidence = &passage.acoustic_evidence;
         if first != cursor
             || first >= last
             || last > end - start
-            || raw.trim().is_empty()
-            || !languages::is_supported(selected)
-            || language.is_some_and(|current| current != selected)
             || passage.transcription_review.is_some()
-            || passage.audio_state.is_some()
             || evidence.source != speech::SILERO_SOURCE
             || !evidence.complete
-            || evidence.decision != SpeechDecision::Speech
             || evidence.start_sample != start + first
             || evidence.end_sample != start + last
             || !evidence.uncertain_regions.is_empty()
+        {
+            return None;
+        }
+        if passage.audio_state == Some(AudioState::ShortSpeechFragment) && raw.trim().is_empty() {
+            cursor = last;
+            continue;
+        }
+        let selected = passage.language.as_deref()?;
+        if raw.trim().is_empty()
+            || !languages::is_supported(selected)
+            || language.is_some_and(|current| current != selected)
+            || passage.audio_state.is_some()
+            || evidence.decision != SpeechDecision::Speech
             || evidence.speech_regions.is_empty()
         {
             return None;
@@ -719,7 +832,7 @@ pub fn routed_short_revision(passages: &[Passage], start: i64, end: i64) -> Opti
             text: raw.to_string(),
         });
     }
-    if cursor != end - start {
+    if cursor != end - start || parts.is_empty() {
         return None;
     }
     Some(RoutedRevision {
@@ -1224,7 +1337,7 @@ pub fn refine_saved_passage<M: Models + ?Sized + 'static>(
     refine_saved_passage_with_context(models, original, pcm, vocabulary, None)
 }
 
-fn refine_saved_passage_with_context<M: Models + ?Sized + 'static>(
+pub fn refine_saved_passage_with_context<M: Models + ?Sized + 'static>(
     models: &M,
     original: &Segment,
     pcm: &[f32],
@@ -1313,10 +1426,14 @@ fn refine_saved_passage_with_context<M: Models + ?Sized + 'static>(
                 })
         }) {
             crate::alignment::attach(&mut candidate, alignment.clone());
+            apply_tail_truncation_check(&mut candidate);
             return Ok(candidate);
         }
         match vocabulary.align(models, pcm, &candidate.text, start, &detected_language) {
-            Ok(alignment) => crate::alignment::attach(&mut candidate, alignment),
+            Ok(alignment) => {
+                crate::alignment::attach(&mut candidate, alignment);
+                apply_tail_truncation_check(&mut candidate);
+            }
             Err(error) if error.is_lifecycle_failure() => return Err(error.into()),
             Err(_) => {
                 candidate.rest.insert(
@@ -1336,7 +1453,9 @@ pub fn refine_saved_recording<M: Models + ?Sized + 'static>(
     reader: &RecordingReader,
     vocabulary: Option<&crate::alignment::Vocabulary>,
 ) -> Result<Segment, LiveError> {
-    context::refine(models, original, reader, vocabulary)
+    let mut candidate = context::refine(models, original, reader, vocabulary)?;
+    apply_tail_truncation_check(&mut candidate);
+    Ok(candidate)
 }
 
 pub fn refine_saved_recording_with_context<M: Models + ?Sized + 'static>(
@@ -1350,7 +1469,8 @@ pub fn refine_saved_recording_with_context<M: Models + ?Sized + 'static>(
     let mut refinement = SavedRefinement::with_language_context(original, language_context)?;
     refinement.set_interpretation_generation(interpretation_generation);
     loop {
-        if let Some(candidate) = refinement.step(models, reader, vocabulary)? {
+        if let Some(mut candidate) = refinement.step(models, reader, vocabulary)? {
+            apply_tail_truncation_check(&mut candidate);
             return Ok(candidate);
         }
     }
@@ -1561,7 +1681,8 @@ pub fn publish_saved_passage(
             .and_then(Value::as_i64)
             != next_canonical
         || candidate.text.trim().is_empty()
-        || !crate::import::complete_transcription(candidate.transcription_review.as_ref())
+        || (!crate::import::complete_transcription(candidate.transcription_review.as_ref())
+            && !is_truncated_tail_review(candidate.transcription_review.as_ref()))
     {
         return Err(LiveError::Message(
             "Invalid saved canonical refinement candidate.",
@@ -2189,6 +2310,7 @@ impl<M: Models + 'static> Engine<M> {
         tail.language_detection = None;
         tail.audio_state = None;
         tail.transcription_review = false;
+        tail.transcription_review_reason = None;
         tail.review = false;
         clip_retained_activity(&mut tail, original.speaker_activity.as_ref());
         let old = self
@@ -2940,6 +3062,21 @@ impl<M: Models + 'static> Engine<M> {
             && passages[0].transcription_review.is_none()
             && round_samples(passages[0].start) == 0
             && round_samples(passages[0].end) == length;
+        let short_fragment = !passages.is_empty() && {
+            let mut cursor = 0i64;
+            passages.iter().all(|passage| {
+                let begin = round_samples(passage.start);
+                let end = round_samples(passage.end);
+                let ok = begin == cursor
+                    && begin < end
+                    && end <= length
+                    && passage.audio_state == Some(AudioState::ShortSpeechFragment)
+                    && passage.text.trim().is_empty()
+                    && passage.transcription_review.is_none();
+                cursor = end;
+                ok
+            }) && cursor == length
+        };
         let complete = single || routed.is_some();
         let text = if let Some(routed) = &routed {
             routed.text.clone()
@@ -2961,17 +3098,30 @@ impl<M: Models + 'static> Engine<M> {
             stored.language = summary.language;
             stored.language_detection = Some(summary.detection);
             stored.review = summary.review || passages.iter().any(|passage| passage.review);
+        } else if short_fragment {
+            stored.language = None;
+            stored.language_detection = None;
+            stored.review = false;
         }
-        stored.audio_state = (passages.len() == 1)
-            .then(|| passages[0].audio_state)
-            .flatten();
+        stored.audio_state = if short_fragment {
+            Some(AudioState::ShortSpeechFragment)
+        } else {
+            (passages.len() == 1)
+                .then(|| passages[0].audio_state)
+                .flatten()
+        };
         stored.transcription_review = passages
             .iter()
             .any(|passage| passage.transcription_review.is_some());
-        if !complete || text.trim().is_empty() {
+        if short_fragment {
+            stored.canonical_unresolved = None;
+            stored.transcription_review_reason = None;
+        } else if !complete || text.trim().is_empty() {
             stored.canonical_unresolved = Some("incomplete_cohere_revision".to_string());
+            stored.transcription_review_reason = passage_decoder_reason(&passages);
         } else {
             stored.canonical_unresolved = None;
+            stored.transcription_review_reason = None;
         }
         Ok(())
     }
@@ -3031,6 +3181,7 @@ impl<M: Models + 'static> Engine<M> {
             .map_or_else(Vec::new, |part| part.decisions.clone());
         let mut review = progress.completed.as_ref().is_some_and(|part| part.review);
         let mut complete = true;
+        let mut failure_reason = None;
         for pair in edges.windows(2) {
             let request = request_for(&anchor, pair[0], pair[1], pair[0], pair[1]);
             let passages = self.transcribe_span(
@@ -3052,12 +3203,15 @@ impl<M: Models + 'static> Engine<M> {
                 // The first unowned core stays retryable. Never freeze an
                 // incomplete prefix or publish later words across this hole.
                 complete = false;
+                failure_reason = passage_decoder_reason(&passages);
                 break;
             }
-            if !text.is_empty() {
-                text.push(' ');
+            if !tail.text.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&tail.text);
             }
-            text.push_str(&tail.text);
             if request.end_sample < row.end_sample {
                 progress.completed = Some(CompletedCores {
                     end_sample: request.end_sample,
@@ -3080,8 +3234,10 @@ impl<M: Models + 'static> Engine<M> {
         stored.transcription_review = !complete;
         if complete && !text.trim().is_empty() {
             stored.canonical_unresolved = None;
+            stored.transcription_review_reason = None;
         } else {
             stored.canonical_unresolved = Some("incomplete_cohere_revision".to_string());
+            stored.transcription_review_reason = failure_reason;
         }
         Ok(())
     }
@@ -3184,7 +3340,11 @@ impl<M: Models + 'static> Engine<M> {
             || (!prefix
                 && (row.transcription_review
                     || row.canonical_unresolved.is_some()
-                    || row.audio_state.is_some()))
+                    || row.audio_state.is_some()
+                    || candidate
+                        .transcription_review
+                        .as_ref()
+                        .is_some_and(|v| v["partial_text"] == true)))
         {
             return;
         }
@@ -3475,7 +3635,10 @@ impl<M: Models + 'static> Engine<M> {
                         row.start_sample,
                         language,
                     ) {
-                        Ok(aligned) => crate::alignment::attach(&mut candidate, aligned),
+                        Ok(aligned) => {
+                            crate::alignment::attach(&mut candidate, aligned);
+                            apply_tail_truncation_check(&mut candidate);
+                        }
                         Err(error) if error.is_lifecycle_failure() => return Err(error.into()),
                         Err(_) => {
                             candidate.rest.insert(
@@ -3529,14 +3692,18 @@ fn tail_part(request: &DecodeRequest, passages: &[Passage]) -> TailPart {
             .cohere_raw_text
             .clone()
             .unwrap_or_else(|| passage.text.clone());
+        let short_fragment =
+            passage.audio_state == Some(AudioState::ShortSpeechFragment) && text.trim().is_empty();
         let valid = begin == cursor
             && begin < end
             && end <= span
             && passage.transcription_review.is_none()
-            && !text.trim().is_empty();
+            && (!text.trim().is_empty() || short_fragment);
         complete = complete && valid;
         cursor = end;
-        texts.push(text);
+        if !text.trim().is_empty() {
+            texts.push(text);
+        }
     }
     complete = complete && cursor == span;
     TailPart {
@@ -3672,6 +3839,10 @@ fn project_segment(row: &Utterance, stamp: &LanguageStamp) -> Segment {
     } else {
         row.refinement_state.clone()
     };
+    let short_fragment = row.audio_state == Some(AudioState::ShortSpeechFragment)
+        && row.text.trim().is_empty()
+        && row.canonical_unresolved.is_none()
+        && !row.transcription_review;
     Segment {
         id: row.id.clone(),
         start: row.start_sample as f64 / RATE as f64,
@@ -3685,7 +3856,14 @@ fn project_segment(row: &Utterance, stamp: &LanguageStamp) -> Segment {
         },
         language_detection: row.language_detection.as_ref().map(crate::import::detection_value),
         transcription_review: row.canonical_unresolved.as_ref().map(|reason| {
-            serde_json::json!({"reason": reason, "partial_text": !row.text.trim().is_empty()})
+            let mut value = serde_json::json!({
+                "reason": reason,
+                "partial_text": !row.text.trim().is_empty(),
+            });
+            if let Some(decoder_reason) = &row.transcription_review_reason {
+                value["decoder_reason"] = serde_json::json!(decoder_reason);
+            }
+            value
         }),
         reading_turns,
         reading_turn_provenance: None,
@@ -3705,12 +3883,28 @@ fn project_segment(row: &Utterance, stamp: &LanguageStamp) -> Segment {
         retry_candidate: None,
         canonical_utterance_id: Some(row.id.clone()),
         audio_revision: Some(row.audio_revision),
-        review: Some(!single || row.review || row.canonical_unresolved.is_some() || row.transcription_review),
+        review: Some(
+            !short_fragment
+                && (!single
+                    || row.review
+                    || row.canonical_unresolved.is_some()
+                    || row.transcription_review),
+        ),
         capture_source: None,
         separation_candidate: None,
         separation: None,
         rest,
     }
+}
+
+fn passage_decoder_reason(passages: &[Passage]) -> Option<String> {
+    passages.iter().find_map(|passage| {
+        let review = passage.transcription_review.as_ref()?;
+        review
+            .decoder_reason
+            .or(Some(review.reason))
+            .map(str::to_owned)
+    })
 }
 
 fn turns_value(turns: &[ReadingTurn]) -> Value {
@@ -6109,12 +6303,21 @@ mod tests {
                 document.segments[0].rest["canonical_unresolved"],
                 "incomplete_cohere_revision"
             );
+            assert_eq!(
+                document.segments[0].transcription_review,
+                Some(serde_json::json!({
+                    "reason": "incomplete_cohere_revision",
+                    "partial_text": true,
+                    "decoder_reason": "token_limit",
+                }))
+            );
             let count = engine.models.transcription_crops.lock().unwrap().len();
             for event in engine.handle(notice(failed_end, retry_end, 0)).unwrap() {
                 if let EngineEvent::CanonicalRevision { candidate, .. } = event {
                     document = apply_canonical_candidate(&document, &candidate);
                 }
             }
+            assert!(document.segments[0].transcription_review.is_none());
             assert_eq!(
                 document.segments[0].text,
                 (0..42)
@@ -6594,6 +6797,7 @@ mod tests {
                 row.text = format!("Accepted direct words {index}");
                 row.protected_fields.clear();
                 row.transcription_review = false;
+                row.transcription_review_reason = None;
                 row.canonical_unresolved = None;
                 row.audio_state = None;
                 row.text_audio_anchor = Some(timing::AudioAnchor {
@@ -8063,5 +8267,258 @@ mod tests {
         let row = book.rows.values().next().unwrap();
         assert_eq!(row.state, UtteranceState::Sealed);
         assert!(row.end_sample <= 16_000 + UTTERANCE_CONTEXT_SAMPLES);
+    }
+
+    #[test]
+    fn live_64ms_blip_is_non_review_short_fragment_while_384ms_quiet_speech_transcribes() {
+        let mut engine = TestEngine::new(
+            EngineConfig::new("short-blip", "auto"),
+            FakeModels::english(),
+        )
+        .unwrap();
+        let wave = |len: usize, amp: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| if i % 2 == 0 { amp } else { -amp })
+                .collect()
+        };
+        let mut pcm = Vec::new();
+        pcm.extend(wave(8_192, 0.01)); // 16 Silero frames non-speech (frame-aligned)
+        pcm.extend(wave(1_024, 0.20)); // 2 Silero frames = 64 ms blip -> padded to 464 ms
+        pcm.extend(wave(16_384, 0.01)); // 32 Silero frames non-speech -> seals blip
+        pcm.extend(wave(6_144, 0.06)); // 12 Silero frames = 384 ms quiet speech (>= 80 ms)
+        pcm.extend(wave(16_384, 0.01)); // 32 Silero frames non-speech -> seals quiet speech
+
+        engine.append_pcm(&pcm);
+        let mut document = empty_document();
+        for event in engine
+            .handle(notice(0, pcm.len() as i64, 0))
+            .unwrap()
+            .into_iter()
+            .chain(engine.handle(LiveCommand::Stop).unwrap())
+        {
+            if let EngineEvent::CanonicalRevision { candidate, .. } = event {
+                document = apply_canonical_candidate(&document, &candidate);
+            }
+        }
+
+        assert_eq!(document.segments.len(), 2);
+        let blip = &document.segments[0];
+        assert_eq!(blip.text, "");
+        assert_eq!(
+            blip.rest.get("audio_state").and_then(Value::as_str),
+            Some("short_speech_fragment")
+        );
+        assert_eq!(blip.review, Some(false));
+        assert!(blip.rest.get("canonical_unresolved").is_none());
+        assert!(blip.transcription_review.is_none());
+        assert_eq!(crate::review::review_reason(blip), "");
+        assert_eq!(crate::review::export_text(blip), "");
+        assert!(!crate::import::refinable_segment(blip));
+        assert_eq!(
+            round_samples(blip.end) - round_samples(blip.start),
+            7_424,
+            "64 ms blip padded by +/-200 ms spans 464 ms"
+        );
+
+        let quiet = &document.segments[1];
+        assert_eq!(quiet.text, "hello");
+        assert_eq!(quiet.language.as_deref(), Some("en"));
+        assert!(quiet.rest.get("audio_state").is_none());
+        assert!(quiet.rest.get("canonical_unresolved").is_none());
+        assert_eq!(
+            engine.models.transcription_crops.lock().unwrap().len(),
+            1,
+            "only the 384 ms speech utterance reaches Cohere; the 64 ms blip skips ASR"
+        );
+        let txt = crate::export::export(&document, "txt").unwrap().body;
+        assert!(txt.contains("hello"));
+        assert!(!txt.contains("[Needs review"));
+    }
+
+    #[test]
+    fn tail_truncation_flags_only_sealed_single_owner_non_overlap_passages_with_at_least_1_5s_gap()
+    {
+        let make_segment = |trailing_speech_samples: i64, state: &str| {
+            let last_word_end = 2 * RATE; // 32,000
+            let end_sample = last_word_end + trailing_speech_samples;
+            let mut seg = sample_segment("Hello there", 3);
+            seg.start = 0.0;
+            seg.end = end_sample as f64 / RATE as f64;
+            seg.speaker = "speaker_0".into();
+            seg.language = Some("en".into());
+            seg.review = Some(false);
+            seg.canonical_utterance_id = Some(seg.id.clone());
+            seg.audio_revision = Some(1);
+            seg.speaker_activity = Some(serde_json::json!({
+                "audio_revision": 1,
+                "observed_end_sample": end_sample,
+                "regions": [{
+                    "start_sample": 0,
+                    "end_sample": end_sample,
+                    "speakers": ["speaker_0"]
+                }]
+            }));
+            seg.acoustic_evidence = Some(serde_json::json!({
+                "decision": "speech",
+                "complete": true,
+                "evidence_error": false,
+                "start_sample": 0,
+                "end_sample": end_sample,
+                "speech_regions": [{"start_sample": 0, "end_sample": end_sample}]
+            }));
+            seg.rest.extend(
+                serde_json::from_value::<Map<String, Value>>(serde_json::json!({
+                    "canonical_state": state,
+                    "canonical_machine_revision": 3,
+                    "language_mode": "en",
+                    "language_epoch": 0,
+                    "speaker_candidates": ["speaker_0"],
+                    "reading_alignment": {
+                        "status": "aligned",
+                        "complete": true,
+                        "words": [
+                            {"text": "Hello", "status": "aligned", "start_sample": 1_600, "end_sample": 12_000},
+                            {"text": "there", "status": "aligned", "start_sample": 14_000, "end_sample": last_word_end}
+                        ]
+                    }
+                }))
+                .unwrap(),
+            );
+            seg
+        };
+
+        // 1. Sealed single-owner non-overlap passage with 2.70 s (43,200 samples) trailing speech.
+        let mut truncated = make_segment(43_200, "sealed");
+        apply_tail_truncation_check(&mut truncated);
+        assert_eq!(
+            truncated.transcription_review,
+            Some(serde_json::json!({
+                "reason": "truncated_tail",
+                "partial_text": true,
+                "uncovered_speech_samples": 43_200,
+            }))
+        );
+        assert_eq!(truncated.review, Some(true));
+        assert_eq!(
+            crate::review::review_reason(&truncated),
+            "Transcript may be cut off before speech ended; audio retained"
+        );
+        assert_eq!(
+            crate::review::export_text(&truncated),
+            "Hello there [Needs review: Transcript may be cut off before speech ended; audio retained]"
+        );
+
+        // publish_saved_passage accepts a refined candidate with truncated_tail warning.
+        let original = make_segment(43_200, "sealed");
+        let mut refined = original.clone();
+        refined.machine_revision = Some(4);
+        refined
+            .rest
+            .insert("canonical_machine_revision".into(), Value::from(4));
+        apply_tail_truncation_check(&mut refined);
+        let mut doc = document_with(original.clone());
+        assert!(publish_saved_passage(&mut doc, &original, &refined).unwrap());
+        assert_eq!(
+            doc.segments[0].transcription_review,
+            refined.transcription_review
+        );
+        assert_eq!(doc.segments[0].review, Some(true));
+
+        // 2. Trailing speech under 1.5 s (1.2 s = 19,200 samples) does not flag truncated_tail.
+        let mut short_tail = make_segment(19_200, "sealed");
+        apply_tail_truncation_check(&mut short_tail);
+        assert!(short_tail.transcription_review.is_none());
+        assert_eq!(short_tail.review, Some(false));
+
+        // 3. Multi-speaker / overlapping passages with >= 1.5 s trailing speech do not flag.
+        let mut multi_label = make_segment(43_200, "sealed");
+        multi_label.speaker = "multiple_speakers".into();
+        apply_tail_truncation_check(&mut multi_label);
+        assert!(multi_label.transcription_review.is_none());
+
+        let mut two_candidates = make_segment(43_200, "sealed");
+        two_candidates.rest.insert(
+            "speaker_candidates".into(),
+            serde_json::json!(["speaker_0", "speaker_1"]),
+        );
+        apply_tail_truncation_check(&mut two_candidates);
+        assert!(two_candidates.transcription_review.is_none());
+
+        let mut overlap_region = make_segment(43_200, "sealed");
+        overlap_region.speaker_activity = Some(serde_json::json!({
+            "audio_revision": 1,
+            "observed_end_sample": 75_200,
+            "regions": [
+                {"start_sample": 0, "end_sample": 32_000, "speakers": ["speaker_0"]},
+                {"start_sample": 32_000, "end_sample": 75_200, "speakers": ["speaker_0", "speaker_1"]}
+            ]
+        }));
+        apply_tail_truncation_check(&mut overlap_region);
+        assert!(overlap_region.transcription_review.is_none());
+
+        let mut sequential_two = make_segment(43_200, "sealed");
+        sequential_two.speaker_activity = Some(serde_json::json!({
+            "audio_revision": 1,
+            "observed_end_sample": 75_200,
+            "regions": [
+                {"start_sample": 0, "end_sample": 32_000, "speakers": ["speaker_0"]},
+                {"start_sample": 32_000, "end_sample": 75_200, "speakers": ["speaker_1"]}
+            ]
+        }));
+        apply_tail_truncation_check(&mut sequential_two);
+        assert!(sequential_two.transcription_review.is_none());
+
+        // 4. Open (unsealed) live passage does not flag truncated_tail.
+        let mut open = make_segment(43_200, "open");
+        apply_tail_truncation_check(&mut open);
+        assert!(open.transcription_review.is_none());
+        assert_eq!(open.review, Some(false));
+
+        // 5. Existing transcription_review or canonical_unresolved is never overwritten.
+        let mut already_flagged = make_segment(43_200, "sealed");
+        already_flagged.transcription_review =
+            Some(serde_json::json!({"reason": "token_limit", "partial_text": true}));
+        apply_tail_truncation_check(&mut already_flagged);
+        assert_eq!(
+            already_flagged.transcription_review.as_ref().unwrap()["reason"],
+            "token_limit"
+        );
+
+        // 6. Partial alignment whose final substantive word is unresolved does NOT falsely flag truncated_tail.
+        let mut unresolved_tail = make_segment(43_200, "sealed");
+        unresolved_tail.rest.insert(
+            "reading_alignment".into(),
+            serde_json::json!({
+                "status": "partial",
+                "words": [
+                    {"text": "Hello", "status": "aligned", "start_sample": 0, "end_sample": 16_000},
+                    {"text": "there", "status": "unresolved", "start_sample": null, "end_sample": null}
+                ]
+            }),
+        );
+        apply_tail_truncation_check(&mut unresolved_tail);
+        assert!(unresolved_tail.transcription_review.is_none());
+        assert_eq!(unresolved_tail.review, Some(false));
+
+        // 7. Partial alignment with only trailing punctuation unresolved still flags truncated_tail.
+        let mut punctuation_tail = make_segment(43_200, "sealed");
+        punctuation_tail.text = "Hello there ?".into();
+        punctuation_tail.rest.insert(
+            "reading_alignment".into(),
+            serde_json::json!({
+                "status": "partial",
+                "words": [
+                    {"text": "Hello", "status": "aligned", "start_sample": 0, "end_sample": 16_000},
+                    {"text": "there", "status": "aligned", "start_sample": 16_000, "end_sample": 32_000},
+                    {"text": "?", "status": "unresolved", "start_sample": null, "end_sample": null}
+                ]
+            }),
+        );
+        apply_tail_truncation_check(&mut punctuation_tail);
+        assert_eq!(
+            punctuation_tail.transcription_review.as_ref().unwrap()["reason"],
+            "truncated_tail"
+        );
+        assert_eq!(punctuation_tail.review, Some(true));
     }
 }

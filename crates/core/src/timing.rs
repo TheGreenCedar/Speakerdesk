@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use unicode_general_category::get_general_category;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::timing_policy::{FUNCTIONAL_POLICY_ID, LEGACY_UNIT_POLICY_ID, TIMING_UNIT_POLICY_ID};
 
@@ -19,6 +19,8 @@ use crate::timing_policy::{FUNCTIONAL_POLICY_ID, LEGACY_UNIT_POLICY_ID, TIMING_U
 pub const RATE: i64 = 16_000;
 /// Speaker-transition margin, in samples, from `reading_turns.py`.
 pub const MARGIN: i64 = 4_000;
+/// Maximum empty-gap overhang allowed when attributing an observed word to a single speaker (400 ms).
+const MAX_EMPTY_OVERHANG: i64 = 6_400;
 /// Qualified acoustic model from `reading_turns.py`.
 pub const MODEL: &str = "38ff6a225e75caa6e19c35a9b5823015e2550451bd0a394a10f6cda87f42058d";
 /// Qualified coarse calibration paired with [`MODEL`].
@@ -462,9 +464,13 @@ fn unit_starts(
         .collect()
 }
 
-fn decoration(character: char) -> bool {
+pub(crate) fn is_decoration(character: char) -> bool {
     let major = get_general_category(character).abbreviation().as_bytes()[0];
     major == b'P' || major == b'M' || character == 'ー'
+}
+
+fn decoration(character: char) -> bool {
+    is_decoration(character)
 }
 
 fn utf16_len(chars: &[char]) -> usize {
@@ -530,6 +536,79 @@ fn row_rejected(row: &ReadingRow, evidence: &ReadingWordEvidence, anchor: &Audio
         ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PunctuationKind {
+    Opening,
+    Closing,
+    Ambiguous,
+}
+
+struct ResolvedUnit {
+    speaker: String,
+    attribution: String,
+    timed: Option<(f64, f64)>,
+    punctuation: Option<PunctuationKind>,
+}
+
+fn punctuation_kind(word: &TimedWord, unit: &RawUnit) -> Option<PunctuationKind> {
+    if word.start_sample.is_some()
+        || word.end_sample.is_some()
+        || unit.text.is_empty()
+        || !unit.text.chars().all(decoration)
+    {
+        return None;
+    }
+    let mut has_opening = false;
+    let mut has_closing = false;
+    let mut has_ambiguous = false;
+    for character in unit.text.chars() {
+        if matches!(character, '¿' | '¡') {
+            has_opening = true;
+            continue;
+        }
+        match get_general_category(character) {
+            GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation => {
+                has_opening = true;
+            }
+            GeneralCategory::ClosePunctuation
+            | GeneralCategory::FinalPunctuation
+            | GeneralCategory::OtherPunctuation => {
+                has_closing = true;
+            }
+            GeneralCategory::DashPunctuation | GeneralCategory::ConnectorPunctuation => {
+                has_ambiguous = true;
+            }
+            _ => {}
+        }
+    }
+    if has_opening && !has_closing && !has_ambiguous {
+        Some(PunctuationKind::Opening)
+    } else if has_ambiguous && !has_opening && !has_closing {
+        Some(PunctuationKind::Ambiguous)
+    } else if has_closing {
+        Some(PunctuationKind::Closing)
+    } else {
+        None
+    }
+}
+
+fn previous_attributed(turns: &[ReadingTurn]) -> Option<(String, String)> {
+    turns.last().and_then(|turn| {
+        (turn.attribution != "unknown").then(|| (turn.speaker.clone(), turn.attribution.clone()))
+    })
+}
+
+fn next_attributed(resolved: &[ResolvedUnit], start: usize) -> Option<(String, String)> {
+    for unit in resolved.iter().skip(start) {
+        if unit.punctuation.is_some() {
+            continue;
+        }
+        return (unit.attribution != "unknown")
+            .then(|| (unit.speaker.clone(), unit.attribution.clone()));
+    }
+    None
+}
+
 fn assemble_turns(row: &ReadingRow, projection: &Projection<'_>) -> Vec<ReadingTurn> {
     let chars: Vec<char> = row.text.chars().collect();
     let window = WordWindow {
@@ -539,29 +618,53 @@ fn assemble_turns(row: &ReadingRow, projection: &Projection<'_>) -> Vec<ReadingT
         anchor_end: projection.anchor.end_sample,
         observed: projection.observed,
     };
-    let mut turns = Vec::new();
-    let mut position = 0;
+    let mut resolved = Vec::with_capacity(projection.units.len());
     let mut previous_sample = row.start_sample;
-    for (index, (word, unit)) in projection
-        .evidence
-        .words
-        .iter()
-        .zip(&projection.units)
-        .enumerate()
-    {
+    for (word, unit) in projection.evidence.words.iter().zip(&projection.units) {
         if word.text != unit.text
             || word.start_char != unit.start_char
             || word.end_char != unit.end_char
         {
             return Vec::new();
         }
+        let (speaker, attribution, timed) =
+            word_attribution(word, &projection.regions, &window, &mut previous_sample);
+        let punctuation = punctuation_kind(word, unit);
+        resolved.push(ResolvedUnit {
+            speaker,
+            attribution,
+            timed,
+            punctuation,
+        });
+    }
+    let mut turns = Vec::new();
+    let mut position = 0;
+    for (index, unit) in resolved.iter().enumerate() {
         let stop = projection
             .units
             .get(index + 1)
             .map(|next| next.start_char)
             .unwrap_or(chars.len());
-        let (speaker, attribution, timed_end) =
-            word_attribution(word, &projection.regions, &window, &mut previous_sample);
+        let (speaker, attribution, timed) = match unit.punctuation {
+            Some(PunctuationKind::Opening) => match next_attributed(&resolved, index + 1) {
+                Some((next_speaker, next_attribution)) => (next_speaker, next_attribution, None),
+                None => (unit.speaker.clone(), unit.attribution.clone(), unit.timed),
+            },
+            Some(PunctuationKind::Closing) => match previous_attributed(&turns) {
+                Some((prev_speaker, prev_attribution)) => (prev_speaker, prev_attribution, None),
+                None => (unit.speaker.clone(), unit.attribution.clone(), unit.timed),
+            },
+            Some(PunctuationKind::Ambiguous) => {
+                match (
+                    previous_attributed(&turns),
+                    next_attributed(&resolved, index + 1),
+                ) {
+                    (Some(prev), Some(next)) if prev == next => (prev.0, prev.1, None),
+                    _ => (unit.speaker.clone(), unit.attribution.clone(), unit.timed),
+                }
+            }
+            None => (unit.speaker.clone(), unit.attribution.clone(), unit.timed),
+        };
         let slice: String = chars[position..stop].iter().collect();
         push_turn(
             &mut turns,
@@ -570,7 +673,7 @@ fn assemble_turns(row: &ReadingRow, projection: &Projection<'_>) -> Vec<ReadingT
             stop,
             speaker,
             attribution,
-            timed_end,
+            timed,
         );
         position = stop;
     }
@@ -612,8 +715,13 @@ fn push_turn(
         let turn = turns.last_mut().expect("same turn exists");
         turn.end_offset = stop;
         turn.text.push_str(&slice);
-        if attribution != "unknown" {
-            turn.end = timed.map(|(_, end)| end);
+        if attribution != "unknown"
+            && let Some((start, end)) = timed
+        {
+            if turn.start.is_none() {
+                turn.start = Some(start);
+            }
+            turn.end = Some(end);
         }
         return;
     }
@@ -657,7 +765,32 @@ fn span_owned(
 ) -> bool {
     let left = window.row_start.max(start - MARGIN);
     let right = window.row_end.min(end + MARGIN);
-    let inside = region.start_sample <= start && start < end && end <= region.end_sample;
+    let inside = if window.observed.is_some() {
+        if start >= end {
+            false
+        } else {
+            let overlaps_this = end.min(region.end_sample) > start.max(region.start_sample);
+            let no_conflict = regions.iter().all(|other| {
+                let overlaps = other.start_sample < end && start < other.end_sample;
+                !overlaps || other.speakers.is_empty() || other.speakers == region.speakers
+            });
+            if !overlaps_this || !no_conflict {
+                false
+            } else {
+                let same_speaker_overlap: i64 = regions
+                    .iter()
+                    .filter(|other| other.speakers == region.speakers)
+                    .map(|other| (end.min(other.end_sample) - start.max(other.start_sample)).max(0))
+                    .sum();
+                let duration = end - start;
+                let required = ((duration + 1) / 2).clamp(1, 1_280);
+                let empty_overhang = duration - same_speaker_overlap;
+                same_speaker_overlap >= required && empty_overhang <= MAX_EMPTY_OVERHANG
+            }
+        }
+    } else {
+        region.start_sample <= start && start < end && end <= region.end_sample
+    };
     if !inside
         || region.speakers.is_empty()
         || !safe_span(start, end, index, region, regions, window)
@@ -1839,5 +1972,509 @@ mod tests {
         assert_eq!(path.char_probs, vec![0.0, -20.0, -20.0, -20.0, -0.5, -0.5]);
         let short = ctc_segmentation(&config, &scores[..3], &prepared.ground_truth).unwrap_err();
         assert_eq!(short.to_string(), "Audio is shorter than text!");
+    }
+
+    fn observed_row(
+        text: &str,
+        spans: &[Option<(i64, i64)>],
+        regions: Vec<ActivityRegion>,
+    ) -> ReadingRow {
+        let units = raw_units(text, LEGACY_UNIT_POLICY_ID).unwrap();
+        assert_eq!(units.len(), spans.len());
+        let words = units
+            .into_iter()
+            .zip(spans.iter().copied())
+            .map(|(unit, span)| TimedWord {
+                text: unit.text,
+                start_char: unit.start_char,
+                end_char: unit.end_char,
+                start_sample: span.map(|(start, _)| start),
+                end_sample: span.map(|(_, end)| end),
+            })
+            .collect();
+        let mut row = text_sha256_row(text.to_string(), words);
+        row.speaker_activity = Some(SpeakerActivity {
+            audio_revision: row.audio_revision,
+            observed_end_sample: Some(row.end_sample),
+            regions,
+        });
+        row
+    }
+
+    fn validated_segment_from(row: &ReadingRow, turns: Vec<ReadingTurn>) -> ReadingSegment {
+        let activity = row.speaker_activity.clone();
+        let provenance = TurnProvenance {
+            utterance_id: "one".to_string(),
+            machine_revision: row.machine_revision,
+            canonical_machine_revision: row.machine_revision,
+            audio_revision: row.audio_revision,
+            language_epoch: 0,
+            capture_source: None,
+            text_sha256: sha256_hex(row.text.as_bytes()),
+            audio_anchor: row.text_audio_anchor.clone().unwrap(),
+            activity_sha256: sha256_hex(activity_json(activity.as_ref()).as_bytes()),
+            turns_sha256: sha256_hex(turns_json(&turns).as_bytes()),
+            model_sha256: MODEL.to_string(),
+            calibration_id: CALIBRATION.to_string(),
+            frame_calibration_id: None,
+            timing_unit_policy_id: None,
+            provider_id: None,
+            provider_identity_sha256: None,
+            normalization_policy_id: None,
+        };
+        ReadingSegment {
+            text: row.text.clone(),
+            protected_fields: Vec::new(),
+            canonical_utterance_id: "one".to_string(),
+            machine_revision: row.machine_revision,
+            canonical_machine_revision: row.machine_revision,
+            audio_revision: row.audio_revision,
+            language_epoch: 0,
+            capture_source: None,
+            text_audio_anchor: row.text_audio_anchor.clone().unwrap(),
+            speaker_activity: activity,
+            start: row.start_sample as f64 / RATE as f64,
+            end: row.end_sample as f64 / RATE as f64,
+            reading_turns: turns,
+            reading_turn_provenance: Some(provenance),
+            installed_provider_identity: None,
+        }
+    }
+
+    #[test]
+    fn observed_minor_empty_gap_overhang_attributes_to_solo_speaker() {
+        let regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 16_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 16_000,
+                end_sample: 80_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 80_000,
+                end_sample: 160_000,
+                speakers: Vec::new(),
+            },
+        ];
+        // 2 ms (32 samples) overhang on left edge, 24 ms (384 samples) overhang on right edge.
+        let mut row = observed_row(
+            "lead tail",
+            &[Some((15_968, 20_800)), Some((75_200, 80_384))],
+            regions,
+        );
+        let turns = project_turns(&row);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "lead tail");
+        assert_eq!(turns[0].speaker, "speaker_0");
+        assert_eq!(turns[0].attribution, "single");
+        assert_eq!(
+            (turns[0].start, turns[0].end),
+            (Some(15_968.0 / RATE as f64), Some(80_384.0 / RATE as f64))
+        );
+
+        // Without observed_end_sample, legacy span_owned keeps strict containment.
+        row.speaker_activity.as_mut().unwrap().observed_end_sample = None;
+        let legacy_turns = project_turns(&row);
+        assert_eq!(legacy_turns.len(), 1);
+        assert_eq!(legacy_turns[0].speaker, "unassigned");
+        assert_eq!(legacy_turns[0].attribution, "unknown");
+        assert_eq!((legacy_turns[0].start, legacy_turns[0].end), (None, None));
+    }
+
+    #[test]
+    fn observed_heavy_overhang_stays_unknown() {
+        // 54 ms (864 samples) inside speaker_0, 756 ms (12,096 samples) in empty gap (93% outside).
+        let regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 16_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 16_000,
+                end_sample: 160_000,
+                speakers: Vec::new(),
+            },
+        ];
+        let row = observed_row("رح", &[Some((15_136, 28_096))], regions);
+        let turns = project_turns(&row);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].speaker, "unassigned");
+        assert_eq!(turns[0].attribution, "unknown");
+        assert_eq!((turns[0].start, turns[0].end), (None, None));
+    }
+
+    #[test]
+    fn observed_empty_gap_and_competing_margin_stay_unknown() {
+        let regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 32_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 32_000,
+                end_sample: 80_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 80_000,
+                end_sample: 82_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 82_000,
+                end_sample: 160_000,
+                speakers: vec!["speaker_1".to_string()],
+            },
+        ];
+        // "gap" wholly inside [], "safe" well inside speaker_0, "near" overhangs 10 ms into []
+        // with speaker_1 within +MARGIN (80_160 + 4_000 > 82_000).
+        let row = observed_row(
+            "gap safe near",
+            &[
+                Some((8_000, 12_000)),
+                Some((40_000, 44_000)),
+                Some((76_000, 80_160)),
+            ],
+            regions,
+        );
+        let turns = project_turns(&row);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(
+            (
+                turns[0].text.as_str(),
+                turns[0].speaker.as_str(),
+                turns[0].attribution.as_str(),
+                turns[0].start,
+                turns[0].end
+            ),
+            ("gap ", "unassigned", "unknown", None, None)
+        );
+        assert_eq!(
+            (
+                turns[1].text.as_str(),
+                turns[1].speaker.as_str(),
+                turns[1].attribution.as_str(),
+                turns[1].start,
+                turns[1].end
+            ),
+            ("safe ", "speaker_0", "single", Some(2.5), Some(2.75))
+        );
+        assert_eq!(
+            (
+                turns[2].text.as_str(),
+                turns[2].speaker.as_str(),
+                turns[2].attribution.as_str(),
+                turns[2].start,
+                turns[2].end
+            ),
+            ("near", "unassigned", "unknown", None, None)
+        );
+    }
+
+    #[test]
+    fn french_spaced_closing_punctuation_inherits_speaker_and_preserves_end_time() {
+        let regions = vec![ActivityRegion {
+            start_sample: 0,
+            end_sample: 160_000,
+            speakers: vec!["speaker_0".to_string()],
+        }];
+        let row = observed_row(
+            "Tu viens ? Oui ! Note : vite ; fin »",
+            &[
+                Some((16_000, 20_000)),
+                Some((21_000, 28_000)),
+                None, // ?
+                Some((32_000, 36_000)),
+                None, // !
+                Some((40_000, 45_000)),
+                None, // :
+                Some((48_000, 52_000)),
+                None, // ;
+                Some((56_000, 64_000)),
+                None, // »
+            ],
+            regions,
+        );
+        let turns = project_turns(&row);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "Tu viens ? Oui ! Note : vite ; fin »");
+        assert_eq!(turns[0].speaker, "speaker_0");
+        assert_eq!(turns[0].attribution, "single");
+        assert_eq!((turns[0].start, turns[0].end), (Some(1.0), Some(4.0)));
+        let segment = validated_segment_from(&row, turns.clone());
+        assert_eq!(validated_turns(&segment), turns);
+    }
+
+    #[test]
+    fn opening_punctuation_inherits_following_speaker_and_backfills_start_time() {
+        let regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 64_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 64_000,
+                end_sample: 80_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 80_000,
+                end_sample: 160_000,
+                speakers: vec!["speaker_1".to_string()],
+            },
+        ];
+        // Leading opening guillemet and closing guillemet around one attributed word.
+        let quoted = observed_row(
+            "« Bonjour »",
+            &[None, Some((16_000, 24_000)), None],
+            regions.clone(),
+        );
+        let quoted_turns = project_turns(&quoted);
+        assert_eq!(quoted_turns.len(), 1);
+        assert_eq!(quoted_turns[0].text, "« Bonjour »");
+        assert_eq!(quoted_turns[0].speaker, "speaker_0");
+        assert_eq!(quoted_turns[0].attribution, "single");
+        assert_eq!(
+            (quoted_turns[0].start, quoted_turns[0].end),
+            (Some(1.0), Some(1.5))
+        );
+        let quoted_segment = validated_segment_from(&quoted, quoted_turns.clone());
+        assert_eq!(validated_turns(&quoted_segment), quoted_turns);
+
+        // Opening punctuation across a speaker transition backfills the new turn's start.
+        let switch = observed_row(
+            "Salut ( bonjour )",
+            &[Some((16_000, 24_000)), None, Some((96_000, 104_000)), None],
+            regions.clone(),
+        );
+        let switch_turns = project_turns(&switch);
+        assert_eq!(switch_turns.len(), 2);
+        assert_eq!(
+            (
+                switch_turns[0].text.as_str(),
+                switch_turns[0].speaker.as_str(),
+                switch_turns[0].start,
+                switch_turns[0].end,
+            ),
+            ("Salut ", "speaker_0", Some(1.0), Some(1.5))
+        );
+        assert_eq!(
+            (
+                switch_turns[1].text.as_str(),
+                switch_turns[1].speaker.as_str(),
+                switch_turns[1].start,
+                switch_turns[1].end,
+            ),
+            ("( bonjour )", "speaker_1", Some(6.0), Some(6.5))
+        );
+
+        // Opening punctuation does not skip over a real unknown word in an empty gap.
+        let blocked = observed_row(
+            "« gap bonjour",
+            &[None, Some((68_000, 72_000)), Some((96_000, 104_000))],
+            regions,
+        );
+        let blocked_turns = project_turns(&blocked);
+        assert_eq!(blocked_turns.len(), 2);
+        assert_eq!(
+            (
+                blocked_turns[0].text.as_str(),
+                blocked_turns[0].speaker.as_str(),
+                blocked_turns[0].attribution.as_str(),
+                blocked_turns[0].start,
+                blocked_turns[0].end,
+            ),
+            ("« gap ", "unassigned", "unknown", None, None)
+        );
+        assert_eq!(
+            (
+                blocked_turns[1].text.as_str(),
+                blocked_turns[1].speaker.as_str(),
+                blocked_turns[1].start,
+                blocked_turns[1].end,
+            ),
+            ("bonjour", "speaker_1", Some(6.0), Some(6.5))
+        );
+    }
+
+    #[test]
+    fn dialogue_dash_inherits_only_between_matching_speakers() {
+        let same_regions = vec![ActivityRegion {
+            start_sample: 0,
+            end_sample: 160_000,
+            speakers: vec!["speaker_0".to_string()],
+        }];
+        let same = observed_row(
+            "oui — vraiment",
+            &[Some((16_000, 20_000)), None, Some((24_000, 32_000))],
+            same_regions,
+        );
+        let same_turns = project_turns(&same);
+        assert_eq!(same_turns.len(), 1);
+        assert_eq!(same_turns[0].text, "oui — vraiment");
+        assert_eq!(same_turns[0].speaker, "speaker_0");
+        assert_eq!(same_turns[0].attribution, "single");
+        assert_eq!(
+            (same_turns[0].start, same_turns[0].end),
+            (Some(1.0), Some(2.0))
+        );
+
+        let change_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 64_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 64_000,
+                end_sample: 80_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 80_000,
+                end_sample: 160_000,
+                speakers: vec!["speaker_1".to_string()],
+            },
+        ];
+        let change = observed_row(
+            "oui — non",
+            &[Some((16_000, 20_000)), None, Some((96_000, 104_000))],
+            change_regions,
+        );
+        let change_turns = project_turns(&change);
+        assert_eq!(change_turns.len(), 3);
+        assert_eq!(
+            (
+                change_turns[0].text.as_str(),
+                change_turns[0].speaker.as_str(),
+                change_turns[0].attribution.as_str(),
+                change_turns[0].start,
+                change_turns[0].end,
+            ),
+            ("oui ", "speaker_0", "single", Some(1.0), Some(1.25))
+        );
+        assert_eq!(
+            (
+                change_turns[1].text.as_str(),
+                change_turns[1].speaker.as_str(),
+                change_turns[1].attribution.as_str(),
+                change_turns[1].start,
+                change_turns[1].end,
+            ),
+            ("— ", "unassigned", "unknown", None, None)
+        );
+        assert_eq!(
+            (
+                change_turns[2].text.as_str(),
+                change_turns[2].speaker.as_str(),
+                change_turns[2].attribution.as_str(),
+                change_turns[2].start,
+                change_turns[2].end,
+            ),
+            ("non", "speaker_1", "single", Some(6.0), Some(6.5))
+        );
+    }
+
+    #[test]
+    fn empty_overhang_is_capped_for_long_words_and_bridges_short_same_speaker_blinks() {
+        // A 1.0 s word with 80 ms inside speaker_0 and 920 ms in an empty gap exceeds the 400 ms overhang cap.
+        let long_empty_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 17_280,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 17_280,
+                end_sample: 160_000,
+                speakers: Vec::new(),
+            },
+        ];
+        let excessive = observed_row("Longword", &[Some((16_000, 32_000))], long_empty_regions);
+        let excessive_turns = project_turns(&excessive);
+        assert_eq!(excessive_turns.len(), 1);
+        assert_eq!(excessive_turns[0].speaker, "unassigned");
+        assert_eq!(excessive_turns[0].attribution, "unknown");
+        assert_eq!(
+            (excessive_turns[0].start, excessive_turns[0].end),
+            (None, None)
+        );
+
+        // A 2.13 s word spanning two speaker_0 regions with a 350 ms internal empty dip (<= 400 ms) attributes cleanly.
+        let blink_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 27_168,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 27_168,
+                end_sample: 32_768,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 32_768,
+                end_sample: 160_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+        ];
+        let bridged = observed_row("l'avion", &[Some((16_000, 50_080))], blink_regions);
+        let bridged_turns = project_turns(&bridged);
+        assert_eq!(bridged_turns.len(), 1);
+        assert_eq!(bridged_turns[0].speaker, "speaker_0");
+        assert_eq!(bridged_turns[0].attribution, "single");
+        assert_eq!(
+            (bridged_turns[0].start, bridged_turns[0].end),
+            (Some(1.0), Some(50_080.0 / 16_000.0))
+        );
+
+        // Inverted Spanish opening punctuation attaches to the following speaker.
+        let spanish_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 48_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 48_000,
+                end_sample: 64_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 64_000,
+                end_sample: 160_000,
+                speakers: vec!["speaker_1".to_string()],
+            },
+        ];
+        let spanish = observed_row(
+            "Hola ¿ qué ?",
+            &[Some((16_000, 24_000)), None, Some((80_000, 88_000)), None],
+            spanish_regions,
+        );
+        let spanish_turns = project_turns(&spanish);
+        assert_eq!(spanish_turns.len(), 2);
+        assert_eq!(
+            (
+                spanish_turns[0].text.as_str(),
+                spanish_turns[0].speaker.as_str()
+            ),
+            ("Hola ", "speaker_0")
+        );
+        assert_eq!(
+            (
+                spanish_turns[1].text.as_str(),
+                spanish_turns[1].speaker.as_str(),
+                spanish_turns[1].start,
+                spanish_turns[1].end,
+            ),
+            ("¿ qué ?", "speaker_1", Some(5.0), Some(5.5))
+        );
     }
 }

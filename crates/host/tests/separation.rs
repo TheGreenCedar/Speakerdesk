@@ -573,6 +573,10 @@ async fn automatic_import_separation_preserves_protection_cancellation_and_unrel
                 assert!(finished.get("separation_error").is_none());
                 assert!(finished.get("separation_error_segment_id").is_none());
                 assert_ne!(finished["message"], SEPARATION_STOPPED);
+                assert_ne!(
+                    finished["message"], "Original passage kept.",
+                    "{mode}: automatic rejection must not clobber the job banner"
+                );
             }
             assert_eq!(rows[0]["id"], "mixed", "{mode}");
             assert_eq!(
@@ -1257,4 +1261,136 @@ async fn three_voices_publish_play_reopen_and_restore_as_one_passage() {
         assert_eq!(replay.calls.load(Ordering::SeqCst), 1);
         host.stop().await;
     }
+}
+
+#[tokio::test]
+async fn automatic_batch_restores_banner_or_keeps_saved_status_while_manual_reports_kept() {
+    // 1. Manual rejection sets "Original passage kept." without separation_error.
+    let temp = tempfile::tempdir().unwrap();
+    let state = fixture(temp.path(), false, 2);
+    let mut replay = Replay::new(false, false);
+    replay.empty_voice = true;
+    state.set_models(Arc::new(replay));
+    let host = Host::start(state).await;
+    host.begin().await;
+    host.state.drain();
+    let manual = host.job().await;
+    assert_eq!(manual["message"], "Original passage kept.");
+    assert!(manual.get("separation_error").is_none());
+    let directory = temp.path().join(JOB).join("separated");
+    assert!(!directory.exists() || std::fs::read_dir(directory).unwrap().next().is_none());
+    host.stop().await;
+
+    // 2. Automatic batch where all passages reject restores pre-batch ready banner.
+    let temp = tempfile::tempdir().unwrap();
+    let (state, _replay) = automatic_fixture(temp.path(), false, "empty_voice");
+    let host = Host::start(state).await;
+    host.post("/run", 202).await;
+    host.state.drain();
+    let auto_rejected = host.job().await;
+    assert_eq!(auto_rejected["status"], "ready");
+    assert_ne!(auto_rejected["message"], "Original passage kept.");
+    assert_ne!(
+        auto_rejected["message"],
+        "Separating overlapping voices. Your original words remain editable."
+    );
+    assert!(auto_rejected.get("separation_error").is_none());
+    let directory = temp.path().join(JOB).join("separated");
+    assert!(!directory.exists() || std::fs::read_dir(directory).unwrap().next().is_none());
+    host.stop().await;
+
+    // 3. Automatic batch where passage 1 succeeds and passage 2 rejects keeps "Separated voices saved.".
+    struct BatchReplay {
+        document: Document,
+        calls: AtomicUsize,
+    }
+    impl ApplicationModels for BatchReplay {
+        fn infer(&self, _: &Job, _: &CancellationToken) -> Result<Document, String> {
+            Ok(self.document.clone())
+        }
+        fn separation_available(&self) -> bool {
+            true
+        }
+        fn separate_passage_with_evidence(
+            &self,
+            pcm: &[f32],
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<speakerdesk_core::separation::SeparatedVoices, String> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                SeparatedAudio {
+                    model: MODEL.into(),
+                    channels: std::array::from_fn(|i| track(i, pcm.len())),
+                },
+                std::array::from_fn(|channel| CandidateVoice {
+                    text: if call == 1 && channel == 1 {
+                        String::new()
+                    } else {
+                        PAIR[channel].into()
+                    },
+                    language: "en".into(),
+                    review: false,
+                    transcription_review: None,
+                }),
+                std::array::from_fn(|_| vec![(0, pcm.len())]),
+            ))
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::open(temp.path()).unwrap();
+    let job: Job = serde_json::from_value(json!({
+        "id":JOB,"name":"two-overlaps","status":"uploaded","language":"en","duration":8.,
+        "created":0.,"updated":0.,"revision":1
+    }))
+    .unwrap();
+    let doc: Document = serde_json::from_value(json!({
+        "speakers":{"speaker_0":"Ada","speaker_1":"Bea","multiple_speakers":"Overlapping speakers"},
+        "segments":[{
+            "id":"mix1","start":1.,"end":3.,"speaker":"multiple_speakers","text":ORIGINAL,
+            "machine_revision":2,"audio_revision":0,
+            "speaker_activity":{"audio_revision":0,"observed_end_sample":48000,"regions":[{
+                "start_sample":16000,"end_sample":48000,"speakers":["speaker_0","speaker_1"]
+            }]}
+        },{
+            "id":"mix2","start":4.,"end":6.,"speaker":"multiple_speakers","text":ORIGINAL,
+            "machine_revision":2,"audio_revision":0,
+            "speaker_activity":{"audio_revision":0,"observed_end_sample":96000,"regions":[{
+                "start_sample":64000,"end_sample":96000,"speakers":["speaker_0","speaker_1"]
+            }]}
+        }]
+    }))
+    .unwrap();
+    let folder = temp.path().join(JOB);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut writer = audio::RecordingWriter::create(folder.join("audio.wav")).unwrap();
+    let mut recording = track(0, 128_000);
+    for origin in [16_000usize, 64_000usize] {
+        for (i, sample) in recording[origin..origin + 32_000].iter_mut().enumerate() {
+            *sample = tone(0, i) + tone(1, i);
+        }
+    }
+    writer.write_samples(&recording).unwrap();
+    drop(writer);
+    state.insert_job(job);
+    state.set_issues(Vec::new());
+    let batch_models = Arc::new(BatchReplay {
+        document: doc,
+        calls: AtomicUsize::new(0),
+    });
+    state.set_models(batch_models.clone());
+    let host = Host::start(state).await;
+    host.post("/run", 202).await;
+    host.state.drain();
+    let finished = host.job().await;
+    assert_eq!(batch_models.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(finished["message"], "Separated voices saved.");
+    assert!(finished.get("separation_error").is_none());
+    let rows = finished["document"]["segments"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0]["separation"].is_object());
+    assert!(rows[1]["separation"].is_object());
+    assert_eq!(rows[2]["id"], "mix2");
+    assert!(rows[2].get("separation").is_none());
+    host.stop().await;
 }

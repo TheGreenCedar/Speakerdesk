@@ -294,3 +294,115 @@ test('legacy estimates leave live speaker turns intact without a comparison',()=
   assert.equal(comparison,null);
   assert.doesNotMatch(c.textContent,/Voice A estimate|Voice B estimate|Use both voices|Keep original|Discard old/);
 });
+
+test('all-unknown reading turns on a known single speaker keep the direct editor and speaker badge',()=>{
+  const f=fixture([{text:'Unaligned ',speaker:'unassigned',attribution:'unknown'},
+    {text:'sentence.',speaker:'unassigned',attribution:'unknown'}]);
+  f.run("doc.segments[0].speaker='speaker_1';doc.segments[0].speaker_candidates=['speaker_1'];window.original=JSON.stringify(doc);renderSegments()");
+  const c=card(f);
+  assert.equal(c.querySelector('textarea').hidden,false);
+  assert.equal(c.querySelector('textarea').value,'Unaligned sentence.');
+  assert.equal(c.querySelector('.reading-turn-view'),null);
+  assert.equal(c.dataset.speaker,'speaker_1');
+  assert.equal(c.querySelector('.segment-top select').children.find(option=>option.selected).textContent,'Maya');
+  assert.equal(f.run('JSON.stringify(doc)===original'),true);
+});
+
+test('interior-bridged single turns still fold a trailing or leading short unknown edge inline',()=>{
+  const trailing=fixture([
+    {text:'I live in ',speaker:'speaker_0',start:0,end:2},
+    {text:'uh ',speaker:'unassigned',attribution:'unknown'},
+    {text:'downtown ',speaker:'speaker_0',start:2.5,end:4},
+    {text:'Toronto.',speaker:'unassigned',attribution:'unknown'}]);
+  trailing.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];window.original=JSON.stringify(doc);renderSegments()");
+  const trailingRows=card(trailing).querySelectorAll('.reading-turn');
+  assert.equal(trailingRows.length,1);
+  assert.equal(trailingRows[0].dataset.attribution,'single_with_unassigned');
+  assert.equal(trailingRows[0].querySelector('.reading-turn-speaker').textContent,'Albert');
+  assert.equal(trailingRows[0].querySelector('.reading-turn-time'),null);
+  assert.equal(trailingRows[0].querySelector('.reading-turn-words').textContent,'I live in uh downtown Toronto.');
+  assert.deepEqual(trailingRows[0].querySelectorAll('.reading-turn-unassigned').map(e=>e.textContent),['uh ','Toronto.']);
+  assert.equal(trailing.run('JSON.stringify(doc)===original'),true);
+
+  const leading=fixture([
+    {text:'A ',speaker:'unassigned',attribution:'unknown'},
+    {text:'quick ',speaker:'speaker_0',start:0,end:1},
+    {text:'uh ',speaker:'unassigned',attribution:'unknown'},
+    {text:'note.',speaker:'speaker_0',start:1.5,end:3}]);
+  leading.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];window.original=JSON.stringify(doc);renderSegments()");
+  const leadingRows=card(leading).querySelectorAll('.reading-turn');
+  assert.equal(leadingRows.length,1);
+  assert.equal(leadingRows[0].dataset.attribution,'single_with_unassigned');
+  assert.equal(leadingRows[0].querySelector('.reading-turn-time'),null);
+  assert.equal(leadingRows[0].querySelector('.reading-turn-words').textContent,'A quick uh note.');
+  assert.deepEqual(leadingRows[0].querySelectorAll('.reading-turn-unassigned').map(e=>e.textContent),['A ','uh ']);
+  assert.equal(leading.run('JSON.stringify(doc)===original'),true);
+});
+
+test('both leading and trailing short unknown edges fold inline while keeping explicit unassigned spans',()=>{
+  const both=fixture([
+    {text:'A ',speaker:'unassigned',attribution:'unknown'},
+    {text:'confirmed middle ',speaker:'speaker_0',start:1,end:4},
+    {text:'Toronto.',speaker:'unassigned',attribution:'unknown'}]);
+  both.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];window.original=JSON.stringify(doc);renderSegments()");
+  const rows=card(both).querySelectorAll('.reading-turn');
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].dataset.attribution,'single_with_unassigned');
+  assert.equal(rows[0].querySelector('.reading-turn-time'),null);
+  assert.equal(rows[0].querySelector('.reading-turn-words').textContent,'A confirmed middle Toronto.');
+  const spans=rows[0].querySelectorAll('.reading-turn-unassigned');
+  assert.deepEqual(spans.map(e=>e.textContent),['A ','Toronto.']);
+  assert.deepEqual(spans.map(e=>e.dataset.attribution),['unknown','unknown']);
+  assert.deepEqual(spans.map(e=>e.dataset.speaker),['unassigned','unassigned']);
+  assert.equal(both.run('JSON.stringify(doc)===original'),true);
+
+  const bridgedBoth=fixture([
+    {text:'A ',speaker:'unassigned',attribution:'unknown'},
+    {text:'first ',speaker:'speaker_0',start:0,end:1},
+    {text:'uh ',speaker:'unassigned',attribution:'unknown'},
+    {text:'second ',speaker:'speaker_0',start:2,end:3},
+    {text:'Toronto.',speaker:'unassigned',attribution:'unknown'}]);
+  bridgedBoth.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];window.original=JSON.stringify(doc);renderSegments()");
+  assert.equal(card(bridgedBoth).querySelectorAll('.reading-turn').length,1);
+  assert.deepEqual(card(bridgedBoth).querySelectorAll('.reading-turn-unassigned').map(e=>e.textContent),['A ','uh ','Toronto.']);
+  assert.equal(bridgedBoth.run('JSON.stringify(doc)===original'),true);
+
+  const longEdge=fixture([
+    {text:'A ',speaker:'unassigned',attribution:'unknown'},
+    {text:'confirmed middle ',speaker:'speaker_0',start:1,end:4},
+    {text:'this trailing unknown segment has more than six words.',speaker:'unassigned',attribution:'unknown'}]);
+  longEdge.run("doc.segments[0].speaker='speaker_0';doc.segments[0].speaker_candidates=['speaker_0'];renderSegments()");
+  assert.equal(card(longEdge).querySelectorAll('.reading-turn').length,3);
+});
+
+test('passageReviewReason maps Rust review and canonical_unresolved codes while preserving Rust precedence',()=>{
+  const f=frontend(root);f.seed(1,'ready');
+  f.run("Object.assign(doc.segments[0],{speaker:'speaker_0',speaker_candidates:['speaker_0'],language:'en',language_detection:{mode:'auto',reason:'detected'},transcription_review:{reason:'incomplete_cohere_revision'},review:true})");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Incomplete transcription revision; previous words and audio retained');
+  f.run("doc.segments[0].transcription_review={reason:'truncated_tail'}");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Transcript may be cut off before speech ended; audio retained');
+  f.run("doc.segments[0].transcription_review={reason:'refinement_conflict'}");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Refinement did not apply because the passage changed; audio retained');
+  f.run("doc.segments[0].speaker='overlap_speaker_0_speaker_1';doc.segments[0].language_detection={mode:'auto',reason:'mixed'};doc.segments[0].transcription_review={reason:'token_limit'}");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Multiple languages detected; review the passage');
+  f.run("doc.segments[0].language_detection={mode:'auto',reason:'detected'};delete doc.segments[0].transcription_review;doc.segments[0].canonical_unresolved='inference_restart_boundary'");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Inference restarted during this passage; audio retained');
+  f.run("delete doc.segments[0].canonical_unresolved");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Overlapping speakers; voices are not separated');
+  f.run("doc.segments[0].canonical_unresolved='inference_restart_boundary';const host=node('div');appendPassageEvidence(host,doc.segments[0]);window.diag=JSON.parse(host.querySelector('.passage-evidence pre').textContent)");
+  assert.equal(f.run('diag.canonical_unresolved'),'inference_restart_boundary');
+});
+
+test('empty short_speech_fragment with speech acoustic evidence stays out of retained audio review unless operationally unresolved',()=>{
+  const f=frontend(root);f.seed(1,'ready');
+  f.run("Object.assign(doc.segments[0],{text:'',review:false,audio_state:'short_speech_fragment',acoustic_evidence:{decision:'speech',start_sample:0,end_sample:1200},language_detection:{mode:'auto',reason:'insufficient_speech'}});window.original=JSON.stringify(doc);renderSegments()");
+  assert.equal(f.run('isEmptyNonSpeechPlaceholder(doc.segments[0])'),true);
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'');
+  assert.equal(f.document.getElementById('segments').children.length,0);
+  assert.equal(f.document.getElementById('retained-audio-review').hidden,true);
+  assert.equal(f.run('JSON.stringify(doc)===original'),true);
+
+  f.run("doc.segments[0].canonical_unresolved='capture_audio_repaired'");
+  assert.equal(f.run('isEmptyNonSpeechPlaceholder(doc.segments[0])'),false);
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Recording audio was repaired across this passage; review words and speakers');
+});

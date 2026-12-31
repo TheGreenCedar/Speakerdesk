@@ -22,6 +22,7 @@ fn known_reason(code: &str) -> Option<&'static str> {
         "best_effort" => "Language uncertain; best-effort transcript",
         "change_pending" => "Language change uncertain; audio retained",
         "unsupported" => "Detected language unsupported; audio retained",
+        "mixed" => "Multiple languages detected; review the passage",
         "insufficient_speech" => "Too little usable speech; audio retained",
         "insufficient_acoustic_context" => "Too little acoustic context to decode; audio retained",
         "short_acoustic_context" => {
@@ -32,8 +33,21 @@ fn known_reason(code: &str) -> Option<&'static str> {
         "empty_result" => EMPTY_RESULT,
         "transcription_failed" => "Transcription failed for this passage; audio retained",
         "token_limit" => "Transcript may be incomplete; audio retained",
+        "truncated_tail" => "Transcript may be cut off before speech ended; audio retained",
+        "repetition_loop" => "Transcript stopped after repeated text; audio retained",
         "unassigned_audio" => UNASSIGNED_AUDIO,
         "refinement_incomplete" => "Refinement incomplete; previous words and audio retained",
+        "refinement_conflict" => {
+            "Refinement did not apply because the passage changed; audio retained"
+        }
+        "incomplete_cohere_revision" => {
+            "Incomplete transcription revision; previous words and audio retained"
+        }
+        "inference_restart_boundary" => "Inference restarted during this passage; audio retained",
+        "capture_audio_repaired" => {
+            "Recording audio was repaired across this passage; review words and speakers"
+        }
+        "language_context_changed" => "Meeting language changed during this passage; review words",
         "canonical_ownership_unresolved" => {
             "Word ownership unresolved; previous words and original audio retained"
         }
@@ -54,6 +68,13 @@ pub fn review_reason(segment: &Segment) -> &'static str {
     {
         return "";
     }
+    if segment.rest.get("audio_state").and_then(Value::as_str) == Some("short_speech_fragment")
+        && segment.text.trim().is_empty()
+        && segment.transcription_review.is_none()
+        && segment.rest.get("canonical_unresolved").is_none()
+    {
+        return "";
+    }
     let speaker = segment.speaker.as_str();
     let mixed = speaker.starts_with("overlap");
     let text = segment.text.as_str();
@@ -66,16 +87,6 @@ pub fn review_reason(segment: &Segment) -> &'static str {
         }
         return "";
     }
-    if let Some(reason) = object_code(segment.transcription_review.as_ref()).and_then(known_reason)
-    {
-        return reason;
-    }
-    if speaker == "multiple_speakers" {
-        return MULTIPLE_SPEAKERS;
-    }
-    if mixed {
-        return OVERLAPPING_SPEECH;
-    }
     let detection = segment
         .language_detection
         .as_ref()
@@ -87,6 +98,26 @@ pub fn review_reason(segment: &Segment) -> &'static str {
     let detection_reason = detection
         .and_then(|object| object.get("reason"))
         .and_then(Value::as_str);
+    if detection_reason == Some("mixed") {
+        return known_reason("mixed").unwrap_or(UNCERTAIN);
+    }
+    if let Some(code) = object_code(segment.transcription_review.as_ref()) {
+        return known_reason(code).unwrap_or("Passage needs review; audio retained");
+    }
+    if let Some(reason) = segment
+        .rest
+        .get("canonical_unresolved")
+        .and_then(Value::as_str)
+        .and_then(known_reason)
+    {
+        return reason;
+    }
+    if speaker == "multiple_speakers" {
+        return MULTIPLE_SPEAKERS;
+    }
+    if mixed {
+        return OVERLAPPING_SPEECH;
+    }
     if mode_auto {
         if let Some(code @ ("recent_context" | "best_effort")) = detection_reason {
             return known_reason(code).unwrap_or(UNCERTAIN);
@@ -367,6 +398,115 @@ mod tests {
         assert_eq!(
             review_reason(&segment),
             "Language uncertain; audio retained"
+        );
+    }
+
+    #[test]
+    fn review_reason_covers_live_and_mixed_codes_and_fallbacks() {
+        let mut segment = bare_segment("mixed", 0.0, 2.0, "speaker_0", "Hello bonjour");
+        segment.language = None;
+        segment.language_detection = Some(json!({"mode": "auto", "reason": "mixed"}));
+        segment.transcription_review = Some(json!({"reason": "incomplete_cohere_revision"}));
+        assert_eq!(
+            review_reason(&segment),
+            "Multiple languages detected; review the passage"
+        );
+        assert_eq!(
+            export_text(&segment),
+            "Hello bonjour [Needs review: Multiple languages detected; review the passage]"
+        );
+
+        let mut row = bare_segment("codes", 0.0, 2.0, "speaker_0", "Hello");
+        for (code, expected) in [
+            (
+                "incomplete_cohere_revision",
+                "Incomplete transcription revision; previous words and audio retained",
+            ),
+            (
+                "truncated_tail",
+                "Transcript may be cut off before speech ended; audio retained",
+            ),
+            (
+                "repetition_loop",
+                "Transcript stopped after repeated text; audio retained",
+            ),
+            (
+                "refinement_conflict",
+                "Refinement did not apply because the passage changed; audio retained",
+            ),
+            (
+                "inference_restart_boundary",
+                "Inference restarted during this passage; audio retained",
+            ),
+            (
+                "capture_audio_repaired",
+                "Recording audio was repaired across this passage; review words and speakers",
+            ),
+            (
+                "language_context_changed",
+                "Meeting language changed during this passage; review words",
+            ),
+            (
+                "future_unknown_code",
+                "Passage needs review; audio retained",
+            ),
+        ] {
+            row.transcription_review = Some(json!({"reason": code}));
+            assert_eq!(review_reason(&row), expected, "{code}");
+        }
+
+        row.transcription_review = None;
+        for (code, expected) in [
+            (
+                "inference_restart_boundary",
+                "Inference restarted during this passage; audio retained",
+            ),
+            (
+                "capture_audio_repaired",
+                "Recording audio was repaired across this passage; review words and speakers",
+            ),
+            (
+                "incomplete_cohere_revision",
+                "Incomplete transcription revision; previous words and audio retained",
+            ),
+        ] {
+            row.rest.insert("canonical_unresolved".into(), json!(code));
+            assert_eq!(review_reason(&row), expected, "canonical_unresolved={code}");
+        }
+
+        row.rest.insert(
+            "canonical_unresolved".into(),
+            json!("unknown_canonical_code"),
+        );
+        assert_eq!(review_reason(&row), "");
+    }
+
+    #[test]
+    fn short_speech_fragment_with_empty_text_has_no_review_reason() {
+        let mut fragment = bare_segment("blip", 1.0, 1.464, "unassigned", "");
+        fragment.language = None;
+        fragment.language_detection =
+            Some(json!({"mode": "auto", "reason": "insufficient_speech"}));
+        fragment
+            .rest
+            .insert("audio_state".into(), json!("short_speech_fragment"));
+        assert_eq!(review_reason(&fragment), "");
+        assert_eq!(export_text(&fragment), "");
+
+        // Operational repairs or user-entered text still surface normally.
+        fragment.rest.insert(
+            "canonical_unresolved".into(),
+            json!("capture_audio_repaired"),
+        );
+        assert_eq!(
+            review_reason(&fragment),
+            "Recording audio was repaired across this passage; review words and speakers"
+        );
+        fragment.rest.remove("canonical_unresolved");
+        fragment.text = "Typed note".into();
+        assert_eq!(
+            review_reason(&fragment),
+            "Too little usable speech; audio retained"
         );
     }
 }
