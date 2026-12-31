@@ -126,6 +126,7 @@ function liveCard(segment) {
   const draft=passageDrafts.get(segment.id),text=node('textarea');
   text.rows=1;text.value=draft?.text ?? segment.text;
   if(!text.value.trim() && recoverablePassageDrafts.has(segment.id))text.placeholder='Latest words are empty. Your correction is available to recover.';
+  else if(!text.value.trim() && languageBlockedPassage(segment))text.placeholder='Add words…';
   text.setAttribute('aria-label',`Transcript at ${time(segment.start)}`);
   const actions=node('div',undefined,'rolling-actions'),save=node('button','Save passage','quiet');
   save.classList.add('save-passage');

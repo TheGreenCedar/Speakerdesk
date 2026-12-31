@@ -21,7 +21,7 @@ Silero v6 runs on two views of the original audio: raw, and a peak-conditioned v
 
 ## Library and playback
 
-- Meetings and Notes are separate, collapsible lists. The time or date is beside each title. Search looks in both lists. Use the panel button beside Speakerdesk to hide or show the library.
+- Meetings and Notes are separate, collapsible lists. The time or date is beside each title (active recordings and imports show their live status instead). Search looks in both lists. Use the panel button beside Speakerdesk to hide or show the library; on narrow windows (`<= 720px`) it starts collapsed as a rail and opens as an overlay drawer that closes on selection, clicking outside, or Escape.
 - A meeting opens on the transcript. The speaker count opens the people in this meeting and **Add speaker**. Selecting a timestamp plays that passage. The player supports continuous playback, seeking, ten-second jumps, volume and speed. Hover a passage or focus it with the keyboard for editing controls. Text wraps below the name in narrow panes.
 
 ## Fedora desktop

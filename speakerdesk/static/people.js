@@ -28,9 +28,11 @@ function renderPeople() {
     input.setAttribute('aria-label', `Saved name for ${person.name}`);
     const saveName = node('button', 'Save name', 'quiet'); saveName.type = 'submit';
     form.append(input, saveName);
-    form.append(node('span', person.voice_saved ? voiceAvailable && !person.voice_compatible
+    const status = node('span', person.voice_saved ? voiceAvailable && !person.voice_compatible
       ? 'Save this voice again to use recognition' : `Voice saved on this ${localDevice}`
-      : 'Name saved. Open a meeting and choose Name / remember voice beside this person’s speech.', 'settings-note'));
+      : 'No voice saved', 'settings-note');
+    if (!person.voice_saved) status.title = 'Open a meeting and choose a speaker’s name to remember their voice.';
+    form.append(status);
     form.addEventListener('submit', async event => {
       event.preventDefault(); saveName.disabled = true;
       try {
