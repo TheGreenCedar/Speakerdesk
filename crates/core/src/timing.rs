@@ -19,6 +19,8 @@ use crate::timing_policy::{FUNCTIONAL_POLICY_ID, LEGACY_UNIT_POLICY_ID, TIMING_U
 pub const RATE: i64 = 16_000;
 /// Speaker-transition margin, in samples, from `reading_turns.py`.
 pub const MARGIN: i64 = 4_000;
+/// Maximum empty-gap overhang allowed when attributing an observed word to a single speaker (400 ms).
+const MAX_EMPTY_OVERHANG: i64 = 6_400;
 /// Qualified acoustic model from `reading_turns.py`.
 pub const MODEL: &str = "38ff6a225e75caa6e19c35a9b5823015e2550451bd0a394a10f6cda87f42058d";
 /// Qualified coarse calibration paired with [`MODEL`].
@@ -462,9 +464,13 @@ fn unit_starts(
         .collect()
 }
 
-fn decoration(character: char) -> bool {
+pub(crate) fn is_decoration(character: char) -> bool {
     let major = get_general_category(character).abbreviation().as_bytes()[0];
     major == b'P' || major == b'M' || character == 'ー'
+}
+
+fn decoration(character: char) -> bool {
+    is_decoration(character)
 }
 
 fn utf16_len(chars: &[char]) -> usize {
@@ -556,6 +562,10 @@ fn punctuation_kind(word: &TimedWord, unit: &RawUnit) -> Option<PunctuationKind>
     let mut has_closing = false;
     let mut has_ambiguous = false;
     for character in unit.text.chars() {
+        if matches!(character, '¿' | '¡') {
+            has_opening = true;
+            continue;
+        }
         match get_general_category(character) {
             GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation => {
                 has_opening = true;
@@ -759,13 +769,24 @@ fn span_owned(
         if start >= end {
             false
         } else {
-            let overlap = end.min(region.end_sample) - start.max(region.start_sample);
-            let required = ((end - start + 1) / 2).clamp(1, 1_280);
-            overlap >= required
-                && regions.iter().all(|other| {
-                    let overlaps = other.start_sample < end && start < other.end_sample;
-                    !overlaps || other.speakers.is_empty() || other.speakers == region.speakers
-                })
+            let overlaps_this = end.min(region.end_sample) > start.max(region.start_sample);
+            let no_conflict = regions.iter().all(|other| {
+                let overlaps = other.start_sample < end && start < other.end_sample;
+                !overlaps || other.speakers.is_empty() || other.speakers == region.speakers
+            });
+            if !overlaps_this || !no_conflict {
+                false
+            } else {
+                let same_speaker_overlap: i64 = regions
+                    .iter()
+                    .filter(|other| other.speakers == region.speakers)
+                    .map(|other| (end.min(other.end_sample) - start.max(other.start_sample)).max(0))
+                    .sum();
+                let duration = end - start;
+                let required = ((duration + 1) / 2).clamp(1, 1_280);
+                let empty_overhang = duration - same_speaker_overlap;
+                same_speaker_overlap >= required && empty_overhang <= MAX_EMPTY_OVERHANG
+            }
         }
     } else {
         region.start_sample <= start && start < end && end <= region.end_sample
@@ -2358,6 +2379,102 @@ mod tests {
                 change_turns[2].end,
             ),
             ("non", "speaker_1", "single", Some(6.0), Some(6.5))
+        );
+    }
+
+    #[test]
+    fn empty_overhang_is_capped_for_long_words_and_bridges_short_same_speaker_blinks() {
+        // A 1.0 s word with 80 ms inside speaker_0 and 920 ms in an empty gap exceeds the 400 ms overhang cap.
+        let long_empty_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 17_280,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 17_280,
+                end_sample: 160_000,
+                speakers: Vec::new(),
+            },
+        ];
+        let excessive = observed_row("Longword", &[Some((16_000, 32_000))], long_empty_regions);
+        let excessive_turns = project_turns(&excessive);
+        assert_eq!(excessive_turns.len(), 1);
+        assert_eq!(excessive_turns[0].speaker, "unassigned");
+        assert_eq!(excessive_turns[0].attribution, "unknown");
+        assert_eq!(
+            (excessive_turns[0].start, excessive_turns[0].end),
+            (None, None)
+        );
+
+        // A 2.13 s word spanning two speaker_0 regions with a 350 ms internal empty dip (<= 400 ms) attributes cleanly.
+        let blink_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 27_168,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 27_168,
+                end_sample: 32_768,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 32_768,
+                end_sample: 160_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+        ];
+        let bridged = observed_row("l'avion", &[Some((16_000, 50_080))], blink_regions);
+        let bridged_turns = project_turns(&bridged);
+        assert_eq!(bridged_turns.len(), 1);
+        assert_eq!(bridged_turns[0].speaker, "speaker_0");
+        assert_eq!(bridged_turns[0].attribution, "single");
+        assert_eq!(
+            (bridged_turns[0].start, bridged_turns[0].end),
+            (Some(1.0), Some(50_080.0 / 16_000.0))
+        );
+
+        // Inverted Spanish opening punctuation attaches to the following speaker.
+        let spanish_regions = vec![
+            ActivityRegion {
+                start_sample: 0,
+                end_sample: 48_000,
+                speakers: vec!["speaker_0".to_string()],
+            },
+            ActivityRegion {
+                start_sample: 48_000,
+                end_sample: 64_000,
+                speakers: Vec::new(),
+            },
+            ActivityRegion {
+                start_sample: 64_000,
+                end_sample: 160_000,
+                speakers: vec!["speaker_1".to_string()],
+            },
+        ];
+        let spanish = observed_row(
+            "Hola ¿ qué ?",
+            &[Some((16_000, 24_000)), None, Some((80_000, 88_000)), None],
+            spanish_regions,
+        );
+        let spanish_turns = project_turns(&spanish);
+        assert_eq!(spanish_turns.len(), 2);
+        assert_eq!(
+            (
+                spanish_turns[0].text.as_str(),
+                spanish_turns[0].speaker.as_str()
+            ),
+            ("Hola ", "speaker_0")
+        );
+        assert_eq!(
+            (
+                spanish_turns[1].text.as_str(),
+                spanish_turns[1].speaker.as_str(),
+                spanish_turns[1].start,
+                spanish_turns[1].end,
+            ),
+            ("¿ qué ?", "speaker_1", Some(5.0), Some(5.5))
         );
     }
 }

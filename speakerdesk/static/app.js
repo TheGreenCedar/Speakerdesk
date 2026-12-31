@@ -1136,13 +1136,12 @@ function appendUncoveredAudio(body,segment) {
 }
 function passageReviewReason(segment) {
   if(segment.separation)return '';
+  if(segment.audio_state==='short_speech_fragment' && !segment.text.trim() && !segment.transcription_review && !segment.canonical_unresolved)return '';
   if(segment.review_resolution==='words_reviewed' && segment.text.trim())return hasOverlappingSpeakers(segment) ? reviewReasons.overlapping_speech : segment.speaker==='unassigned' ? 'Speaker uncertain' : '';
-  if(segment.transcription_review?.reason==='refinement_conflict')return 'Previous words retained because the new passage also covers another passage needing review.';
-  if(['transcription_failed','empty_result','token_limit'].includes(segment.transcription_review?.reason))return reviewReasons[segment.transcription_review.reason];
-  if(hasOverlappingSpeakers(segment))return reviewReasons.overlapping_speech;
   if(segment.language_detection?.reason==='mixed')return reviewReasons.mixed;
   if(segment.transcription_review?.reason)return reviewReasons[segment.transcription_review.reason] || 'Passage needs review; audio retained';
   if(typeof segment.canonical_unresolved==='string' && Object.hasOwn(reviewReasons,segment.canonical_unresolved))return reviewReasons[segment.canonical_unresolved];
+  if(hasOverlappingSpeakers(segment))return reviewReasons.overlapping_speech;
   if(segment.language_detection?.reason==='recent_context')return 'Language inferred from recent meeting context';
   if(segment.language_detection?.reason==='best_effort')return 'Best-effort words; language needs review';
   if(segment.language_detection?.reason==='needs_language')return 'Choose the meeting language; audio retained';
@@ -1184,7 +1183,7 @@ function isEmptyNonSpeechPlaceholder(segment) {
   const transcription=segment.transcription_review;
   if(segment.text.trim() || transcription?.candidate_text?.trim() || transcription?.partial_text)return false;
   if(transcription?.reason && transcription.reason!=='insufficient_speech')return false;
-  if(segment.audio_state==='short_speech_fragment')return true;
+  if(segment.audio_state==='short_speech_fragment' && !segment.canonical_unresolved)return true;
   if(['speech','uncertain','pending'].includes(segment.acoustic_evidence?.decision) ||
      ['speech_evidence_pending','insufficient_acoustic_context'].includes(segment.audio_state))return false;
   return ['digital_silence','model_non_speech','insufficient_speech'].includes(segment.audio_state) ||

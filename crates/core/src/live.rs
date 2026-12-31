@@ -240,12 +240,17 @@ fn uncovered_trailing_speech_samples(segment: &Segment) -> Option<i64> {
     if !matches!(alignment["status"].as_str(), Some("aligned" | "partial")) {
         return None;
     }
-    let last_word_end = alignment["words"]
-        .as_array()?
-        .iter()
-        .filter(|word| word["status"].as_str() == Some("aligned"))
-        .filter_map(|word| word["end_sample"].as_i64())
-        .max()?;
+    let words = alignment["words"].as_array()?;
+    let last_word = words.iter().rev().find(|word| {
+        word["text"].as_str().is_some_and(|text| {
+            text.chars()
+                .any(|ch| !ch.is_whitespace() && !crate::timing::is_decoration(ch))
+        })
+    })?;
+    if last_word["status"].as_str() != Some("aligned") {
+        return None;
+    }
+    let last_word_end = last_word["end_sample"].as_i64()?;
     let acoustic = segment.acoustic_evidence.as_ref()?;
     if acoustic["decision"].as_str() != Some("speech") {
         return None;
@@ -8478,5 +8483,42 @@ mod tests {
             already_flagged.transcription_review.as_ref().unwrap()["reason"],
             "token_limit"
         );
+
+        // 6. Partial alignment whose final substantive word is unresolved does NOT falsely flag truncated_tail.
+        let mut unresolved_tail = make_segment(43_200, "sealed");
+        unresolved_tail.rest.insert(
+            "reading_alignment".into(),
+            serde_json::json!({
+                "status": "partial",
+                "words": [
+                    {"text": "Hello", "status": "aligned", "start_sample": 0, "end_sample": 16_000},
+                    {"text": "there", "status": "unresolved", "start_sample": null, "end_sample": null}
+                ]
+            }),
+        );
+        apply_tail_truncation_check(&mut unresolved_tail);
+        assert!(unresolved_tail.transcription_review.is_none());
+        assert_eq!(unresolved_tail.review, Some(false));
+
+        // 7. Partial alignment with only trailing punctuation unresolved still flags truncated_tail.
+        let mut punctuation_tail = make_segment(43_200, "sealed");
+        punctuation_tail.text = "Hello there ?".into();
+        punctuation_tail.rest.insert(
+            "reading_alignment".into(),
+            serde_json::json!({
+                "status": "partial",
+                "words": [
+                    {"text": "Hello", "status": "aligned", "start_sample": 0, "end_sample": 16_000},
+                    {"text": "there", "status": "aligned", "start_sample": 16_000, "end_sample": 32_000},
+                    {"text": "?", "status": "unresolved", "start_sample": null, "end_sample": null}
+                ]
+            }),
+        );
+        apply_tail_truncation_check(&mut punctuation_tail);
+        assert_eq!(
+            punctuation_tail.transcription_review.as_ref().unwrap()["reason"],
+            "truncated_tail"
+        );
+        assert_eq!(punctuation_tail.review, Some(true));
     }
 }

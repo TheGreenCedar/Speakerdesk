@@ -375,25 +375,34 @@ test('both leading and trailing short unknown edges fold inline while keeping ex
   assert.equal(card(longEdge).querySelectorAll('.reading-turn').length,3);
 });
 
-test('passageReviewReason maps Rust review and canonical_unresolved codes while preserving mixed-language precedence',()=>{
+test('passageReviewReason maps Rust review and canonical_unresolved codes while preserving Rust precedence',()=>{
   const f=frontend(root);f.seed(1,'ready');
   f.run("Object.assign(doc.segments[0],{speaker:'speaker_0',speaker_candidates:['speaker_0'],language:'en',language_detection:{mode:'auto',reason:'detected'},transcription_review:{reason:'incomplete_cohere_revision'},review:true})");
   assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Incomplete transcription revision; previous words and audio retained');
   f.run("doc.segments[0].transcription_review={reason:'truncated_tail'}");
   assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Transcript may be cut off before speech ended; audio retained');
-  f.run("doc.segments[0].language_detection={mode:'auto',reason:'mixed'};doc.segments[0].transcription_review={reason:'incomplete_cohere_revision'}");
+  f.run("doc.segments[0].transcription_review={reason:'refinement_conflict'}");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Refinement did not apply because the passage changed; audio retained');
+  f.run("doc.segments[0].speaker='overlap_speaker_0_speaker_1';doc.segments[0].language_detection={mode:'auto',reason:'mixed'};doc.segments[0].transcription_review={reason:'token_limit'}");
   assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Multiple languages detected; review the passage');
   f.run("doc.segments[0].language_detection={mode:'auto',reason:'detected'};delete doc.segments[0].transcription_review;doc.segments[0].canonical_unresolved='inference_restart_boundary'");
   assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Inference restarted during this passage; audio retained');
-  f.run("const host=node('div');appendPassageEvidence(host,doc.segments[0]);window.diag=JSON.parse(host.querySelector('.passage-evidence pre').textContent)");
+  f.run("delete doc.segments[0].canonical_unresolved");
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Overlapping speakers; voices are not separated');
+  f.run("doc.segments[0].canonical_unresolved='inference_restart_boundary';const host=node('div');appendPassageEvidence(host,doc.segments[0]);window.diag=JSON.parse(host.querySelector('.passage-evidence pre').textContent)");
   assert.equal(f.run('diag.canonical_unresolved'),'inference_restart_boundary');
 });
 
-test('empty short_speech_fragment with speech acoustic evidence stays out of retained audio review',()=>{
+test('empty short_speech_fragment with speech acoustic evidence stays out of retained audio review unless operationally unresolved',()=>{
   const f=frontend(root);f.seed(1,'ready');
   f.run("Object.assign(doc.segments[0],{text:'',review:false,audio_state:'short_speech_fragment',acoustic_evidence:{decision:'speech',start_sample:0,end_sample:1200},language_detection:{mode:'auto',reason:'insufficient_speech'}});window.original=JSON.stringify(doc);renderSegments()");
   assert.equal(f.run('isEmptyNonSpeechPlaceholder(doc.segments[0])'),true);
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'');
   assert.equal(f.document.getElementById('segments').children.length,0);
   assert.equal(f.document.getElementById('retained-audio-review').hidden,true);
   assert.equal(f.run('JSON.stringify(doc)===original'),true);
+
+  f.run("doc.segments[0].canonical_unresolved='capture_audio_repaired'");
+  assert.equal(f.run('isEmptyNonSpeechPlaceholder(doc.segments[0])'),false);
+  assert.equal(f.run('passageReviewReason(doc.segments[0])'),'Recording audio was repaired across this passage; review words and speakers');
 });

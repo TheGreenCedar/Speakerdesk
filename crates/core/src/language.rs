@@ -717,6 +717,22 @@ impl<'a> SpeechTranscriber<'a> {
                 guarded_admit(self.evidence.as_mut(), abs_start, abs_end),
             ));
         }
+        let mut has_speech_regions = false;
+        let mut total_admitted_speech: i64 = 0;
+        for (begin, end, evidence) in &spans {
+            if evidence.decision == SpeechDecision::Speech && !evidence.speech_regions.is_empty() {
+                has_speech_regions = true;
+                let abs_start = opts.start_sample + *begin as i64;
+                let abs_end = opts.start_sample + *end as i64;
+                total_admitted_speech += evidence
+                    .speech_regions
+                    .iter()
+                    .map(|r| (r.end_sample.min(abs_end) - r.start_sample.max(abs_start)).max(0))
+                    .sum::<i64>();
+            }
+        }
+        let short_utterance_fragment =
+            has_speech_regions && total_admitted_speech < MIN_COHERE_SAMPLES as i64;
         spans
             .into_iter()
             .map(|(begin, end, evidence)| {
@@ -728,12 +744,17 @@ impl<'a> SpeechTranscriber<'a> {
                     speakers,
                     evidence,
                 };
-                self.classify(crop, memo.as_deref_mut())
+                self.classify(crop, short_utterance_fragment, memo.as_deref_mut())
             })
             .collect()
     }
 
-    fn classify(&mut self, crop: Crop<'_>, memo: Option<&mut ExactMemo>) -> Probe {
+    fn classify(
+        &mut self,
+        crop: Crop<'_>,
+        short_utterance_fragment: bool,
+        memo: Option<&mut ExactMemo>,
+    ) -> Probe {
         let abs_start = crop.start_sample + crop.begin as i64;
         let abs_end = crop.start_sample + crop.end as i64;
         let mode = self.detection_mode();
@@ -745,23 +766,11 @@ impl<'a> SpeechTranscriber<'a> {
         if crop.pcm.len() < MIN_COHERE_SAMPLES {
             return insufficient_probe(crop.begin, crop.end, mode, self.manual_language());
         }
-        if crop.evidence.decision == SpeechDecision::Speech
+        if short_utterance_fragment
+            && crop.evidence.decision == SpeechDecision::Speech
             && !crop.evidence.speech_regions.is_empty()
         {
-            let admitted_speech_samples: i64 = crop
-                .evidence
-                .speech_regions
-                .iter()
-                .map(|r| (r.end_sample.min(abs_end) - r.start_sample.max(abs_start)).max(0))
-                .sum();
-            if admitted_speech_samples < MIN_COHERE_SAMPLES as i64 {
-                return short_speech_fragment_probe(
-                    crop.begin,
-                    crop.end,
-                    mode,
-                    self.manual_language(),
-                );
-            }
+            return short_speech_fragment_probe(crop.begin, crop.end, mode, self.manual_language());
         }
         if let Some(language) = self.manual_language() {
             return override_probe(crop.begin, crop.end, language);
@@ -2671,5 +2680,41 @@ mod tests {
         );
         assert_eq!(raw_short.detects.load(Ordering::Relaxed), 0);
         assert_eq!(raw_short.asrs.load(Ordering::Relaxed), 0);
+
+        // 4. Multi-probe utterance (6 s -> 2 probes) whose second probe catches only a 64 ms tail
+        // of speech does NOT turn that probe into ShortSpeechFragment or split the continuous decode.
+        let (multi_pcm, multi_ledger) = build_ledger(0, 49_024, 46_976, 0.2);
+        assert_eq!(multi_pcm.len(), 96_000);
+        assert_eq!(
+            probe_edges(multi_pcm.len(), 16_000, true),
+            vec![0, 48_000, 96_000]
+        );
+        let detects = Arc::new(AtomicUsize::new(0));
+        let asrs = Arc::new(AtomicUsize::new(0));
+        let mut multi_router = SpeechTranscriber::new(
+            "auto",
+            Box::new(multi_ledger),
+            Some(Box::new(ScriptDetector {
+                calls: Arc::clone(&detects),
+                scores: VecDeque::from([Ok(pair("en", 0.99, "fr")), Ok(pair("en", 0.99, "fr"))]),
+            })),
+            Box::new(ScriptAsr {
+                calls: Arc::clone(&asrs),
+                pcm: Arc::new(Mutex::new(Vec::new())),
+                results: VecDeque::from([Ok(AsrOutput {
+                    text: "continuous speech".into(),
+                    token_count: 2,
+                })]),
+            }),
+            None,
+        )
+        .unwrap();
+        let rows = multi_router
+            .transcribe(&multi_pcm, 16_000, &speaker(), TranscribeOptions::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "continuous speech");
+        assert_eq!(rows[0].audio_state, None);
+        assert_eq!(asrs.load(Ordering::Relaxed), 1);
     }
 }
