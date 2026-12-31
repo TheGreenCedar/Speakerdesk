@@ -15,7 +15,7 @@ use speakerdesk_core::{
 };
 
 mod automatic;
-pub(crate) use automatic::{VerifiedPair, replaceable, usable};
+pub(crate) use automatic::{RejectionReason, VerifiedPair, check_usable, replaceable};
 
 pub(crate) struct Snapshot {
     generation: Option<String>,
@@ -225,24 +225,44 @@ impl<const N: usize> Identity<N> {
         audio: &SeparatedAudio<N>,
         speech_ranges: &[Vec<(usize, usize)>; N],
     ) -> Option<Self> {
-        let policy = snapshot.policy.as_ref()?;
+        Self::plan_checked(snapshot, original, source, episode, audio, speech_ranges).ok()
+    }
+
+    fn plan_checked(
+        snapshot: &Snapshot,
+        original: &Job,
+        source: &Segment,
+        episode: &str,
+        audio: &SeparatedAudio<N>,
+        speech_ranges: &[Vec<(usize, usize)>; N],
+    ) -> Result<Self, RejectionReason> {
+        let Some(policy) = snapshot.policy.as_ref() else {
+            return Err(RejectionReason::PolicyUnavailable);
+        };
         let minimum = policy.calibration.minimum_clips;
         let length = audio.channels[0].len();
         let source_length = separation::sample_bounds(source)
             .ok()
             .map(|(start, end)| (end - start) as usize);
-        if !snapshot.enabled
-            || policy.separator_model != audio.model
-            || audio.validate(length).is_err()
-            || source_length != Some(length)
-            || length < 32000
-        {
-            return None;
+        if !snapshot.enabled {
+            return Err(RejectionReason::VoiceRecognitionDisabled);
         }
-        let activity = source
+        if policy.separator_model != audio.model {
+            return Err(RejectionReason::ModelMismatch);
+        }
+        if audio.validate(length).is_err() || source_length != Some(length) {
+            return Err(RejectionReason::AudioLengthMismatch);
+        }
+        if length < 32000 {
+            return Err(RejectionReason::TooShortForVerification);
+        }
+        let Some(activity) = source
             .speaker_activity
             .as_ref()
-            .and_then(|v| serde_json::from_value::<voice::SpeakerActivity>(v.clone()).ok())?;
+            .and_then(|v| serde_json::from_value::<voice::SpeakerActivity>(v.clone()).ok())
+        else {
+            return Err(RejectionReason::InvalidSpeakerActivity);
+        };
         let tracks: std::collections::BTreeSet<_> = activity
             .regions
             .iter()
@@ -257,9 +277,11 @@ impl<const N: usize> Identity<N> {
                         .is_none_or(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
                 }))
         {
-            return None;
+            return Err(RejectionReason::InvalidSpeakerActivity);
         }
-        let meeting = meeting(original, snapshot.tracks_only.then_some(source))?;
+        let Some(meeting) = meeting(original, snapshot.tracks_only.then_some(source)) else {
+            return Err(RejectionReason::InsufficientSoloReferences);
+        };
         let mut solo = Vec::new();
         for track in tracks {
             if !meeting.speakers.contains_key(track) {
@@ -282,29 +304,35 @@ impl<const N: usize> Identity<N> {
             });
         }
         if solo.is_empty() && snapshot.profiles.is_empty() {
-            return None;
+            return Err(RejectionReason::InsufficientSoloReferences);
         }
         let query_ranges = std::array::from_fn(|channel| {
             voice::separation::query_range(length, &speech_ranges[channel])
         });
         if query_ranges.iter().all(Option::is_none) {
-            return None;
+            return Err(RejectionReason::MissingChannelSpeechRange);
         }
         if snapshot.tracks_only {
             let [a, b] = solo.as_slice() else {
-                return None;
+                return Err(RejectionReason::InsufficientSoloReferences);
             };
-            if query_ranges.iter().any(Option::is_none)
-                || a.reference.person_id.is_some() && a.reference.person_id == b.reference.person_id
-                || a.clips
-                    .iter()
-                    .any(|x| b.clips.iter().any(|y| x.start < y.end && y.start < x.end))
-                || !automatic::distinct_speech(source, &activity, speech_ranges, audio)
+            if query_ranges.iter().any(Option::is_none) {
+                return Err(RejectionReason::MissingChannelSpeechRange);
+            }
+            if a.reference.person_id.is_some() && a.reference.person_id == b.reference.person_id {
+                return Err(RejectionReason::SamePersonTracks);
+            }
+            if a.clips
+                .iter()
+                .any(|x| b.clips.iter().any(|y| x.start < y.end && y.start < x.end))
             {
-                return None;
+                return Err(RejectionReason::OverlappingSoloReferences);
+            }
+            if !automatic::distinct_speech(source, &activity, speech_ranges, audio) {
+                return Err(RejectionReason::DistinctSpeechFailed);
             }
         }
-        Some(Self {
+        Ok(Self {
             tracks_only: snapshot.tracks_only,
             generation: snapshot.generation.clone(),
             original: original.clone(),
@@ -1807,5 +1835,104 @@ mod tests {
             let result = VerifiedPair::prepare(&operation, &model, &job, &candidate, &audio, &pcm);
             assert_eq!(result.is_some(), mode == "verified", "{mode}");
         }
+    }
+
+    #[test]
+    fn checked_separation_gates_report_typed_rejection_reasons() {
+        let (_root, app, operation, job, candidate, audio, pcm, mut model) = automatic_fixture();
+
+        let mut needs_review = candidate.clone();
+        needs_review.voices[0].review = true;
+        assert_eq!(
+            automatic::check_usable(&needs_review, &audio, &pcm),
+            Err(RejectionReason::VoiceNeedsReview)
+        );
+
+        let mut unreadable = candidate.clone();
+        unreadable.voices[0].text = "Mixed \u{FFFD}".into();
+        assert_eq!(
+            automatic::check_usable(&unreadable, &audio, &pcm),
+            Err(RejectionReason::UnreadableWords)
+        );
+
+        let mut dropped = candidate.clone();
+        dropped.original.text = "mixed originals today".into();
+        dropped.voices[0].text = "mixed".into();
+        dropped.voices[1].text = "originals".into();
+        assert_eq!(
+            automatic::check_usable(&dropped, &audio, &pcm),
+            Err(RejectionReason::WordCountDropped)
+        );
+
+        let mut insufficient = candidate.clone();
+        insufficient.voices[0].text = "totally unrelated".into();
+        insufficient.voices[1].text = "different words".into();
+        assert_eq!(
+            automatic::check_usable(&insufficient, &audio, &pcm),
+            Err(RejectionReason::InsufficientWordOverlap)
+        );
+
+        let mut overlap = candidate.clone();
+        overlap.voices[0].text = "mixed originals".into();
+        overlap.voices[1].text = "mixed originals".into();
+        assert_eq!(
+            automatic::check_usable(&overlap, &audio, &pcm),
+            Err(RejectionReason::CrossChannelWordOverlap)
+        );
+
+        let mut no_joint = candidate.clone();
+        no_joint.speech_ranges[1].clear();
+        assert_eq!(
+            automatic::check_usable(&no_joint, &audio, &pcm),
+            Err(RejectionReason::MixtureCorrelationOutOfRange)
+        );
+
+        let mut leaked_audio = audio.clone();
+        leaked_audio.channels[1] = leaked_audio.channels[0].clone();
+        assert_eq!(
+            automatic::check_usable(&candidate, &leaked_audio, &pcm),
+            Err(RejectionReason::CrossChannelAudioCorrelated)
+        );
+
+        model.qualified = false;
+        assert_eq!(
+            VerifiedPair::prepare_checked(&operation, &model, &job, &candidate, &audio, &pcm).err(),
+            Some(RejectionReason::PolicyUnavailable)
+        );
+        model.qualified = true;
+
+        app.store().set_recognition(false).unwrap();
+        assert_eq!(
+            VerifiedPair::prepare_checked(&operation, &model, &job, &candidate, &audio, &pcm).err(),
+            Some(RejectionReason::VoiceRecognitionDisabled)
+        );
+        app.store().set_recognition(true).unwrap();
+
+        let mut no_refs = job.clone();
+        no_refs.document.as_mut().unwrap().segments.truncate(3);
+        assert_eq!(
+            VerifiedPair::prepare_checked(&operation, &model, &no_refs, &candidate, &audio, &pcm)
+                .err(),
+            Some(RejectionReason::InsufficientSoloReferences)
+        );
+
+        assert_eq!(
+            VerifiedPair::prepare_checked(
+                &operation,
+                &model,
+                &job,
+                &candidate,
+                &leaked_audio,
+                &pcm
+            )
+            .err(),
+            Some(RejectionReason::DistinctSpeechFailed)
+        );
+
+        operation.cancellation.cancel();
+        assert_eq!(
+            VerifiedPair::prepare_checked(&operation, &model, &job, &candidate, &audio, &pcm).err(),
+            Some(RejectionReason::Cancelled)
+        );
     }
 }

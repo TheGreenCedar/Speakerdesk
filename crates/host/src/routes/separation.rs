@@ -86,6 +86,8 @@ fn start(app: &AppState, jid: &str, body: &[u8]) -> Result<Job, ApiError> {
             &segment,
             &episode,
             &mut Default::default(),
+            false,
+            None,
         );
         passage_timing::after_separation(&operation, models.as_ref());
     });
@@ -195,6 +197,8 @@ fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids:
         return;
     }
     let mut vectors = separation_identity::SoloVectors::default();
+    let mut prior_message: Option<String> = None;
+    let mut separated_count = 0usize;
     for segment_id in ids {
         if operation.cancellation.is_cancelled() {
             break;
@@ -219,6 +223,7 @@ fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids:
                 .ok_or_else(|| ApiError::new(409, "The passage no longer needs automatic separation."))?;
             let model=domain::eligible(job,&segment)?;
             let source_key = domain::source_key(job, &segment);
+            let captured_message = prior_message.clone().unwrap_or_else(|| job.message.clone());
             job.extra
                 .entry("separation_attempts")
                 .or_insert_with(|| json!({}))
@@ -230,19 +235,29 @@ fn run_passages(operation: &OperationGuard, models: &dyn ApplicationModels, ids:
             job.extra.remove("separation_error_segment_id");
             job.extra.insert("passage_separation".into(), json!({"id":episode,"segment_id":segment.id,"model":model,"phase":"Separating voices and transcribing each estimate…"}));
             job.message = "Separating overlapping voices. Your original words remain editable.".into();
-            Ok::<_, ApiError>(segment)
+            Ok::<_, ApiError>((segment, captured_message))
         });
-        let Ok(Some((original, segment))) = started else {
+        let Ok(Some((original, (segment, captured_message)))) = started else {
             continue;
         };
-        execute(
+        prior_message.get_or_insert(captured_message);
+        let fallback = if separated_count > 0 {
+            "Separated voices saved."
+        } else {
+            prior_message.as_deref().unwrap_or("")
+        };
+        if execute(
             operation,
             models,
             &original,
             &segment,
             &episode,
             &mut vectors,
-        );
+            true,
+            Some(fallback),
+        ) {
+            separated_count += 1;
+        }
     }
     passage_timing::after_separation(operation, models);
 }
@@ -355,6 +370,18 @@ enum RecognitionAudio {
     Trio(speakerdesk_core::ipc::SeparatedAudio<3>),
 }
 
+enum ExecuteOutcome {
+    Ready {
+        candidate: Candidate,
+        verified: Option<separation_identity::VerifiedPair>,
+        recognize: Option<RecognitionAudio>,
+    },
+    Rejected {
+        reason: separation_identity::RejectionReason,
+        verified_reason: Option<separation_identity::RejectionReason>,
+    },
+}
+
 fn execute(
     operation: &OperationGuard,
     models: &dyn ApplicationModels,
@@ -362,9 +389,11 @@ fn execute(
     segment: &Segment,
     episode: &str,
     vectors: &mut separation_identity::SoloVectors,
-) {
+    automatic: bool,
+    fallback_message: Option<&str>,
+) -> bool {
     let source_key = domain::source_key(original, segment);
-    let result: Result<_, String> = (|| {
+    let result: Result<ExecuteOutcome, String> = (|| {
         if operation.cancellation.is_cancelled() {
             return Err("Separation cancelled.".into());
         }
@@ -396,11 +425,18 @@ fn execute(
                 &audio.model,
                 bounded_speech_ranges(ranges, pcm.len()).into(),
             );
-            if !separation_identity::usable(&candidate, &audio, &pcm) {
-                return Ok(None);
+            if let Err(reason) = separation_identity::check_usable(&candidate, &audio, &pcm) {
+                return Ok(ExecuteOutcome::Rejected {
+                    reason,
+                    verified_reason: None,
+                });
             }
             write_audio(root, original, episode, &audio, &operation.cancellation)?;
-            return Ok(Some((candidate, None, Some(RecognitionAudio::Trio(audio)))));
+            return Ok(ExecuteOutcome::Ready {
+                candidate,
+                verified: None,
+                recognize: Some(RecognitionAudio::Trio(audio)),
+            });
         }
         let (audio, voices, ranges) =
             models.separate_passage_with_evidence(&pcm, language, &operation.cancellation)?;
@@ -410,25 +446,43 @@ fn execute(
             &audio.model,
             bounded_speech_ranges(ranges, pcm.len()).into(),
         );
-        let verified = if original.kind == JobKind::Meeting {
-            separation_identity::VerifiedPair::prepare(
+        let (verified, verified_reason) = if original.kind == JobKind::Meeting {
+            match separation_identity::VerifiedPair::prepare_checked(
                 operation, models, original, &candidate, &audio, &pcm,
-            )
+            ) {
+                Ok(pair) => (Some(pair), None),
+                Err(reason) => (None, Some(reason)),
+            }
         } else {
-            None
+            (None, None)
         };
-        if verified.is_none() && !separation_identity::usable(&candidate, &audio, &pcm) {
-            return Ok(None);
+        if verified.is_none()
+            && let Err(reason) = separation_identity::check_usable(&candidate, &audio, &pcm)
+        {
+            return Ok(ExecuteOutcome::Rejected {
+                reason,
+                verified_reason,
+            });
         }
         write_audio(root, original, episode, &audio, &operation.cancellation)?;
         let recognize = verified.is_none().then_some(RecognitionAudio::Pair(audio));
-        Ok(Some((candidate, verified, recognize)))
+        Ok(ExecuteOutcome::Ready {
+            candidate,
+            verified,
+            recognize,
+        })
     })();
     let mut store = operation.shared.store.lock().expect("jobs");
     let snapshot = match &result {
-        Ok(Some((_, Some(_), _))) => separation_identity::Snapshot::automatic(&store, models).ok(),
+        Ok(ExecuteOutcome::Ready {
+            verified: Some(_), ..
+        }) => separation_identity::Snapshot::automatic(&store, models).ok(),
         _ => None,
     };
+    let mut rejected_log: Option<(
+        separation_identity::RejectionReason,
+        Option<separation_identity::RejectionReason>,
+    )> = None;
     let published = store.update_job(&original.id, |job| {
         if !operation.current(job)
             || job.extra.get("passage_separation").and_then(|v| v["id"].as_str()) != Some(episode) {
@@ -446,10 +500,24 @@ fn execute(
             job.message = RETAINED.into();
             return Ok(false);
         }
-        let (candidate, verified, _) = match &result {
-            Ok(Some(split)) => split,
-            Ok(None) => {
-                job.message = "Original passage kept.".into();
+        let (candidate, verified) = match &result {
+            Ok(ExecuteOutcome::Ready {
+                candidate,
+                verified,
+                ..
+            }) => (candidate, verified),
+            Ok(ExecuteOutcome::Rejected {
+                reason,
+                verified_reason,
+            }) => {
+                rejected_log = Some((*reason, *verified_reason));
+                if automatic {
+                    if let Some(message) = fallback_message {
+                        job.message = message.to_owned();
+                    }
+                } else {
+                    job.message = "Original passage kept.".into();
+                }
                 return Ok(false);
             }
             Err(error) => {
@@ -473,15 +541,47 @@ fn execute(
         };
         if !saved {
             job.document.as_mut().expect("current document").segments[index].separation_candidate=None;
-            job.message="Original passage kept.".into();
+            rejected_log = Some((separation_identity::RejectionReason::AcceptConflict, None));
+            if automatic {
+                if let Some(message) = fallback_message {
+                    job.message = message.to_owned();
+                }
+            } else {
+                job.message="Original passage kept.".into();
+            }
             return Ok(false);
         }
         job.message="Separated voices saved.".into();
         Ok(true)
     });
     drop(store);
+    if let Some((reason, verified_reason)) = rejected_log {
+        if let Some(verified_reason) = verified_reason {
+            tracing::info!(
+                job_id = %original.id,
+                segment_id = %segment.id,
+                episode,
+                ?reason,
+                ?verified_reason,
+                "separation kept original"
+            );
+        } else {
+            tracing::info!(
+                job_id = %original.id,
+                segment_id = %segment.id,
+                episode,
+                ?reason,
+                "separation kept original"
+            );
+        }
+    }
     if let Ok(Some((current, true))) = published {
-        if let Ok(Some((candidate, _, Some(audio)))) = result {
+        if let Ok(ExecuteOutcome::Ready {
+            candidate,
+            recognize: Some(audio),
+            ..
+        }) = result
+        {
             match audio {
                 RecognitionAudio::Pair(audio) => {
                     recognize_accepted(operation, models, &current, &candidate, audio, vectors)
@@ -491,8 +591,10 @@ fn execute(
                 }
             }
         }
+        true
     } else {
         remove_assets(&operation.shared.data_dir, original, episode);
+        false
     }
 }
 

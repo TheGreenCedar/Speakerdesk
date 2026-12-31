@@ -514,10 +514,7 @@ pub(crate) fn refine_context_source<M: Models + ?Sized>(
         language_context.map(|context| (context, start_sample)),
     )?;
     let incomplete = || {
-        let mut error = ImportError::new(
-            "The new decode is incomplete or its language could not be routed; previous words and audio are retained.",
-        );
-        error.language_failure = parts
+        let language_failure = parts
             .iter()
             .filter(|part| part.language.is_none())
             .filter_map(|part| part.detection.as_ref())
@@ -536,6 +533,50 @@ pub(crate) fn refine_context_source<M: Models + ?Sized>(
                     _ => None,
                 }
             });
+        let review_reason = parts.iter().find_map(|part| {
+            let review = part.transcription_review.as_ref()?;
+            for field in ["decoder_reason", "reason"] {
+                if let Some(code) = review[field].as_str()
+                    && matches!(
+                        code,
+                        "token_limit"
+                            | "repetition_loop"
+                            | "empty_result"
+                            | "transcription_failed"
+                            | "truncated_tail"
+                    )
+                {
+                    return Some(code);
+                }
+            }
+            None
+        });
+        let no_spoken = !parts.iter().any(|part| !part.text.trim().is_empty());
+        let has_review = parts.iter().any(|part| part.transcription_review.is_some());
+        let message = if language_failure.is_some() {
+            "The new decode is incomplete or its language could not be routed; previous words and audio are retained."
+        } else {
+            match review_reason {
+                Some("token_limit" | "repetition_loop") => {
+                    "Transcription hit its decode limit before finishing this passage; previous words and audio are retained."
+                }
+                Some("empty_result") => {
+                    "Transcription returned no words for this passage; previous words and audio are retained."
+                }
+                Some("transcription_failed") => {
+                    "Transcription failed for this passage; previous words and audio are retained."
+                }
+                Some("truncated_tail") => {
+                    "Transcription stopped before speech ended; previous words and audio are retained."
+                }
+                _ if no_spoken && !has_review => {
+                    "No speech was confirmed during accuracy recheck; previous words and audio are retained."
+                }
+                _ => "The new decode is incomplete; previous words and audio are retained.",
+            }
+        };
+        let mut error = ImportError::new(message);
+        error.language_failure = language_failure;
         error
     };
     if parts.is_empty()
@@ -1804,6 +1845,7 @@ pub(crate) mod tests {
         turns: Cow<'a, [Turn]>,
         speech: Vec<(usize, usize)>,
         token_count: u32,
+        asr_text: Option<String>,
         probe_scores: Mutex<std::collections::VecDeque<Vec<f32>>>,
         cursor: Mutex<usize>,
         diar_cursor: Mutex<usize>,
@@ -1826,6 +1868,7 @@ pub(crate) mod tests {
                 turns: turns.into(),
                 speech,
                 token_count: 1,
+                asr_text: None,
                 probe_scores: Mutex::new(Default::default()),
                 cursor: Mutex::new(0),
                 diar_cursor: Mutex::new(0),
@@ -2520,14 +2563,16 @@ pub(crate) mod tests {
                 return Err(error.clone());
             }
             Ok(AsrText {
-                text: self
-                    .alignment
-                    .as_ref()
-                    .map_or_else(|| format!("{language}:Hello"), |(text, _)| text.clone()),
-                raw_text: self
-                    .alignment
-                    .as_ref()
-                    .map_or_else(|| format!("  {language}:Hello  "), |(text, _)| text.clone()),
+                text: self.asr_text.clone().unwrap_or_else(|| {
+                    self.alignment
+                        .as_ref()
+                        .map_or_else(|| format!("{language}:Hello"), |(text, _)| text.clone())
+                }),
+                raw_text: self.asr_text.clone().unwrap_or_else(|| {
+                    self.alignment
+                        .as_ref()
+                        .map_or_else(|| format!("  {language}:Hello  "), |(text, _)| text.clone())
+                }),
                 token_count: self.token_count,
             })
         }
@@ -3965,5 +4010,76 @@ pub(crate) mod tests {
         assert!(models.events().is_empty());
         let unsupported = import_recording(&models, &tone(512), "xx", None).unwrap_err();
         assert_eq!(unsupported.message, messages::CHOOSE_LANGUAGE_MODE);
+    }
+
+    #[test]
+    fn refine_context_source_reports_cause_specific_messages() {
+        const BLOCK: usize = 32_768;
+        let pcm = tone(2 * BLOCK);
+
+        let mut token_limit = Scripted::new(Vec::new(), vec![(0, pcm.len())]);
+        token_limit.token_count = language::TOKEN_LIMIT as u32;
+        let err = super::refine_context_source(&token_limit, &pcm, "en", 0, None, None, None)
+            .err()
+            .expect("token limit should fail");
+        assert_eq!(
+            err.message,
+            "Transcription hit its decode limit before finishing this passage; previous words and audio are retained."
+        );
+        assert_eq!(err.language_failure, None);
+
+        let mut empty_result = Scripted::new(Vec::new(), vec![(0, pcm.len())]);
+        empty_result.asr_text = Some(String::new());
+        let err = super::refine_context_source(&empty_result, &pcm, "en", 0, None, None, None)
+            .err()
+            .expect("empty result should fail");
+        assert_eq!(
+            err.message,
+            "Transcription returned no words for this passage; previous words and audio are retained."
+        );
+
+        let mut failed = Scripted::new(Vec::new(), vec![(0, pcm.len())]);
+        failed.failure = Some(("asr", crate::error::ChildError::failed("asr boom", false)));
+        let err = super::refine_context_source(&failed, &pcm, "en", 0, None, None, None)
+            .err()
+            .expect("transcription failure should fail");
+        assert_eq!(
+            err.message,
+            "Transcription failed for this passage; previous words and audio are retained."
+        );
+
+        let no_speech = Scripted::new(Vec::new(), Vec::new());
+        let err = super::refine_context_source(&no_speech, &pcm, "en", 0, None, None, None)
+            .err()
+            .expect("non-speech should fail");
+        assert_eq!(
+            err.message,
+            "No speech was confirmed during accuracy recheck; previous words and audio are retained."
+        );
+
+        let short_pcm = tone(512);
+        let incomplete = Scripted::new(Vec::new(), vec![(0, short_pcm.len())]);
+        let err = super::refine_context_source(&incomplete, &short_pcm, "en", 0, None, None, None)
+            .err()
+            .expect("insufficient acoustic context should fail");
+        assert_eq!(
+            err.message,
+            "The new decode is incomplete; previous words and audio are retained."
+        );
+
+        let auto_uncertain = Scripted::new(Vec::new(), vec![(0, pcm.len())]);
+        auto_uncertain
+            .probe_scores
+            .lock()
+            .unwrap()
+            .extend([vec![0.2, 0.2], vec![0.2, 0.2]]);
+        let err = super::refine_context_source(&auto_uncertain, &pcm, "auto", 0, None, None, None)
+            .err()
+            .expect("unrouted auto should fail");
+        assert_eq!(
+            err.message,
+            "The new decode is incomplete or its language could not be routed; previous words and audio are retained."
+        );
+        assert_eq!(err.language_failure, Some("detector_error"));
     }
 }

@@ -340,6 +340,7 @@ struct Utterance {
     review: bool,
     audio_state: Option<AudioState>,
     transcription_review: bool,
+    transcription_review_reason: Option<String>,
     canonical_unresolved: Option<String>,
     speaker_candidates: Vec<String>,
     speaker_activity: Option<timing::SpeakerActivity>,
@@ -563,6 +564,7 @@ impl UtteranceBook {
                         review: false,
                         audio_state: None,
                         transcription_review: false,
+                        transcription_review_reason: None,
                         canonical_unresolved: None,
                         speaker_candidates: Vec::new(),
                         speaker_activity: None,
@@ -1224,7 +1226,7 @@ pub fn refine_saved_passage<M: Models + ?Sized + 'static>(
     refine_saved_passage_with_context(models, original, pcm, vocabulary, None)
 }
 
-fn refine_saved_passage_with_context<M: Models + ?Sized + 'static>(
+pub fn refine_saved_passage_with_context<M: Models + ?Sized + 'static>(
     models: &M,
     original: &Segment,
     pcm: &[f32],
@@ -2189,6 +2191,7 @@ impl<M: Models + 'static> Engine<M> {
         tail.language_detection = None;
         tail.audio_state = None;
         tail.transcription_review = false;
+        tail.transcription_review_reason = None;
         tail.review = false;
         clip_retained_activity(&mut tail, original.speaker_activity.as_ref());
         let old = self
@@ -2970,8 +2973,10 @@ impl<M: Models + 'static> Engine<M> {
             .any(|passage| passage.transcription_review.is_some());
         if !complete || text.trim().is_empty() {
             stored.canonical_unresolved = Some("incomplete_cohere_revision".to_string());
+            stored.transcription_review_reason = passage_decoder_reason(&passages);
         } else {
             stored.canonical_unresolved = None;
+            stored.transcription_review_reason = None;
         }
         Ok(())
     }
@@ -3031,6 +3036,7 @@ impl<M: Models + 'static> Engine<M> {
             .map_or_else(Vec::new, |part| part.decisions.clone());
         let mut review = progress.completed.as_ref().is_some_and(|part| part.review);
         let mut complete = true;
+        let mut failure_reason = None;
         for pair in edges.windows(2) {
             let request = request_for(&anchor, pair[0], pair[1], pair[0], pair[1]);
             let passages = self.transcribe_span(
@@ -3052,6 +3058,7 @@ impl<M: Models + 'static> Engine<M> {
                 // The first unowned core stays retryable. Never freeze an
                 // incomplete prefix or publish later words across this hole.
                 complete = false;
+                failure_reason = passage_decoder_reason(&passages);
                 break;
             }
             if !text.is_empty() {
@@ -3080,8 +3087,10 @@ impl<M: Models + 'static> Engine<M> {
         stored.transcription_review = !complete;
         if complete && !text.trim().is_empty() {
             stored.canonical_unresolved = None;
+            stored.transcription_review_reason = None;
         } else {
             stored.canonical_unresolved = Some("incomplete_cohere_revision".to_string());
+            stored.transcription_review_reason = failure_reason;
         }
         Ok(())
     }
@@ -3685,7 +3694,14 @@ fn project_segment(row: &Utterance, stamp: &LanguageStamp) -> Segment {
         },
         language_detection: row.language_detection.as_ref().map(crate::import::detection_value),
         transcription_review: row.canonical_unresolved.as_ref().map(|reason| {
-            serde_json::json!({"reason": reason, "partial_text": !row.text.trim().is_empty()})
+            let mut value = serde_json::json!({
+                "reason": reason,
+                "partial_text": !row.text.trim().is_empty(),
+            });
+            if let Some(decoder_reason) = &row.transcription_review_reason {
+                value["decoder_reason"] = serde_json::json!(decoder_reason);
+            }
+            value
         }),
         reading_turns,
         reading_turn_provenance: None,
@@ -3711,6 +3727,16 @@ fn project_segment(row: &Utterance, stamp: &LanguageStamp) -> Segment {
         separation: None,
         rest,
     }
+}
+
+fn passage_decoder_reason(passages: &[Passage]) -> Option<String> {
+    passages.iter().find_map(|passage| {
+        let review = passage.transcription_review.as_ref()?;
+        review
+            .decoder_reason
+            .or(Some(review.reason))
+            .map(str::to_owned)
+    })
 }
 
 fn turns_value(turns: &[ReadingTurn]) -> Value {
@@ -6109,12 +6135,21 @@ mod tests {
                 document.segments[0].rest["canonical_unresolved"],
                 "incomplete_cohere_revision"
             );
+            assert_eq!(
+                document.segments[0].transcription_review,
+                Some(serde_json::json!({
+                    "reason": "incomplete_cohere_revision",
+                    "partial_text": true,
+                    "decoder_reason": "token_limit",
+                }))
+            );
             let count = engine.models.transcription_crops.lock().unwrap().len();
             for event in engine.handle(notice(failed_end, retry_end, 0)).unwrap() {
                 if let EngineEvent::CanonicalRevision { candidate, .. } = event {
                     document = apply_canonical_candidate(&document, &candidate);
                 }
             }
+            assert!(document.segments[0].transcription_review.is_none());
             assert_eq!(
                 document.segments[0].text,
                 (0..42)
@@ -6594,6 +6629,7 @@ mod tests {
                 row.text = format!("Accepted direct words {index}");
                 row.protected_fields.clear();
                 row.transcription_review = false;
+                row.transcription_review_reason = None;
                 row.canonical_unresolved = None;
                 row.audio_state = None;
                 row.text_audio_anchor = Some(timing::AudioAnchor {
